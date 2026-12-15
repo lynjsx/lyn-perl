@@ -1,0 +1,78 @@
+# Durable Job Queue, Live `job_progress()` & Cron Scheduler
+
+Offload long-running work (CSV imports, report generation, emails, webhooks) to `Lyn::Queue` with retries, dead-letter tracking, and **realtime browser progress bars** via `job_progress()` + `live()`.
+
+## Defining & Dispatching Durable Jobs
+
+```perl
+# bootstrap.pl
+Lyn::Queue->use_directory('storage/queue');
+
+Lyn::Queue->define('import_csv', sub ($payload, $job) {
+    my $rows = $payload->{rows} // [];
+    my $n = scalar(@$rows);
+    for (my $i = 0; $i < $n; $i++) {
+        # ... process $rows->[$i] ...
+        my $pct = int((($i + 1) / $n) * 100);
+        $job->progress($pct, "Imported " . ($i + 1) . "/$n rows");
+    }
+    return { imported => $n };
+}, max_attempts => 3);
+```
+
+Dispatch from any server RPC or endpoint:
+
+```perl
+sub start_import($rows) {
+    return dispatch_job('import_csv', { rows => $rows });
+}
+```
+
+## Live Progress Bar in UI Components
+
+Every `$job->progress($pct, $msg)` call broadcasts automatically on `job:$id` and `jobs` via `LiveHub`:
+
+```perl
+sub JobBanner($job_id = '') {
+    my $info = live("job:$job_id", job_progress($job_id));
+    my $pct  = defined($info) ? $info->{percent} : 0;
+    return (
+        <div class="card">
+            <strong>{defined($info) ? $info->{status} : 'queued'}</strong>
+            {" — "}{defined($info) ? $info->{message} : 'Waiting...'} ({$pct}%)
+            <div style={"height:6px;background:#10b981;width:$pct%"}></div>
+        </div>
+    );
+}
+```
+
+## Running the Worker
+
+```bash
+# Drain all currently queued jobs and exit
+lynp queue:work . --once
+
+# Continuous worker daemon
+lynp queue:work .
+```
+
+Monitor queued, running, completed, and failed jobs live inside **Lyn Studio → Jobs & Queue** (`/_lyn/studio`).
+
+## Cron Task Scheduler (`Lyn::Schedule`)
+
+Register recurring tasks with fluent helpers or standard 5-field cron expressions (`min hour day month weekday`):
+
+```perl
+# bootstrap.pl
+Lyn::Schedule->every_minute('heartbeat', sub { Lyn::Cache->put('heartbeat', time()) });
+Lyn::Schedule->hourly('prune_cache', sub { Lyn::Cache->flush }, minute => 15);
+Lyn::Schedule->daily_at('nightly_digest', '02:30', sub { dispatch_job('send_digest') });
+Lyn::Schedule->weekly('sunday_backup', sub { dispatch_job('backup_db') }, day => 0, hhmm => '03:00');
+Lyn::Schedule->cron('every_10m', '*/10 * * * *', sub { Lyn::Events->emit('metrics.flush') });
+```
+
+Invoke every minute from system cron:
+
+```cron
+* * * * * cd /srv/myapp && lynp schedule:run . >> log/schedule.log 2>&1
+```

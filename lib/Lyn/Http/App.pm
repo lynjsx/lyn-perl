@@ -45,11 +45,17 @@ sub new ($class, %opts) {
     my $profiler = Lyn::RequestProfiler->new;
     my $studio   = Lyn::Studio->new($project, $profiler);
     return bless {
-        config   => $config,
-        project  => $project,
-        profiler => $profiler,
-        studio   => $studio,
+        config      => $config,
+        project     => $project,
+        profiler    => $profiler,
+        studio      => $studio,
+        middlewares => [],
     }, $class;
+}
+
+sub use ($self, $mw) {
+    push @{ $self->{middlewares} }, $mw;
+    return $self;
 }
 
 sub from_dir ($class, $dir = '.', %overrides) {
@@ -79,7 +85,12 @@ sub handle ($self, $req) {
     $self->{project}->reload_if_changed if $self->{config}->dev;
 
     my $path = $req->path;
-    my $res = eval { $self->_dispatch($req) };
+    my $chain = sub ($r) { $self->_dispatch($r) };
+    for my $mw (reverse @{ $self->{middlewares} }) {
+        my $next_fn = $chain;
+        $chain = sub ($r) { $mw->($r, $next_fn) };
+    }
+    my $res = eval { $chain->($req) };
     if (my $err = $@) {
         $res = $self->_handle_error($err, $req);
     }

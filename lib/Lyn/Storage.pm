@@ -1,0 +1,195 @@
+package Lyn::Storage;
+use v5.34;
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+
+our %DISKS;
+
+sub register ($class, $name, $disk) {
+    $DISKS{$name} = $disk;
+    return $disk;
+}
+
+sub disk ($class, $name = 'local') {
+    return $DISKS{$name} // die "Storage disk '$name' not registered";
+}
+
+sub reset ($class) { %DISKS = (); return 1; }
+
+package Lyn::Storage::LocalDisk;
+use v5.34;
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+use File::Spec;
+use File::Find;
+use File::Path qw(make_path);
+use File::Basename qw(dirname);
+
+sub new ($class, %opts) {
+    my $root = File::Spec->rel2abs($opts{root} // die('LocalDisk requires root => ...'));
+    make_path($root) unless -d $root;
+    my $prefix = $opts{public_prefix} // '/uploads';
+    $prefix =~ s{/*\z}{};
+    return bless { root => $root, public_prefix => $prefix }, $class;
+}
+
+sub _safe_path ($self, $key) {
+    my $clean = "$key";
+    $clean =~ tr{\\}{/};
+    $clean =~ s{\A/+}{};
+    die 'Path traversal not allowed' if grep { $_ eq '..' } split('/', $clean);
+    my $full = File::Spec->canonpath(File::Spec->catfile($self->{root}, $clean));
+    my $r    = File::Spec->canonpath($self->{root});
+    die 'Path escapes storage root' unless $full eq $r || index($full, "$r/") == 0;
+    return $full;
+}
+
+sub put ($self, $key, $content) {
+    my $path = $self->_safe_path($key);
+    make_path(dirname($path)) unless -d dirname($path);
+    my $bytes = (ref($content) && $content->can('bytes')) ? $content->bytes : "$content";
+    open my $fh, '>:raw', $path or die "Storage put failed: $!";
+    print $fh $bytes;
+    close $fh;
+    return "$key";
+}
+
+sub get ($self, $key) {
+    my $path = $self->_safe_path($key);
+    return undef unless -f $path;
+    open my $fh, '<:raw', $path or return undef;
+    local $/;
+    my $bytes = <$fh>;
+    close $fh;
+    return $bytes;
+}
+
+sub exists_key ($self, $key) { -f $self->_safe_path($key) ? 1 : 0 }
+
+sub delete_key ($self, $key) {
+    my $path = $self->_safe_path($key);
+    unlink $path if -f $path;
+    return 1;
+}
+
+sub list ($self, $prefix = '') {
+    my $base = $self->_safe_path($prefix);
+    return [] unless -d $base;
+    my $r = File::Spec->canonpath($self->{root});
+    my @out;
+    find(sub {
+        return unless -f $_;
+        my $full = File::Spec->canonpath($File::Find::name);
+        my $rel  = substr($full, length($r) + 1);
+        push @out, $rel;
+    }, $base);
+    return [ sort @out ];
+}
+
+sub url ($self, $key) {
+    my $k = "$key";
+    $k =~ s{\A/+}{};
+    return "$self->{public_prefix}/$k";
+}
+
+# Pure-Perl AWS Signature V4 S3 / Cloudflare R2 / MinIO client (zero CPAN deps!)
+package Lyn::Storage::S3Disk;
+use v5.34;
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+use Digest::SHA qw(sha256_hex hmac_sha256 hmac_sha256_hex);
+use POSIX qw(strftime);
+use HTTP::Tiny;
+
+sub new ($class, %opts) {
+    my $bucket = $opts{bucket} // die('S3Disk requires bucket => ...');
+    my $region = $opts{region} // 'auto';
+    my $ep     = $opts{endpoint} // "https://$bucket.s3.$region.amazonaws.com";
+    $ep =~ s{/*\z}{};
+    return bless {
+        bucket     => $bucket,
+        access_key => $opts{access_key} // '',
+        secret_key => $opts{secret_key} // '',
+        region     => $region,
+        endpoint   => $ep,
+    }, $class;
+}
+
+sub _uri_encode ($s) {
+    my $str = "$s";
+    utf8::encode($str) if utf8::is_utf8($str);
+    $str =~ s/([^A-Za-z0-9\-_.~])/sprintf('%%%02X', ord($1))/ge;
+    return $str;
+}
+
+sub _encode_key ($key) {
+    my $k = "$key";
+    $k =~ s{\A/+}{};
+    return join('/', map { _uri_encode($_) } split('/', $k));
+}
+
+sub _signing_key ($self, $date_stamp) {
+    my $k_date    = hmac_sha256($date_stamp, 'AWS4' . $self->{secret_key});
+    my $k_region  = hmac_sha256($self->{region}, $k_date);
+    my $k_service = hmac_sha256('s3', $k_region);
+    return hmac_sha256('aws4_request', $k_service);
+}
+
+sub signed_url ($self, $key, %opts) {
+    my $method     = uc($opts{method}  // 'GET');
+    my $expires    = int($opts{expires} // 3600);
+    my $epoch      = $opts{now} // time();
+    my $amz_date   = strftime('%Y%m%dT%H%M%SZ', gmtime($epoch));
+    my $date_stamp = strftime('%Y%m%d', gmtime($epoch));
+    my $scope      = "$date_stamp/$self->{region}/s3/aws4_request";
+
+    my $full_url = "$self->{endpoint}/" . _encode_key($key);
+    my ($host, $path) = $full_url =~ m{\Ahttps?://([^/]+)(/.*)\z};
+
+    my %q = (
+        'X-Amz-Algorithm'     => 'AWS4-HMAC-SHA256',
+        'X-Amz-Credential'    => "$self->{access_key}/$scope",
+        'X-Amz-Date'          => $amz_date,
+        'X-Amz-Expires'       => "$expires",
+        'X-Amz-SignedHeaders' => 'host',
+    );
+    my $canon_qs  = join('&', map { _uri_encode($_) . '=' . _uri_encode($q{$_}) } sort keys %q);
+    my $canon_req = join("\n", $method, $path, $canon_qs, "host:$host\n", 'host', 'UNSIGNED-PAYLOAD');
+    my $sts       = join("\n", 'AWS4-HMAC-SHA256', $amz_date, $scope, sha256_hex($canon_req));
+    my $sig       = hmac_sha256_hex($sts, $self->_signing_key($date_stamp));
+
+    return "$full_url?$canon_qs&X-Amz-Signature=$sig";
+}
+
+sub put ($self, $key, $content, %opts) {
+    my $url = $self->signed_url($key, method => 'PUT', expires => 300);
+    my $ct  = $opts{content_type} // 'application/octet-stream';
+    my $res = HTTP::Tiny->new->request('PUT', $url, {
+        headers => { 'Content-Type' => $ct },
+        content => "$content",
+    });
+    die "S3 PUT failed (HTTP $res->{status}): $res->{content}" unless $res->{success};
+    return "$key";
+}
+
+sub get ($self, $key) {
+    my $url = $self->signed_url($key, method => 'GET', expires => 300);
+    my $res = HTTP::Tiny->new->get($url);
+    return undef if $res->{status} == 404;
+    die "S3 GET failed (HTTP $res->{status})" unless $res->{success};
+    return $res->{content};
+}
+
+sub delete_key ($self, $key) {
+    my $url = $self->signed_url($key, method => 'DELETE', expires => 300);
+    my $res = HTTP::Tiny->new->request('DELETE', $url);
+    return ($res->{success} || $res->{status} == 404) ? 1 : 0;
+}
+
+1;

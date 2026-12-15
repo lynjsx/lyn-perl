@@ -27,9 +27,11 @@ sub run ($class, @argv) {
     return $class->_cmd_check(@argv)    if $cmd eq 'check';
     return $class->_cmd_list(@argv)     if $cmd eq 'list';
     return $class->_cmd_compile(@argv)  if $cmd eq 'compile';
-    return $class->_cmd_cache(@argv)    if $cmd eq 'cache';
-    return $class->_cmd_clear(@argv)    if $cmd eq 'clear';
-    return $class->_cmd_lsp(@argv)      if $cmd eq 'lsp';
+    return $class->_cmd_cache(@argv)        if $cmd eq 'cache';
+    return $class->_cmd_clear(@argv)        if $cmd eq 'clear';
+    return $class->_cmd_queue_work(@argv)   if $cmd eq 'queue:work';
+    return $class->_cmd_schedule_run(@argv) if $cmd eq 'schedule:run';
+    return $class->_cmd_lsp(@argv)          if $cmd eq 'lsp';
 
     warn "Unknown lynp command: $cmd\n";
     $class->_cmd_help();
@@ -47,13 +49,14 @@ lynp — Lyn Perl (.lynp) CLI
 
 Usage:
   lynp new <dir>                         Scaffold a new zero-dep Lyn Perl app
-  lynp serve [dir] [--port N] [--host H] Start pure-Perl DevServer + Lyn Studio
-  lynp check [dir] [--format text|json|github]  Compile & check all .lynp files
-  lynp list  [dir] [--json]              List pages, JSON endpoints, and RPCs
-  lynp compile <file.lynp> [--js]        Inspect compiled Perl or JS output
-  lynp cache [dir]                       Pre-compile .lynp files into .lyn-cache/
-  lynp clear [dir]                       Remove .lyn-cache/
-  lynp lsp                               Start built-in stdio LSP 3.17 server
+  lynp serve [dir] [--port N] [--host H] [--split=api|ui]  Start DevServer + Lyn Studio
+  lynp check [dir] [--format text|json|github]             Compile & check all .lynp files
+  lynp list  [dir] [--json]                                List pages, JSON endpoints, and RPCs
+  lynp compile <file.lynp> [--js]                          Inspect compiled Perl or JS output
+  lynp cache [dir] / clear [dir]                           Pre-compile or clear .lyn-cache/
+  lynp queue:work [dir] [--once]                           Process durable background jobs
+  lynp schedule:run [dir]                                  Execute due cron scheduled tasks
+  lynp lsp                                                 Start built-in stdio LSP 3.17 server
   lynp version                           Print version
 HELP
     return 0;
@@ -142,20 +145,54 @@ INDEX
 }
 
 sub _cmd_serve ($class, @argv) {
-    my ($dir, $port, $host) = ('.', undef, undef);
+    my ($dir, $port, $host, $split) = ('.', undef, undef, undef);
     while (@argv) {
         my $a = shift @argv;
-        if ($a eq '--port' || $a eq '-p')    { $port = shift @argv; }
-        elsif ($a eq '--host' || $a eq '-h') { $host = shift @argv; }
-        else                                 { $dir  = $a; }
+        if ($a eq '--port' || $a eq '-p')    { $port  = shift @argv; }
+        elsif ($a eq '--host' || $a eq '-h') { $host  = shift @argv; }
+        elsif ($a =~ /\A--(?:split|only)=(.+)\z/) { $split = $1; }
+        elsif ($a eq '--split' || $a eq '--only') { $split = shift @argv; }
+        else                                 { $dir   = $a; }
     }
     my $app = Lyn::Http::App->from_dir($dir);
+    if (defined $split) {
+        $ENV{LYN_SPLIT_ROLE} = $split;
+        print "Lyn Perl split service role: $split\n";
+    }
     my $srv = Lyn::Http::DevServer->new(
         app  => $app,
         host => $host // $app->config->host,
         port => defined($port) ? int($port) : $app->config->port,
     );
     $srv->run;
+    return 0;
+}
+
+sub _cmd_queue_work ($class, @argv) {
+    my ($dir, $once) = ('.', 0);
+    while (@argv) {
+        my $a = shift @argv;
+        if ($a eq '--once') { $once = 1; }
+        else                { $dir = $a; }
+    }
+    Lyn::Project->new(Lyn::Config->load($dir))->load;
+    if ($once) {
+        my $ran = Lyn::Queue->work_all;
+        print 'Processed ' . scalar(@$ran) . " job(s).\n";
+        return 0;
+    }
+    print "Lyn Perl queue worker started (Ctrl+C to stop)...\n";
+    while (1) {
+        my $j = Lyn::Queue->work_next;
+        select(undef, undef, undef, $j ? 0.05 : 0.5);
+    }
+}
+
+sub _cmd_schedule_run ($class, @argv) {
+    my $dir = shift @argv // '.';
+    Lyn::Project->new(Lyn::Config->load($dir))->load;
+    my $ran = Lyn::Schedule->run_due;
+    print @$ran ? 'Ran scheduled task(s): ' . join(', ', @$ran) . "\n" : "No scheduled tasks due.\n";
     return 0;
 }
 

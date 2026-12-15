@@ -5,10 +5,20 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 
-our $VERSION = '0.1.0';
+our $VERSION = '0.2.0';
 
 use Lyn::Errors;
+use Lyn::Env;
 use Lyn::Config;
+use Lyn::Db;
+use Lyn::Cache;
+use Lyn::Queue;
+use Lyn::Schedule;
+use Lyn::Storage;
+use Lyn::Mail;
+use Lyn::Auth;
+use Lyn::Events;
+use Lyn::Service;
 
 sub version ($class = 'Lyn') { $VERSION }
 

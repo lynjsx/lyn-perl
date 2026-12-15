@@ -9,6 +9,16 @@ use Exporter 'import';
 use Scalar::Util qw(blessed);
 
 use Lyn::Errors;
+use Lyn::Env;
+use Lyn::Db;
+use Lyn::Cache;
+use Lyn::Queue;
+use Lyn::Schedule;
+use Lyn::Storage;
+use Lyn::Mail;
+use Lyn::Auth;
+use Lyn::Events;
+use Lyn::Service;
 use Lyn::Runtime::RawHtml;
 use Lyn::Runtime::Page;
 use Lyn::Runtime::ZIndex;
@@ -16,13 +26,30 @@ use Lyn::Runtime::LiveHub;
 use Lyn::Runtime::ComponentContext;
 
 our @EXPORT = qw(
-    Page raw_html z_index z_index_next z_index_release live_notify navigate
+    Page Env Db Cache Queue Schedule Storage Mail Auth Events Service
+    env dispatch_job job_progress emit_event
+    raw_html z_index z_index_next z_index_release live_notify navigate
     trim validate min max sum
     route auth rate_limit
     _lyn_esc _lyn_attr _lyn_render_child _lyn_render_attr _lyn_bool
 );
 
-sub Page () { 'Lyn::Runtime::Page' }
+sub Page ()     { 'Lyn::Runtime::Page' }
+sub Env ()      { 'Lyn::Env' }
+sub Db ()       { 'Lyn::Db' }
+sub Cache ()    { 'Lyn::Cache' }
+sub Queue ()    { 'Lyn::Queue' }
+sub Schedule () { 'Lyn::Schedule' }
+sub Storage ()  { 'Lyn::Storage' }
+sub Mail ()     { 'Lyn::Mail' }
+sub Auth ()     { 'Lyn::Auth' }
+sub Events ()   { 'Lyn::Events' }
+sub Service ()  { 'Lyn::Service' }
+
+sub env ($key, $default = undef)            { Lyn::Env->get($key, $default) }
+sub dispatch_job ($name, $p = {}, %opts)    { Lyn::Queue->dispatch($name, $p, %opts) }
+sub job_progress ($id)                      { Lyn::Queue->progress($id) }
+sub emit_event ($name, $payload = {})       { Lyn::Events->emit($name, $payload) }
 
 sub raw_html ($html = '') {
     return Lyn::Runtime::RawHtml->new($html);

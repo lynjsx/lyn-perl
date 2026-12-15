@@ -1,0 +1,95 @@
+# Database, Query Builder, Models & Migrations
+
+`Lyn::Db` ships a **zero-CPAN-dependency SQLite3 database layer** with a fluent Query Builder, lightweight `Lyn::Db::Model` (with automatic `live()` notifications), and SQL `Lyn::Db::Migrator` — plus seamless pluggable support for any **`DBI` `$dbh`** (`DBD::SQLite`, `DBD::Pg`, `DBD::mysql`, `DBD::ODBC`).
+
+## Lazy Registration vs Eager Connection
+
+Use `Lyn::Db->register` so requests that never touch the database incur **zero** connection or SQLite PRAGMA overhead, and keep `wal => 1` opt-in:
+
+```perl
+# bootstrap.pl
+use Lyn::Db;
+use Lyn::Env;
+
+Lyn::Db->register(sub {
+    return Lyn::Db->connect(Lyn::Env->get('DB_PATH', 'storage/app.sqlite3'), wal => 1);
+});
+
+# Or plug in any existing DBI handle (PostgreSQL, MySQL, MariaDB, SQLite, ODBC):
+# use DBI;
+# my $dbh = DBI->connect($ENV{DATABASE_URL}, $user, $pass, { RaiseError => 1 });
+# Lyn::Db->connect(':dbi:', dbh => $dbh);
+```
+
+### Multiple Named Connections
+
+```perl
+Lyn::Db->connect('storage/main.sqlite3',      name => 'default');
+Lyn::Db->connect('storage/analytics.sqlite3', name => 'analytics');
+
+my $events = Lyn::Db->table('page_views', 'analytics')->limit(50)->get;
+```
+
+## Fluent Query Builder
+
+```perl
+# Insert (returns new integer row id on SQLite)
+my $id = Lyn::Db->table('tasks')->insert({
+    title    => 'Ship v0.2',
+    col      => 'todo',
+    priority => 'high',
+});
+
+# Query with chained clauses
+my $high = Lyn::Db->table('tasks')
+    ->select('id', 'title', 'col')
+    ->where('priority', 'high')
+    ->where('col', 'IN', ['todo', 'doing'])
+    ->order_by('id', 'DESC')
+    ->limit(20)
+    ->offset(0)
+    ->get;
+
+my $task   = Lyn::Db->table('tasks')->where('id', $id)->first;
+my $done_n = Lyn::Db->table('tasks')->where('col', 'done')->count;
+my $open   = Lyn::Db->table('tasks')->where('col', '!=', 'done')->exists_any;
+
+# Update & Delete
+Lyn::Db->table('tasks')->where('id', $id)->update({ col => 'done' });
+Lyn::Db->table('tasks')->where('id', $id)->delete_rows;
+```
+
+## Lightweight Models with Automatic `live()` Sync
+
+Subclass `Lyn::Db::Model` and set `live_channel` so `create`, `update_by_id`, and `destroy` broadcast immediately to `live()` browser subscribers:
+
+```perl
+package App::Model::Task {
+    use parent -norequire, 'Lyn::Db::Model';
+    sub table_name   { 'tasks' }
+    sub live_channel { 'tasks' }
+}
+
+my $task = App::Model::Task->create({ title => 'Build ORM', col => 'todo', priority => 'high' });
+App::Model::Task->update_by_id($task->{id}, { col => 'done' });
+App::Model::Task->destroy($task->{id});
+```
+
+## Schema Migrations (`Lyn::Db::Migrator`)
+
+Forward-only migrations tracked automatically in `_lyn_migrations`:
+
+```perl
+my $migrator = Lyn::Db::Migrator->new;
+$migrator->run([
+    ['001_create_tasks', <<'SQL'],
+        CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            col TEXT NOT NULL DEFAULT 'todo',
+            priority TEXT NOT NULL DEFAULT 'medium'
+        );
+SQL
+    ['002_add_assignee', "ALTER TABLE tasks ADD COLUMN assignee TEXT DEFAULT 'Team';"],
+]);
+```

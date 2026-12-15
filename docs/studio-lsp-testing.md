@@ -1,0 +1,48 @@
+# Lyn Studio, LSP 3.17 & `AppTester`
+
+## Unified Lyn Studio (`/_lyn/studio`)
+
+Auto-enabled during development, **Lyn Studio** delivers the exact same dark/light Developer Management UI across Lyn PHP, Lyn Rails, Lyn Go, and Lyn Perl:
+
+- **Overview & Redacted ENV**: Perl version, `.lynp` file count, Static vs Interactive split, and redacted `LYN_*`/`PLACK_*`/`MOJO_*`/`DANCER_*` variables
+- **Routes & RPC Playground**: Inspect pages & endpoints and run any Perl Server RPC directly with timing + formatted JSON output
+- **Live Hub**: Inspect live cursor/channels and broadcast test notifications to connected browsers
+- **Jobs & Queue**: Track queued, running, completed, and failed background jobs with live percentage progress
+- **Request Profiler**: Live HTTP/RPC timing log with 4xx/5xx error filtering
+- **Diagnostics**: Static `.lynp` check + per-file emitted JS bytes, runtime modules, and tree-shaken `__pe.pl` helpers
+
+## Built-In Language Server (`lynp lsp`)
+
+Zero-dependency stdio **LSP 3.17** server for Neovim, Helix, Emacs, and VS Code:
+- Live `.lynp` diagnostics on `didOpen` / `didChange`
+- Document outline (`documentSymbol`) distinguishing Static (0 B JS) vs Interactive Islands, Endpoints, and Server RPCs
+- Completions and Markdown hover docs for `state`, `context`, `live`, `call`, `Page->*`, `navigate`, `live_notify`, `z_index*`, `validate`, `route`, `auth`, and `rate_limit`
+
+## Testing with `Lyn::Testing::AppTester`
+
+Test SSR pages, Server RPCs, auth guards, live channels, Studio APIs, and multipart uploads directly in `Test::More` with zero network overhead:
+
+```perl
+use v5.34;
+use Test::More;
+use Lyn::Testing::AppTester;
+
+my $t = Lyn::Testing::AppTester->from_dir('examples/taskboard');
+
+# SSR HTML + 0-JS static page
+$t->get('/')->assert_ok->assert_see('data-pe-comp="TaskBoard"');
+$t->get('/about')->assert_ok->assert_see('About TaskBoard');
+
+# Server RPC + validation
+$t->rpc('move_task', [ 't4', 'done' ])->assert_ok->assert_json_path('ok', 1);
+
+# Multipart upload
+$t->post_multipart('/api/upload', files => [
+    { field => 'file', filename => 'spec.txt', content_type => 'text/plain', bytes => 'hello' },
+])->assert_ok->assert_json_path('filename', 'spec.txt');
+
+# Studio Queue API
+$t->get('/_lyn/studio/api/queue')->assert_ok->assert_json_path('failed', 0);
+
+done_testing;
+```

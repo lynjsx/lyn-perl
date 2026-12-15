@@ -1,0 +1,151 @@
+{
+ "params": "{php,global}",
+ "helpers": {
+  "isHash": "function isHash(r){return null!==r&&\"object\"==typeof r&&!Array.isArray(r)}",
+  "toStr": "function toStr(n){return null==n?\"\":String(n)}",
+  "toNum": "function toNum(u){const N=Number(u);return Number.isNaN(N)?0:N}"
+ },
+ "functions": {
+  "truthy": "truthy:l=>!1!==l&&null!=l&&\"\"!==l&&0!==l&&\"0\"!==l",
+  "str": "str:r=>toStr(r)",
+  "num": "num:m=>toNum(m)",
+  "defined": "defined:d=>null!=d",
+  "ref": "ref:r=>Array.isArray(r)?\"ARRAY\":isHash(r)?\"HASH\":\"function\"==typeof r?\"CODE\":\"\"",
+  "uc": "uc:o=>toStr(o).toUpperCase()",
+  "lc": "lc:o=>toStr(o).toLowerCase()",
+  "ucfirst": "ucfirst(t){const r=toStr(t);return 0===r.length?\"\":r[0].toUpperCase()+r.slice(1)}",
+  "lcfirst": "lcfirst(t){const r=toStr(t);return 0===r.length?\"\":r[0].toLowerCase()+r.slice(1)}",
+  "trim": "trim:r=>toStr(r).trim()",
+  "chomp": "chomp:r=>toStr(r).replace(/(?:\\r\\n|\\r|\\n)$/,\"\")",
+  "length": "length:t=>toStr(t).length",
+  "substr": "substr(t,r,s){const e=toStr(t),o=r<0?Math.max(0,e.length+r):r;return void 0===s?e.slice(o):e.slice(o,o+s)}",
+  "index": "index:(t,o,r)=>toStr(t).indexOf(toStr(o),r||0)",
+  "rindex": "rindex(t,r,o){const n=toStr(t);return void 0===o?n.lastIndexOf(toStr(r)):n.lastIndexOf(toStr(r),o)}",
+  "join": "join(r,...o){const n=[];for(const r of o)Array.isArray(r)?n.push(...r):n.push(r);return n.map(r=>null==r?\"\":String(r)).join(toStr(r))}",
+  "split": "split(t,i,r){const s=toStr(i);if(t instanceof RegExp)return void 0===r?s.split(t):s.split(t,r);if(\" \"===t){const t=s.trim();return\"\"===t?[]:t.split(/\\s+/)}return void 0===r?s.split(toStr(t)):s.split(toStr(t),r)}",
+  "sprintf": "sprintf(t,...r){let e=0;return toStr(t).replace(/%(\\.(\\d+))?([dfs])/g,(t,n,o,u)=>{const a=r[e++];return\"d\"===u?String(Math.trunc(toNum(a))):\"f\"===u?toNum(a).toFixed(o?parseInt(o,10):6):toStr(a)})}",
+  "int": "int:t=>Math.trunc(toNum(t))",
+  "abs": "abs:a=>Math.abs(toNum(a))",
+  "scalar": "scalar:a=>Array.isArray(a)?a.length:isHash(a)?Object.keys(a).length:a",
+  "keys": "keys:s=>isHash(s)?Object.keys(s):[]",
+  "values": "values:a=>isHash(a)?Object.values(a):[]",
+  "exists": "exists:(t,r)=>!!isHash(t)&&Object.prototype.hasOwnProperty.call(t,String(r))",
+  "map": "map:(a,r)=>Array.isArray(a)?a.map((a,m)=>r(a,m)):[]",
+  "grep": "grep:(r,a)=>Array.isArray(r)?r.filter((r,t)=>pl.truthy(a(r,t))):[]",
+  "reverse": "reverse:r=>Array.isArray(r)?r.slice().reverse():Array.from(toStr(r)).reverse().join(\"\")",
+  "sort": "sort(r,t){if(!Array.isArray(r))return[];const o=r.slice();return t?o.sort(t):o.sort((r,t)=>toStr(r).localeCompare(toStr(t)))}",
+  "min": "min(...n){const r=1===n.length&&Array.isArray(n[0])?n[0]:n;return r.length?Math.min(...r.map(toNum)):null}",
+  "max": "max(...a){const r=1===a.length&&Array.isArray(a[0])?a[0]:a;return r.length?Math.max(...r.map(toNum)):null}",
+  "sum": "sum(r,t){if(!Array.isArray(r))return 0;let e=0;for(let u=0;u<r.length;u++)e+=toNum(t?t(r[u],u):r[u]);return e}",
+  "range": "range(r,e){const n=[];for(let o=r;o<=e;o++)n.push(o);return n}",
+  "z_index": "z_index:(o,t)=>(({base:0,dropdown:1e3,sticky:1100,overlay:1200,modal:1300,popover:1400,toast:1500,tooltip:1600}[toStr(o||\"base\")]??0)+toNum(t))",
+  "z_index_next": "z_index_next(l){const n=global.__lynZ||(global.__lynZ={}),o=toStr(l||\"modal\"),_=(void 0!==n[o]?n[o]:pl.z_index(o,0))+1;return n[o]=_,_}",
+  "z_index_release": "z_index_release(l,a){const n=global.__lynZ||(global.__lynZ={}),_=toStr(l||\"modal\");return n[_]===a&&(n[_]=Math.max(pl.z_index(_,0),a-1)),null}"
+ },
+ "needs": {
+  "isHash": [],
+  "toStr": [],
+  "toNum": [],
+  "truthy": [],
+  "str": [
+   "toStr"
+  ],
+  "num": [
+   "toNum"
+  ],
+  "defined": [],
+  "ref": [
+   "isHash"
+  ],
+  "uc": [
+   "toStr"
+  ],
+  "lc": [
+   "toStr"
+  ],
+  "ucfirst": [
+   "toStr"
+  ],
+  "lcfirst": [
+   "toStr"
+  ],
+  "trim": [
+   "toStr"
+  ],
+  "chomp": [
+   "toStr"
+  ],
+  "length": [
+   "toStr"
+  ],
+  "substr": [
+   "toStr"
+  ],
+  "index": [
+   "toStr"
+  ],
+  "rindex": [
+   "toStr"
+  ],
+  "join": [
+   "toStr"
+  ],
+  "split": [
+   "toStr"
+  ],
+  "sprintf": [
+   "toStr",
+   "toNum"
+  ],
+  "int": [
+   "toNum"
+  ],
+  "abs": [
+   "toNum"
+  ],
+  "scalar": [
+   "isHash"
+  ],
+  "keys": [
+   "isHash"
+  ],
+  "values": [
+   "isHash"
+  ],
+  "exists": [
+   "isHash"
+  ],
+  "map": [],
+  "grep": [
+   "truthy"
+  ],
+  "reverse": [
+   "toStr"
+  ],
+  "sort": [
+   "toStr"
+  ],
+  "min": [
+   "toNum"
+  ],
+  "max": [
+   "toNum"
+  ],
+  "sum": [
+   "toNum"
+  ],
+  "range": [],
+  "z_index": [
+   "toStr",
+   "toNum"
+  ],
+  "z_index_next": [
+   "z_index",
+   "toStr"
+  ],
+  "z_index_release": [
+   "z_index",
+   "toStr"
+  ]
+ }
+}

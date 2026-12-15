@@ -1,0 +1,123 @@
+# Components, State & JSX in Perl
+
+In `.lynp` files, **PascalCase subroutines** (`sub Counter(...)`) are JSX components, and **lowercase subroutines** (`sub save_task(...)`) are Perl server functions or HTTP endpoints.
+
+## Static Components (0 Bytes of JS)
+
+A component that does not declare reactive state or event handlers compiles strictly to fast server-side Perl HTML generation and ships **0 bytes of JavaScript**:
+
+```perl
+sub Badge($label = 'Perl', $tone = 'info') {
+    return <span class={"badge badge-$tone"}>{uc($label)}</span>;
+}
+```
+
+HTML entities in static text (like `&amp;`, `&rarr;`, `&times;`) are preserved cleanly without double-escaping, while dynamic `{...}` expressions are always HTML-escaped unless wrapped in `raw_html($trusted)`.
+
+## Reactive State & Derived Values
+
+Declare reactive state with `state($initial)`. Any `my $derived = ...;` expression referencing reactive variables updates automatically in the DOM:
+
+```perl
+sub Counter($initial = 1) {
+    my $count  = state($initial);
+    my $double = $count * 2;
+    my $label  = $count == 1 ? '1 item' : "$count items";
+
+    return (
+        <div class="counter">
+            <p>{$label} (2x = {$double})</p>
+            <button onClick={sub { $count++; }}>Increment</button>
+            <button onClick={sub { $count = 0; }}>Reset</button>
+        </div>
+    );
+}
+```
+
+## Shared Context Across Islands
+
+Use `context('key', $default)` to share reactive state between multiple islands on the same page (and across SPA navigations):
+
+```perl
+sub CartBadge() {
+    my $cart = context('cart', []);
+    return <span class="pill">Cart ({scalar(@{$cart})})</span>;
+}
+
+sub AddToCart($sku = 'PERL-1') {
+    my $cart = context('cart', []);
+    return (
+        <button onClick={sub { push @{$cart}, $sku; }}>
+            Add {$sku}
+        </button>
+    );
+}
+```
+
+## Lists with Perl `map` and `grep`
+
+Idiomatic Perl list pipelines compile directly to reactive virtual DOM blocks with tree-shaken `__pe.pl.map` and `__pe.pl.grep` helpers:
+
+```perl
+sub TodoList() {
+    my $items  = state([ { id => 1, title => 'Write .lynp', done => 0 } ]);
+    my $filter = state('all');
+
+    return (
+        <ul>
+            {map {
+                my $item = $_;
+                <li class={$item->{done} ? 'done' : ''}>{$item->{title}}</li>
+            } grep {
+                $filter eq 'all' || !$_->{done}
+            } @{$items}}
+        </ul>
+    );
+}
+```
+
+Supported Perl-in-browser helpers (tree-shaken via `runtime/dist/perl.json`): `uc`, `lc`, `ucfirst`, `lcfirst`, `trim`, `chomp`, `length`, `substr`, `index`, `rindex`, `join`, `split`, `sprintf`, `int`, `abs`, `scalar`, `keys`, `values`, `exists`, `defined`, `ref`, `map`, `grep`, `reverse`, `sort`, `min`, `max`, `sum`, `z_index`, `z_index_next`, `z_index_release`.
+
+## HTML5 Drag-and-Drop (Zero JavaScript)
+
+Every DOM event handler receives `$e` (even inside dynamically rendered `map`/`grep` blocks) and can mutate `dataTransfer` directly:
+
+```perl
+<div class="col"
+     onDragOver={sub ($e) { $e->preventDefault(); $e->dataTransfer->dropEffect = 'move'; }}
+     onDrop={sub ($e) {
+         $e->preventDefault();
+         my $id = $dragging || $e->dataTransfer->getData('text/plain');
+         $tasks = move_task($id, $col) if length($id);
+     }}>
+    {map {
+        my $t = $_;
+        <div class="card" draggable="true"
+             onDragStart={sub ($e) {
+                 $dragging = $t->{id};
+                 $e->dataTransfer->effectAllowed = 'move';
+                 $e->dataTransfer->setData('text/plain', $t->{id});
+             }}>
+            {$t->{title}}
+        </div>
+    } @{$col_tasks}}
+</div>
+```
+
+## Reactive `Page->*`, Shallow Navigation & `z_index`
+
+- **Reactive `<title>` / `<head>` / redirects**:
+  ```perl
+  Page->title("Tasks (" . scalar(@{$tasks}) . ")");
+  Page->head('<meta name="description" content="TaskBoard" />');
+  ```
+- **Shallow URL updates** (updates History API without reloading the page):
+  ```perl
+  navigate('/?priority=high', shallow => 1);
+  ```
+- **Semantic z-index stack manager** (`base`, `dropdown`, `sticky`, `overlay`, `modal`, `popover`, `toast`, `tooltip`):
+  ```perl
+  my $z = state(1300);
+  # On open:  $z = z_index_next('modal');
+  # On close: z_index_release('modal', $z);
+  ```

@@ -1,0 +1,596 @@
+package Lyn::Compiler::PerlEmitter;
+use v5.34;
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+
+use Lyn::Compiler::Analyzer;
+
+my %VOID_TAGS = map { $_ => 1 } qw(
+    area base br col embed hr img input link meta param source track wbr
+);
+
+sub new ($class, $analysis, %opts) {
+    return bless {
+        analysis => $analysis,
+        pkg      => $opts{package} // 'Lyn::Compiled::File',
+        jsx      => $analysis->{jsx_nodes} // [],
+    }, $class;
+}
+
+sub emit ($self) {
+    my $a   = $self->{analysis};
+    my $pkg = $self->{pkg};
+
+    my @lines = (
+        "package $pkg;",
+        "use v5.34;",
+        "use strict;",
+        "use warnings;",
+        "use feature 'signatures';",
+        "no warnings 'experimental::signatures';",
+        "use JSON::PP ();",
+        "use Lyn::Runtime::Helpers;",
+        "use Lyn::Runtime::ComponentContext;",
+        "",
+    );
+
+    # Emit top-level statements (`use ...;`, `our ...;`, etc.)
+    if (length($a->{top_level_code} // '')) {
+        push @lines, $a->{top_level_code}, "";
+    }
+
+    # Emit lowercase helper / server / endpoint functions
+    for my $fn (@{ $a->{functions} }) {
+        push @lines, $self->_emit_function($fn), "";
+    }
+
+    # Emit components + collect binding plans for JsEmitter
+    my %plans;
+    for my $comp (@{ $a->{components} }) {
+        my ($perl_code, $plan) = $self->_emit_component($comp);
+        $plans{ $comp->{name} } = $plan;
+        push @lines, $perl_code, "";
+    }
+
+    push @lines, "1;";
+    return {
+        package   => $pkg,
+        perl_code => join("\n", @lines) . "\n",
+        plans     => \%plans,
+    };
+}
+
+sub _emit_function ($self, $fn) {
+    my $sig = _build_perl_sig($fn->{params});
+    my $body = $fn->{body};
+    # Replace any JSX placeholders inside helper functions as static HTML
+    $body =~ s/__lyn_jsx__\((\d+)\)/$self->_emit_static_jsx($self->{jsx}[$1])/ge;
+    return "sub $fn->{name} ($sig) {\n$body\n}";
+}
+
+sub _emit_component ($self, $comp) {
+    my $name = $comp->{name};
+    my $is_interactive = $comp->{is_interactive} ? 1 : 0;
+
+    my %reactive;
+    my %state_set;
+    my %context_map;
+    my %call_runners;
+    my %derived_map;
+    my %local_handlers;
+    my %prop_set = map { $_->{name} => 1 } @{ $comp->{params} };
+
+    for my $sv (@{ $comp->{state_vars} }) {
+        $reactive{ $sv->{name} } = 1;
+        $state_set{ $sv->{name} } = 1;
+    }
+    for my $cv (@{ $comp->{context_vars} }) {
+        $reactive{ $cv->{name} } = 1;
+        $state_set{ $cv->{name} } = 1;
+        $context_map{ $cv->{name} } = $cv->{key_code};
+    }
+    for my $lv (@{ $comp->{live_vars} }) {
+        $reactive{ $lv->{name} } = 1;
+        $state_set{ $lv->{name} } = 1;
+    }
+    for (my $ci = 0; $ci < @{ $comp->{call_specs} }; $ci++) {
+        my $cs = $comp->{call_specs}[$ci];
+        for my $slot (qw(data status error loading progress)) {
+            if (defined $cs->{vars}{$slot}) {
+                $reactive{ $cs->{vars}{$slot} } = 1;
+                $state_set{ $cs->{vars}{$slot} } = 1;
+            }
+        }
+        if (defined $cs->{vars}{run}) {
+            $call_runners{ $cs->{vars}{run} } = $ci;
+        }
+    }
+    for my $dv (@{ $comp->{derived_vars} }) {
+        $reactive{ $dv->{name} } = 1;
+        $derived_map{ $dv->{name} } = $dv->{expr_code};
+    }
+    for my $lh (@{ $comp->{local_handlers} }) {
+        $local_handlers{ $lh->{name} } = $lh->{code};
+    }
+
+    my $plan = {
+        name           => $name,
+        is_interactive => $is_interactive,
+        state_vars     => \%state_set,
+        context_vars   => $comp->{context_vars},
+        live_vars      => $comp->{live_vars},
+        call_specs     => $comp->{call_specs},
+        call_runners   => \%call_runners,
+        derived_vars   => \%derived_map,
+        prop_vars      => \%prop_set,
+        local_handlers => \%local_handlers,
+        page_bindings  => $comp->{page_bindings},
+        uses_page_path => $comp->{uses_page_path},
+        uses_nav       => $comp->{uses_nav},
+        events         => [],
+        texts          => [],
+        attrs          => [],
+        blocks         => [],
+        el_seq         => 0,
+        text_seq       => 0,
+        block_seq      => 0,
+        root_tagged    => 0,
+    };
+
+    # Component receives `%__lyn_p` (hashref of props) so named props & defaults work cleanly
+    my @header;
+    push @header, "sub $name (\$__lyn_props = {}) {";
+    push @header, "    \$__lyn_props = {} unless ref(\$__lyn_props) eq 'HASH';";
+    for my $p (@{ $comp->{params} }) {
+        my $pn = $p->{name};
+        my $def = defined($p->{default}) ? $p->{default} : 'undef';
+        push @header, "    my \$$pn = exists \$__lyn_props->{'$pn'} ? \$__lyn_props->{'$pn'} : ($def);";
+    }
+
+    if ($is_interactive) {
+        push @header, "    my \$__lyn_ctx = Lyn::Runtime::ComponentContext->current;";
+        push @header, "    my \$__lyn_id  = \$__lyn_ctx ? \$__lyn_ctx->next_island_id : 'i1';";
+        push @header, "    my \%__lyn_live = ();";
+    }
+
+    # Pre-declare reactive variables so $__lyn_finish closure captures all of them cleanly
+    my @state_names = sort keys %state_set;
+    if ($is_interactive && @state_names) {
+        push @header, "    my (" . join(', ', map { "\$$_" } @state_names) . ");";
+    }
+
+    my @body_lines;
+    my $stmts = $comp->{stmts};
+    my $n = scalar(@$stmts);
+
+    for (my $i = 0; $i < $n; $i++) {
+        my $raw = $stmts->[$i];
+        my $s = $raw;
+        $s =~ s/^\s+|\s+$//g;
+        next unless length($s);
+        my $is_last = ($i == $n - 1);
+
+        # 1. `my ($d, $st, $e, $l, $run, $prog) = call(...);`
+        if ($s =~ /\Amy\s*\(([^)]+)\)\s*=\s*call\s*\((.*)\)\s*;?\z/s) {
+            my $spec = Lyn::Compiler::Analyzer::_parse_call_spec($1, $2, $self->{analysis}{file}, $comp->{line});
+            my $v = $spec->{vars};
+            push @body_lines, "    \$$v->{data} = undef;"                 if defined $v->{data};
+            push @body_lines, "    \$$v->{status} = 'idle';"              if defined $v->{status};
+            push @body_lines, "    \$$v->{error} = undef;"                if defined $v->{error};
+            push @body_lines, "    \$$v->{loading} = JSON::PP::false;"    if defined $v->{loading};
+            push @body_lines, "    \$$v->{progress} = 0;"                 if defined $v->{progress};
+            push @body_lines, "    my \$$v->{run} = sub { undef };"       if defined $v->{run};
+            next;
+        }
+
+        # 2. `my $x = state(init);`
+        if ($s =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*state\s*\((.*)\)\s*;?\z/s) {
+            my ($vn, $init) = ($1, $2);
+            $init =~ s/^\s+|\s+$//g;
+            $init = 'undef' unless length($init);
+            $init =~ s/__lyn_jsx__\((\d+)\)/$self->_emit_static_jsx($self->{jsx}[$1])/ge;
+            push @body_lines, "    \$$vn = ($init);";
+            next;
+        }
+
+        # 3. `my $x = context('k', default);`
+        if ($s =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*context\s*\((.*)\)\s*;?\z/s) {
+            my ($vn, $raw_args) = ($1, $2);
+            my @parts = Lyn::Compiler::Analyzer::_split_args($raw_args);
+            my $key_code = $parts[0] // "''";
+            my $def_code = $parts[1] // 'undef';
+            push @body_lines, "    \$$vn = (\$__lyn_ctx ? \$__lyn_ctx->context_store->get($key_code, $def_code) : ($def_code));";
+            push @body_lines, "    \$__lyn_ctx->context_store->set($key_code, \$$vn) if \$__lyn_ctx && !\$__lyn_ctx->context_store->exists_key($key_code);";
+            next;
+        }
+
+        # 4. `my $x = live('chan', fn(...));` or `my $x = live(fn(...));`
+        if ($s =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*live\s*\((.*)\)\s*;?\z/s) {
+            my ($vn, $raw_args) = ($1, $2);
+            my @parts = Lyn::Compiler::Analyzer::_split_args($raw_args);
+            my ($ch_code, $init_code) = @parts >= 2 ? ($parts[0], $parts[1]) : (undef, $parts[0]);
+            my ($rpc_name, $rpc_args_code) = _extract_rpc_call($init_code);
+            my $ch_expr = defined($ch_code)
+                ? "($ch_code)"
+                : (defined($rpc_name) ? "'$rpc_name'" : "'$vn'");
+            push @body_lines, "    \$$vn = ($init_code);";
+            my $rpc_val = defined($rpc_name) ? "'$rpc_name'" : 'undef';
+            my $args_val = defined($rpc_args_code) ? "[$rpc_args_code]" : '[]';
+            push @body_lines, "    \$__lyn_live{'$vn'} = { channels => [ $ch_expr ], rpc => $rpc_val, args => $args_val, cursor => (\$__lyn_ctx ? \$__lyn_ctx->live_hub->cursor : 0) };";
+            next;
+        }
+
+        # 5. Local handler closures don't run during SSR
+        if ($s =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*sub\s*(?:\([^)]*\))?\s*\{.*\}\s*;?\z/s) {
+            push @body_lines, "    my \$$1 = sub {};";
+            next;
+        }
+
+        # 6. Return statement or final JSX expression
+        if ($s =~ /\Areturn\s+(.+?)\s*;?\z/s) {
+            my $ret_expr = $1;
+            my $compiled_ret = $self->_replace_jsx($ret_expr, $plan, \%reactive, $is_interactive, 1);
+            if ($is_interactive) {
+                push @body_lines, "    return \$__lyn_finish->($compiled_ret);";
+            } else {
+                push @body_lines, "    return raw_html(_lyn_render_child($compiled_ret));";
+            }
+            next;
+        }
+
+        if ($is_last && $s =~ /__lyn_jsx__\(\d+\)/) {
+            my $expr = $s;
+            $expr =~ s/;\z//;
+            my $compiled_ret = $self->_replace_jsx($expr, $plan, \%reactive, $is_interactive, 1);
+            if ($is_interactive) {
+                push @body_lines, "    return \$__lyn_finish->($compiled_ret);";
+            } else {
+                push @body_lines, "    return raw_html(_lyn_render_child($compiled_ret));";
+            }
+            next;
+        }
+
+        # Regular Perl statement inside component body
+        my $stmt_out = $self->_replace_jsx($s, $plan, \%reactive, 0, 0);
+        $stmt_out .= ';' unless $stmt_out =~ /[;\}][ \t\r\n]*\z/;
+        push @body_lines, "    $stmt_out";
+    }
+
+    # Build $__lyn_finish right after header for interactive components
+    if ($is_interactive) {
+        my $state_pairs = join(', ', map { "'$_' => \$$_" } @state_names);
+        my $prop_pairs  = join(', ', map { "'$_' => \$$_" } grep { $_ ne 'children' } sort keys %prop_set);
+        my $pkg_escaped = $self->{pkg};
+        push @header, "    my \$__lyn_finish = sub (\$__out) {";
+        push @header, "        my \$__html = _lyn_render_child(\$__out);";
+        if (!$plan->{root_tagged}) {
+            # Root was a fragment or expression: wrap in island root div
+            push @header, "        \$__html = qq{<div data-pe-id=\"\$__lyn_id\" data-pe-comp=\"$name\">\$__html</div>};";
+        }
+        push @header, "        if (\$__lyn_ctx) {";
+        push @header, "            my \$__meta = \$${pkg_escaped}::__LYN_META{'$name'} || {};";
+        push @header, "            \$__lyn_ctx->register_island(";
+        push @header, "                id      => \$__lyn_id,";
+        push @header, "                comp    => '$name',";
+        push @header, "                state   => { $state_pairs },";
+        push @header, "                props   => { $prop_pairs },";
+        push @header, "                live    => \\%__lyn_live,";
+        push @header, "                modules => \$__meta->{modules} || [],";
+        push @header, "                pl      => \$__meta->{pl}      || [],";
+        push @header, "            );";
+        push @header, "        }";
+        push @header, "        return raw_html(\$__html);";
+        push @header, "    };";
+    }
+
+    my $full = join("\n", @header, @body_lines, "}");
+    return ($full, $plan);
+}
+
+sub _replace_jsx ($self, $code, $plan, $reactive, $is_interactive, $is_root) {
+    my $out = $code;
+    $out =~ s/__lyn_jsx__\((\d+)\)/
+        $is_interactive
+            ? $self->_emit_interactive_jsx($self->{jsx}[$1], $plan, $reactive, $is_root)
+            : $self->_emit_static_jsx($self->{jsx}[$1])
+    /ge;
+    return $out;
+}
+
+sub _emit_static_jsx ($self, $node) {
+    return "raw_html('')" unless ref($node) eq 'HASH';
+    my $t = $node->{type};
+
+    if ($t eq 'text') {
+        return "raw_html(" . _perl_sq(_escape_static_text($node->{text})) . ")";
+    }
+    if ($t eq 'expr') {
+        my $c = $node->{code};
+        $c =~ s/__lyn_jsx__\((\d+)\)/$self->_emit_static_jsx($self->{jsx}[$1])/ge;
+        return "_lyn_render_child(do { $c })";
+    }
+    if ($t eq 'fragment') {
+        my @parts = map { $self->_emit_static_jsx($_) } @{ $node->{children} };
+        return "raw_html(" . (@parts ? join(' . ', @parts) : "''") . ")";
+    }
+    if ($t eq 'element') {
+        my $tag = $node->{tag};
+        my @parts = (_perl_sq("<$tag"));
+        my $html_attr_expr;
+
+        for my $a (@{ $node->{attrs} }) {
+            next if $a->{name} =~ /\Aon[A-Z]/;
+            if ($a->{name} eq 'html') {
+                $html_attr_expr = $a->{kind} eq 'string' ? _perl_sq($a->{value}) : $a->{value};
+                next;
+            }
+            if ($a->{kind} eq 'bool') {
+                my $an = $a->{name} eq 'className' ? 'class' : ($a->{name} eq 'htmlFor' ? 'for' : $a->{name});
+                push @parts, _perl_sq(" $an");
+            } elsif ($a->{kind} eq 'string') {
+                my $an = $a->{name} eq 'className' ? 'class' : ($a->{name} eq 'htmlFor' ? 'for' : $a->{name});
+                push @parts, _perl_sq(qq{ $an="} . _escape_attr_static($a->{value}) . '"');
+            } else {
+                my $vc = $a->{value};
+                $vc =~ s/__lyn_jsx__\((\d+)\)/$self->_emit_static_jsx($self->{jsx}[$1])/ge;
+                push @parts, "_lyn_render_attr(" . _perl_sq($a->{name}) . ", scalar(do { $vc }))";
+            }
+        }
+        push @parts, _perl_sq(">");
+
+        if (!$VOID_TAGS{ lc($tag) }) {
+            if (defined $html_attr_expr) {
+                push @parts, "(scalar(do { $html_attr_expr }) // '')";
+            } else {
+                for my $ch (@{ $node->{children} }) {
+                    push @parts, $self->_emit_static_jsx($ch);
+                }
+            }
+            push @parts, _perl_sq("</$tag>");
+        }
+        return "raw_html(" . join(' . ', @parts) . ")";
+    }
+    if ($t eq 'component') {
+        return $self->_emit_component_call($node, undef, undef, 0);
+    }
+    return "raw_html('')";
+}
+
+sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
+    return "raw_html('')" unless ref($node) eq 'HASH';
+    my $t = $node->{type};
+
+    if ($t eq 'text') {
+        return "raw_html(" . _perl_sq(_escape_static_text($node->{text})) . ")";
+    }
+    if ($t eq 'fragment') {
+        my @parts = map { $self->_emit_interactive_jsx($_, $plan, $reactive, 0) } @{ $node->{children} };
+        return "raw_html(" . (@parts ? join(' . ', @parts) : "''") . ")";
+    }
+    if ($t eq 'expr') {
+        my $code = $node->{code};
+        my $has_jsx  = ($code =~ /__lyn_jsx__\(\d+\)/) ? 1 : 0;
+        my $is_react = $self->_expr_reactive($code, $reactive);
+
+        if ($has_jsx) {
+            # Dynamic JSX block (e.g. map/grep/ternary rendering elements)
+            if ($is_react || $self->_expr_has_events($code)) {
+                my $bid = ++$plan->{block_seq};
+                push @{ $plan->{blocks} }, { slot => $bid, code => $code };
+                my $ssr_code = $code;
+                $ssr_code =~ s/__lyn_jsx__\((\d+)\)/$self->_emit_static_jsx($self->{jsx}[$1])/ge;
+                return "raw_html(" . _perl_sq("<!--pe:b:$bid-->") . " . _lyn_render_child([ do { $ssr_code } ]) . " . _perl_sq("<!--/pe:b:$bid-->") . ")";
+            }
+            my $ssr_code = $code;
+            $ssr_code =~ s/__lyn_jsx__\((\d+)\)/$self->_emit_interactive_jsx($self->{jsx}[$1], $plan, $reactive, 0)/ge;
+            return "_lyn_render_child([ do { $ssr_code } ])";
+        }
+
+        if ($is_react) {
+            my $tid = ++$plan->{text_seq};
+            push @{ $plan->{texts} }, { slot => $tid, code => $code };
+            return "raw_html(" . _perl_sq("<!--pe:t:$tid-->") . " . _lyn_render_child(scalar(do { $code })))";
+        }
+
+        return "_lyn_render_child(scalar(do { $code }))";
+    }
+    if ($t eq 'element') {
+        my $tag = $node->{tag};
+        my @parts = (_perl_sq("<$tag"));
+
+        # Tag root element with island data attributes
+        if ($is_root && !$plan->{root_tagged}) {
+            $plan->{root_tagged} = 1;
+            push @parts, qq{' data-pe-id="' . \$__lyn_id . '" data-pe-comp="$plan->{name}"'};
+        }
+
+        # Check if this element needs a data-pe-e ID (has events or reactive attributes)
+        my (@ev_attrs, @react_attrs);
+        for my $a (@{ $node->{attrs} }) {
+            if ($a->{name} =~ /\Aon([A-Z]\w*)\z/) {
+                push @ev_attrs, [ lc($1), $a ];
+            } elsif ($a->{kind} eq 'expr' && $self->_expr_reactive($a->{value}, $reactive)) {
+                push @react_attrs, $a;
+            }
+        }
+
+        my $el_id;
+        if (@ev_attrs || @react_attrs) {
+            $el_id = ++$plan->{el_seq};
+            push @parts, _perl_sq(qq{ data-pe-e="$el_id"});
+            for my $ev (@ev_attrs) {
+                my ($ev_name, $attr) = @$ev;
+                push @{ $plan->{events} }, { el => $el_id, event => $ev_name, code => $attr->{value} };
+            }
+            for my $ra (@react_attrs) {
+                push @{ $plan->{attrs} }, { el => $el_id, attr => $ra->{name}, code => $ra->{value} };
+            }
+        }
+
+        my $html_attr_expr;
+        for my $a (@{ $node->{attrs} }) {
+            next if $a->{name} =~ /\Aon[A-Z]/;
+            if ($a->{name} eq 'html') {
+                $html_attr_expr = $a->{kind} eq 'string' ? _perl_sq($a->{value}) : $a->{value};
+                next;
+            }
+            if ($a->{kind} eq 'bool') {
+                my $an = $a->{name} eq 'className' ? 'class' : ($a->{name} eq 'htmlFor' ? 'for' : $a->{name});
+                push @parts, _perl_sq(" $an");
+            } elsif ($a->{kind} eq 'string') {
+                my $an = $a->{name} eq 'className' ? 'class' : ($a->{name} eq 'htmlFor' ? 'for' : $a->{name});
+                push @parts, _perl_sq(qq{ $an="} . _escape_attr_static($a->{value}) . '"');
+            } else {
+                my $vc = $a->{value};
+                $vc =~ s/__lyn_jsx__\((\d+)\)/$self->_emit_static_jsx($self->{jsx}[$1])/ge;
+                push @parts, "_lyn_render_attr(" . _perl_sq($a->{name}) . ", scalar(do { $vc }))";
+            }
+        }
+        push @parts, _perl_sq(">");
+
+        if (!$VOID_TAGS{ lc($tag) }) {
+            if (defined $html_attr_expr) {
+                push @parts, "(scalar(do { $html_attr_expr }) // '')";
+            } else {
+                for my $ch (@{ $node->{children} }) {
+                    push @parts, $self->_emit_interactive_jsx($ch, $plan, $reactive, 0);
+                }
+            }
+            push @parts, _perl_sq("</$tag>");
+        }
+        return "raw_html(" . join(' . ', @parts) . ")";
+    }
+    if ($t eq 'component') {
+        return $self->_emit_component_call($node, $plan, $reactive, 1);
+    }
+    return "raw_html('')";
+}
+
+sub _emit_component_call ($self, $node, $plan, $reactive, $is_interactive) {
+    my $cname = $node->{name};
+    my @pairs;
+    for my $a (@{ $node->{attrs} }) {
+        my $k = _perl_sq($a->{name});
+        my $v;
+        if ($a->{kind} eq 'bool') {
+            $v = 'JSON::PP::true';
+        } elsif ($a->{kind} eq 'string') {
+            $v = _perl_sq($a->{value});
+        } else {
+            my $vc = $a->{value};
+            $vc =~ s/__lyn_jsx__\((\d+)\)/$self->_emit_static_jsx($self->{jsx}[$1])/ge;
+            $v = "scalar(do { $vc })";
+        }
+        push @pairs, "$k => $v";
+    }
+    if (@{ $node->{children} }) {
+        my @kids = map {
+            $is_interactive
+                ? $self->_emit_interactive_jsx($_, $plan, $reactive, 0)
+                : $self->_emit_static_jsx($_)
+        } @{ $node->{children} };
+        push @pairs, "'children' => raw_html(" . join(' . ', @kids) . ")";
+    }
+    return "Lyn::Project::render_component(" . _perl_sq($cname) . ", { " . join(', ', @pairs) . " })";
+}
+
+sub _expr_reactive ($self, $code, $reactive) {
+    return 1 if $code =~ /\bPage->path\b/;
+    while ($code =~ /\$([A-Za-z_][A-Za-z0-9_]*)/g) {
+        return 1 if $reactive->{$1};
+    }
+    while ($code =~ /__lyn_jsx__\((\d+)\)/g) {
+        return 1 if $self->_jsx_reactive($self->{jsx}[$1], $reactive);
+    }
+    return 0;
+}
+
+sub _jsx_reactive ($self, $node, $reactive) {
+    return 0 unless ref($node) eq 'HASH';
+    if ($node->{type} eq 'element' || $node->{type} eq 'component') {
+        for my $a (@{ $node->{attrs} }) {
+            return 1 if $a->{kind} eq 'expr' && $self->_expr_reactive($a->{value}, $reactive);
+        }
+        for my $c (@{ $node->{children} }) {
+            return 1 if $self->_jsx_reactive($c, $reactive);
+        }
+    } elsif ($node->{type} eq 'fragment') {
+        for my $c (@{ $node->{children} }) {
+            return 1 if $self->_jsx_reactive($c, $reactive);
+        }
+    } elsif ($node->{type} eq 'expr') {
+        return $self->_expr_reactive($node->{code}, $reactive);
+    }
+    return 0;
+}
+
+sub _expr_has_events ($self, $code) {
+    while ($code =~ /__lyn_jsx__\((\d+)\)/g) {
+        return 1 if $self->_jsx_has_events($self->{jsx}[$1]);
+    }
+    return 0;
+}
+
+sub _jsx_has_events ($self, $node) {
+    return 0 unless ref($node) eq 'HASH';
+    if ($node->{type} eq 'element' || $node->{type} eq 'component') {
+        for my $a (@{ $node->{attrs} }) {
+            return 1 if $a->{name} =~ /\Aon[A-Z]/;
+        }
+        for my $c (@{ $node->{children} }) {
+            return 1 if $self->_jsx_has_events($c);
+        }
+    } elsif ($node->{type} eq 'fragment') {
+        for my $c (@{ $node->{children} }) {
+            return 1 if $self->_jsx_has_events($c);
+        }
+    } elsif ($node->{type} eq 'expr') {
+        return $self->_expr_has_events($node->{code});
+    }
+    return 0;
+}
+
+sub _extract_rpc_call ($code) {
+    $code //= '';
+    $code =~ s/^\s+|\s+$//g;
+    if ($code =~ /\A([a-z_][A-Za-z0-9_]*)\s*\((.*)\)\z/s) {
+        return ($1, $2);
+    }
+    return (undef, undef);
+}
+
+sub _build_perl_sig ($params) {
+    my @out;
+    for my $p (@$params) {
+        my $s = $p->{sigil} . $p->{name};
+        $s .= ' = ' . $p->{default} if defined $p->{default};
+        push @out, $s;
+    }
+    return join(', ', @out);
+}
+
+sub _escape_static_text ($text) {
+    $text =~ s/&(?!#?[A-Za-z0-9]+;)/&amp;/g;
+    $text =~ s/</&lt;/g;
+    $text =~ s/>/&gt;/g;
+    return $text;
+}
+
+sub _escape_attr_static ($text) {
+    $text =~ s/&(?!#?[A-Za-z0-9]+;)/&amp;/g;
+    $text =~ s/"/&quot;/g;
+    $text =~ s/</&lt;/g;
+    $text =~ s/>/&gt;/g;
+    return $text;
+}
+
+sub _perl_sq ($str) {
+    my $s = defined($str) ? "$str" : '';
+    $s =~ s/\\/\\\\/g;
+    $s =~ s/'/\\'/g;
+    return "'$s'";
+}
+
+1;

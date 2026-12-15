@@ -1,0 +1,266 @@
+package Lyn::Cli;
+use v5.34;
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+
+use File::Spec;
+use File::Path qw(make_path);
+use JSON::PP qw(encode_json);
+
+use Lyn;
+use Lyn::Config;
+use Lyn::Project;
+use Lyn::Http::App;
+use Lyn::Http::DevServer;
+use Lyn::Compiler::FileCompiler;
+use Lyn::Lsp::Server;
+
+sub run ($class, @argv) {
+    my $cmd = shift @argv // 'help';
+
+    return $class->_cmd_version()       if $cmd eq 'version' || $cmd eq '--version' || $cmd eq '-v';
+    return $class->_cmd_help()          if $cmd eq 'help'    || $cmd eq '--help'    || $cmd eq '-h';
+    return $class->_cmd_new(@argv)      if $cmd eq 'new';
+    return $class->_cmd_serve(@argv)    if $cmd eq 'serve';
+    return $class->_cmd_check(@argv)    if $cmd eq 'check';
+    return $class->_cmd_list(@argv)     if $cmd eq 'list';
+    return $class->_cmd_compile(@argv)  if $cmd eq 'compile';
+    return $class->_cmd_cache(@argv)    if $cmd eq 'cache';
+    return $class->_cmd_clear(@argv)    if $cmd eq 'clear';
+    return $class->_cmd_lsp(@argv)      if $cmd eq 'lsp';
+
+    warn "Unknown lynp command: $cmd\n";
+    $class->_cmd_help();
+    return 1;
+}
+
+sub _cmd_version ($class) {
+    print "lyn-perl v" . Lyn->version . " (Perl $^V)\n";
+    return 0;
+}
+
+sub _cmd_help ($class) {
+    print <<'HELP';
+lynp — Lyn Perl (.lynp) CLI
+
+Usage:
+  lynp new <dir>                         Scaffold a new zero-dep Lyn Perl app
+  lynp serve [dir] [--port N] [--host H] Start pure-Perl DevServer + Lyn Studio
+  lynp check [dir] [--format text|json|github]  Compile & check all .lynp files
+  lynp list  [dir] [--json]              List pages, JSON endpoints, and RPCs
+  lynp compile <file.lynp> [--js]        Inspect compiled Perl or JS output
+  lynp cache [dir]                       Pre-compile .lynp files into .lyn-cache/
+  lynp clear [dir]                       Remove .lyn-cache/
+  lynp lsp                               Start built-in stdio LSP 3.17 server
+  lynp version                           Print version
+HELP
+    return 0;
+}
+
+sub _cmd_new ($class, @argv) {
+    my $target = shift @argv;
+    unless (defined $target && length($target)) {
+        warn "Usage: lynp new <directory>\n";
+        return 1;
+    }
+    my $root = File::Spec->rel2abs($target);
+    make_path(
+        File::Spec->catdir($root, 'ui', 'pages'),
+        File::Spec->catdir($root, 'public'),
+    );
+
+    _write(File::Spec->catfile($root, 'lyn.json'), encode_json({
+        title      => 'My Lyn Perl App',
+        navigation => 'spa',
+        dev        => JSON::PP::true,
+        studio     => JSON::PP::true,
+    }) . "\n");
+
+    _write(File::Spec->catfile($root, 'app.psgi'), <<'PSGI');
+use v5.34;
+use strict;
+use warnings;
+use FindBin qw($RealBin);
+use Lyn::Http::App;
+
+Lyn::Http::App->from_dir($RealBin)->to_psgi;
+PSGI
+
+    _write(File::Spec->catfile($root, 'public', 'style.css'), <<'CSS');
+body { font-family: system-ui, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
+main { max-width: 720px; margin: 48px auto; padding: 0 20px; }
+.card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 20px; }
+button { background: #6366f1; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; cursor: pointer; font-weight: 600; }
+a { color: #93c5fd; }
+CSS
+
+    _write(File::Spec->catfile($root, 'ui', 'pages', 'layout.lynp'), <<'LAYOUT');
+sub Layout($children = '') {
+    return (
+        <html lang="en">
+        <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1" />
+            <title>My Lyn Perl App</title>
+            <link rel="stylesheet" href="/style.css" />
+        </head>
+        <body>
+            <main>{$children}</main>
+        </body>
+        </html>
+    );
+}
+LAYOUT
+
+    _write(File::Spec->catfile($root, 'ui', 'pages', 'index.lynp'), <<'INDEX');
+sub double_on_server($n) {
+    return $n * 2;
+}
+
+sub Home() {
+    my $count = state(1);
+    Page->title("Lyn Perl — Count $count");
+
+    return (
+        <section class="card">
+            <h1>Hello from Lyn Perl (.lynp)</h1>
+            <p>Count: <strong>{$count}</strong></p>
+            <button onClick={sub { $count++; }}>+1 (Client)</button>
+            {" "}
+            <button onClick={sub { $count = double_on_server($count); }}>x2 (Perl RPC)</button>
+            <p><a href="/_lyn/studio" data-reload>Open Lyn Studio &rarr;</a></p>
+        </section>
+    );
+}
+INDEX
+
+    print "Created Lyn Perl app in $root\n";
+    print "Run: lynp serve $target\n";
+    return 0;
+}
+
+sub _cmd_serve ($class, @argv) {
+    my ($dir, $port, $host) = ('.', undef, undef);
+    while (@argv) {
+        my $a = shift @argv;
+        if ($a eq '--port' || $a eq '-p')    { $port = shift @argv; }
+        elsif ($a eq '--host' || $a eq '-h') { $host = shift @argv; }
+        else                                 { $dir  = $a; }
+    }
+    my $app = Lyn::Http::App->from_dir($dir);
+    my $srv = Lyn::Http::DevServer->new(
+        app  => $app,
+        host => $host // $app->config->host,
+        port => defined($port) ? int($port) : $app->config->port,
+    );
+    $srv->run;
+    return 0;
+}
+
+sub _cmd_check ($class, @argv) {
+    my ($dir, $format) = ('.', 'text');
+    while (@argv) {
+        my $a = shift @argv;
+        if ($a eq '--format' || $a eq '-f') { $format = shift @argv; }
+        elsif ($a eq '--json')              { $format = 'json'; }
+        else                                { $dir = $a; }
+    }
+    my $proj = Lyn::Project->new(Lyn::Config->load($dir));
+    my $res  = $proj->check_all;
+
+    if ($format eq 'json') {
+        print encode_json($res) . "\n";
+    } elsif ($format eq 'github') {
+        for my $d (@{ $res->{diagnostics} }) {
+            print "::error file=$d->{file},line=$d->{line},col=$d->{col}::$d->{message}\n";
+        }
+    } else {
+        if ($res->{ok}) {
+            print "OK: $res->{files} .lynp file(s) compiled cleanly (0 errors).\n";
+        } else {
+            for my $d (@{ $res->{diagnostics} }) {
+                print "$d->{file}:$d->{line}:$d->{col}: error: $d->{message}\n";
+            }
+        }
+    }
+    return $res->{ok} ? 0 : 1;
+}
+
+sub _cmd_list ($class, @argv) {
+    my ($dir, $as_json) = ('.', 0);
+    while (@argv) {
+        my $a = shift @argv;
+        if ($a eq '--json') { $as_json = 1; }
+        else                { $dir = $a; }
+    }
+    my $proj = Lyn::Project->new(Lyn::Config->load($dir))->load;
+    my $data = {
+        pages     => [ map { { pattern => $_->{pattern}, component => $_->{comp}, file => $_->{file} } } @{ $proj->page_routes } ],
+        endpoints => [ map { { methods => $_->{methods}, pattern => $_->{pattern}, fn => $_->{name} } } @{ $proj->endpoints } ],
+        rpcs      => [ map { { name => $_->{name}, file => $_->{file}, line => $_->{line} } } @{ $proj->server_registry->all } ],
+    };
+    if ($as_json) {
+        print encode_json($data) . "\n";
+        return 0;
+    }
+    print "Pages (" . scalar(@{ $data->{pages} }) . "):\n";
+    printf "  %-24s -> <%s />\n", $_->{pattern}, $_->{component} for @{ $data->{pages} };
+    print "Endpoints (" . scalar(@{ $data->{endpoints} }) . "):\n";
+    printf "  %-10s %-20s -> %s()\n", join(',', @{ $_->{methods} }), $_->{pattern}, $_->{fn} for @{ $data->{endpoints} };
+    print "Server RPCs (" . scalar(@{ $data->{rpcs} }) . "):\n";
+    printf "  %s()\n", $_->{name} for @{ $data->{rpcs} };
+    return 0;
+}
+
+sub _cmd_compile ($class, @argv) {
+    my ($file, $show_js) = (undef, 0);
+    while (@argv) {
+        my $a = shift @argv;
+        if ($a eq '--js') { $show_js = 1; }
+        else              { $file = $a; }
+    }
+    unless (defined $file && -f $file) {
+        warn "Usage: lynp compile <file.lynp> [--js]\n";
+        return 1;
+    }
+    my $c = Lyn::Compiler::FileCompiler->compile_file($file);
+    binmode(STDOUT, ':encoding(UTF-8)');
+    if ($show_js) {
+        print $c->{js_browser_fn};
+        print $c->{js_components}{$_} for sort keys %{ $c->{js_components} };
+    } else {
+        print $c->{perl_code};
+    }
+    return 0;
+}
+
+sub _cmd_cache ($class, @argv) {
+    my $dir  = shift @argv // '.';
+    my $proj = Lyn::Project->new(Lyn::Config->load($dir))->load;
+    my $n    = $proj->write_cache;
+    print "Cached $n compiled .lynp file(s) into " . $proj->config->cache_dir . "\n";
+    return 0;
+}
+
+sub _cmd_clear ($class, @argv) {
+    my $dir  = shift @argv // '.';
+    my $proj = Lyn::Project->new(Lyn::Config->load($dir));
+    $proj->clear_cache;
+    print "Cleared cache at " . $proj->config->cache_dir . "\n";
+    return 0;
+}
+
+sub _cmd_lsp ($class, @argv) {
+    Lyn::Lsp::Server->new->run;
+    return 0;
+}
+
+sub _write ($path, $content) {
+    open my $fh, '>:raw', $path or die "Cannot write $path: $!";
+    print $fh $content;
+    close $fh;
+}
+
+1;

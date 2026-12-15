@@ -1,0 +1,149 @@
+package Lyn::Runtime::BrowserRuntime;
+use v5.34;
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+
+use File::Basename qw(dirname);
+use File::Spec;
+use JSON::PP qw(decode_json);
+
+my ($DIST_DIR, $MANIFEST, $PERL_SPEC, %JS_CACHE);
+
+sub dist_dir ($class) {
+    return $DIST_DIR if defined $DIST_DIR;
+    my $here = dirname(File::Spec->rel2abs(__FILE__));
+    # lib/Lyn/Runtime -> ../../.. -> repo root -> runtime/dist
+    for my $cand (
+        File::Spec->catdir($here, '..', '..', '..', 'runtime', 'dist'),
+        File::Spec->catdir($here, '..', '..', 'runtime', 'dist'),
+        File::Spec->catdir($here, 'dist'),
+    ) {
+        if (-d $cand && -f File::Spec->catfile($cand, 'lyn.js')) {
+            $DIST_DIR = File::Spec->canonpath($cand);
+            return $DIST_DIR;
+        }
+    }
+    die "Lyn runtime/dist directory not found near $here";
+}
+
+sub _slurp ($path) {
+    open my $fh, '<:raw', $path or die "Cannot read $path: $!";
+    local $/;
+    my $data = <$fh>;
+    close $fh;
+    return $data // '';
+}
+
+sub manifest ($class) {
+    return $MANIFEST if defined $MANIFEST;
+    my $path = File::Spec->catfile($class->dist_dir, 'manifest.json');
+    $MANIFEST = -f $path ? decode_json(_slurp($path)) : { version => 'dev', files => {} };
+    return $MANIFEST;
+}
+
+sub version ($class) {
+    return $class->manifest->{version} // 'dev';
+}
+
+sub asset_js ($class, $name) {
+    $name =~ s/[^a-zA-Z0-9_-]//g;
+    return $JS_CACHE{$name} if exists $JS_CACHE{$name};
+    my $path = File::Spec->catfile($class->dist_dir, "$name.js");
+    return undef unless -f $path;
+    $JS_CACHE{$name} = _slurp($path);
+    return $JS_CACHE{$name};
+}
+
+sub perl_spec ($class) {
+    return $PERL_SPEC if defined $PERL_SPEC;
+    my $path = File::Spec->catfile($class->dist_dir, 'perl.json');
+    $PERL_SPEC = -f $path ? decode_json(_slurp($path)) : { helpers => {}, functions => {} };
+    return $PERL_SPEC;
+}
+
+# Build minimal tree-shaken __pe.pl helper bundle for the exact Perl functions used on a page
+sub emit_perl_helpers ($class, $used_pl = []) {
+    return '' unless $used_pl && @$used_pl;
+    my $spec    = $class->perl_spec;
+    my $funcs   = $spec->{functions} // {};
+    my $helpers = $spec->{helpers}   // {};
+    my $needs   = $spec->{needs}     // {};
+
+    my (%need_fn, %need_helper);
+    my @queue = @$used_pl;
+    while (my $fn = shift @queue) {
+        next if $need_fn{$fn}++;
+        next unless exists $funcs->{$fn};
+        for my $dep (@{ $needs->{$fn} // [] }) {
+            if (exists $helpers->{$dep}) {
+                $need_helper{$dep} = 1;
+            } elsif (exists $funcs->{$dep} && !$need_fn{$dep}) {
+                push @queue, $dep;
+            }
+        }
+    }
+
+    my @fn_keys = grep { exists $funcs->{$_} } sort keys %need_fn;
+    return '' unless @fn_keys;
+
+    # Transitive closure for helpers
+    my @h_queue = keys %need_helper;
+    my %seen_h;
+    while (my $h = shift @h_queue) {
+        next if $seen_h{$h}++;
+        for my $dep (@{ $needs->{$h} // [] }) {
+            if (exists $helpers->{$dep} && !$seen_h{$dep}) {
+                $need_helper{$dep} = 1;
+                push @h_queue, $dep;
+            }
+        }
+    }
+
+    my $helper_code = join("\n", map { $helpers->{$_} } grep { exists $helpers->{$_} } sort keys %need_helper);
+    my $fn_code     = join(",", map { $funcs->{$_} } @fn_keys);
+    return "__pe.pl=Object.assign(__pe.pl||{},(({php,global})=>{$helper_code\nconst pl={$fn_code};return pl;})({php:__pe.php,global:window}));\n";
+}
+
+sub runtime_tags ($class, %opts) {
+    my $modules     = $opts{modules}     // [];
+    my $used_pl     = $opts{used_pl}     // [];
+    my $comp_js     = $opts{comp_js}     // '';
+    my $asset_base  = $opts{asset_base}  // '/_lyn/assets';
+    my $dev         = $opts{dev}         ? 1 : 0;
+    my $spa         = $opts{spa}         ? 1 : 0;
+    my $has_islands = $opts{has_islands} ? 1 : 0;
+    my $state_html  = $opts{state_html}  // '';
+
+    # Zero-JS guarantee: static page with no islands, no SPA nav, no dev HMR -> 0 bytes JS!
+    if (!$has_islands && !$spa && !$dev && !length($comp_js)) {
+        return '';
+    }
+
+    my $v = $class->version;
+    my @tags;
+    push @tags, qq{<script src="$asset_base/lyn.js?v=$v" data-lyn-runtime></script>};
+
+    my %mod_set = map { $_ => 1 } @$modules;
+    $mod_set{nav} = 1 if $spa || $dev;
+    $mod_set{hmr} = 1 if $dev;
+
+    # Deterministic load order
+    for my $m (qw(blocks components context server live call nav hmr)) {
+        next unless $mod_set{$m};
+        push @tags, qq{<script src="$asset_base/$m.js?v=$v"></script>};
+    }
+
+    my $pl_bundle = $class->emit_perl_helpers($used_pl);
+    my $inline = $pl_bundle . $comp_js;
+    if (length($inline)) {
+        $inline =~ s{</script>}{<\\/script>}gi;
+        push @tags, qq{<script>\n$inline\n</script>};
+    }
+
+    push @tags, $state_html if length($state_html);
+    return join("\n", @tags) . "\n";
+}
+
+1;

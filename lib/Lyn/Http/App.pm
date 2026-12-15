@@ -1,0 +1,373 @@
+package Lyn::Http::App;
+use v5.34;
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+
+use File::Spec;
+use Scalar::Util qw(blessed);
+use Time::HiRes qw(time);
+use JSON::PP qw(encode_json);
+
+use Lyn::Config;
+use Lyn::Project;
+use Lyn::Errors;
+use Lyn::Studio;
+use Lyn::Http::Request;
+use Lyn::Http::Response;
+use Lyn::Runtime::BrowserRuntime;
+use Lyn::Runtime::ComponentContext;
+use Lyn::Runtime::Page;
+
+my %MIME = (
+    html => 'text/html; charset=utf-8',
+    htm  => 'text/html; charset=utf-8',
+    css  => 'text/css; charset=utf-8',
+    js   => 'application/javascript; charset=utf-8',
+    mjs  => 'application/javascript; charset=utf-8',
+    json => 'application/json; charset=utf-8',
+    svg  => 'image/svg+xml',
+    png  => 'image/png',
+    jpg  => 'image/jpeg',
+    jpeg => 'image/jpeg',
+    gif  => 'image/gif',
+    webp => 'image/webp',
+    ico  => 'image/x-icon',
+    txt  => 'text/plain; charset=utf-8',
+    xml  => 'application/xml; charset=utf-8',
+    woff2 => 'font/woff2',
+);
+
+sub new ($class, %opts) {
+    my $config  = $opts{config}  // Lyn::Config->new(%opts);
+    my $project = $opts{project} // Lyn::Project->new($config)->load;
+    my $profiler = Lyn::RequestProfiler->new;
+    my $studio   = Lyn::Studio->new($project, $profiler);
+    return bless {
+        config   => $config,
+        project  => $project,
+        profiler => $profiler,
+        studio   => $studio,
+    }, $class;
+}
+
+sub from_dir ($class, $dir = '.', %overrides) {
+    my $cfg = Lyn::Config->load($dir);
+    for my $k (keys %overrides) {
+        $cfg->{$k} = $overrides{$k};
+    }
+    return $class->new(config => $cfg);
+}
+
+sub config ($self)   { $self->{config} }
+sub project ($self)  { $self->{project} }
+sub profiler ($self) { $self->{profiler} }
+sub studio ($self)   { $self->{studio} }
+
+# Standard PSGI callable sub ($env) { ... }
+sub to_psgi ($self) {
+    return sub ($env) {
+        my $req = Lyn::Http::Request->from_psgi($env);
+        my $res = $self->handle($req);
+        return $res->to_psgi;
+    };
+}
+
+sub handle ($self, $req) {
+    my $t0 = time();
+    $self->{project}->reload_if_changed if $self->{config}->dev;
+
+    my $path = $req->path;
+    my $res = eval { $self->_dispatch($req) };
+    if (my $err = $@) {
+        $res = $self->_handle_error($err, $req);
+    }
+
+    my $ms = (time() - $t0) * 1000;
+    if ($path !~ m{\A/_lyn/(?:studio|assets|hmr)}) {
+        $self->{profiler}->record(
+            method      => $req->method,
+            path        => $path,
+            status      => $res->status,
+            duration_ms => $ms,
+        );
+    }
+    return $res;
+}
+
+sub _dispatch ($self, $req) {
+    my $path   = $req->path;
+    my $method = $req->method;
+
+    # 1. Health endpoint
+    if ($path eq '/_lyn/health') {
+        return Lyn::Http::Response->json({
+            ok        => JSON::PP::true,
+            framework => 'lyn-perl',
+            version   => Lyn->version,
+            perl      => "$^V",
+            hash      => $self->{project}->version_hash,
+        });
+    }
+
+    # 2. Lyn Studio (`/_lyn/studio*`)
+    if ($self->{config}->studio && ($path eq '/_lyn/studio' || $path =~ m{\A/_lyn/studio/})) {
+        return $self->{studio}->handle($req);
+    }
+
+    # 3. Runtime JS assets (`/_lyn/assets/*.js`)
+    if ($method eq 'GET' && $path =~ m{\A/_lyn/assets/([A-Za-z0-9_-]+)\.js\z}) {
+        my $js = Lyn::Runtime::BrowserRuntime->asset_js($1);
+        return Lyn::Http::Response->text('Not found', status => 404) unless defined $js;
+        return Lyn::Http::Response->new(
+            status  => 200,
+            headers => {
+                'Content-Type'  => 'application/javascript; charset=utf-8',
+                'Cache-Control' => $self->{config}->dev ? 'no-cache' : 'public, max-age=31536000, immutable',
+            },
+            body => $js,
+        );
+    }
+
+    # 4. HMR poll endpoint (`/_lyn/hmr`)
+    if ($path eq '/_lyn/hmr') {
+        return Lyn::Http::Response->json({
+            version => $self->{project}->version_hash,
+        }, headers => { 'Cache-Control' => 'no-store' });
+    }
+
+    # 5. Server Function RPC (`POST /_lyn/rpc`)
+    if ($path eq $self->{config}->rpc_path) {
+        return Lyn::Http::Response->json({ error => 'Method not allowed' }, status => 405)
+            unless $method eq 'POST';
+        return $self->_handle_rpc($req);
+    }
+
+    # 6. Realtime Live Hub (`GET /_lyn/live` — ETag 304 poll + SSE stream)
+    if ($path eq $self->{config}->live_path) {
+        return $self->_handle_live($req);
+    }
+
+    # 7. Explicit JSON/HTTP endpoints from `route(...)` on lowercase subs
+    my ($ep, $ep_params) = $self->{project}->match_endpoint($method, $path);
+    if ($ep) {
+        $req->route_params($ep_params);
+        return $self->_handle_endpoint($ep, $ep_params, $req);
+    }
+
+    # 8. Static files from `public/`
+    if ($method eq 'GET' || $method eq 'HEAD') {
+        my $static_res = $self->_serve_static($path);
+        return $static_res if defined $static_res;
+    }
+
+    # 9. File-based & route-annotated `.lynp` pages
+    if ($method eq 'GET' || $method eq 'HEAD') {
+        my ($route, $params) = $self->{project}->match_page($path);
+        if ($route) {
+            my $out = $self->{project}->render_page(
+                $route,
+                $params,
+                path    => $path,
+                query   => $req->query,
+                user    => $req->user,
+                request => $req,
+            );
+            if ($out->{redirect}) {
+                return Lyn::Http::Response->redirect($out->{redirect}[0], status => $out->{redirect}[1]);
+            }
+            return Lyn::Http::Response->html($out->{html}, status => $out->{status}, headers => $out->{headers});
+        }
+    }
+
+    # 10. Custom `not_found.lynp` or default 404
+    if ($self->{project}->{not_found}) {
+        my $out = $self->{project}->render_page(
+            $self->{project}->{not_found},
+            { path => $path },
+            path    => $path,
+            query   => $req->query,
+            user    => $req->user,
+            request => $req,
+        );
+        return Lyn::Http::Response->html($out->{html}, status => 404, headers => $out->{headers});
+    }
+    return Lyn::Http::Response->html("<h1>404 Not Found</h1><p>No route matches <code>" . Lyn::Runtime::Helpers::_lyn_esc($path) . "</code></p>", status => 404);
+}
+
+sub _handle_rpc ($self, $req) {
+    my $payload = $req->json;
+    return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Invalid JSON body' }, status => 400)
+        unless ref($payload) eq 'HASH' && (defined($payload->{fn}) || ref($payload->{batch}) eq 'ARRAY');
+
+    my $ctx = Lyn::Runtime::ComponentContext->new(
+        live_hub => $self->{project}->live_hub,
+        user     => $req->user,
+        request  => $req,
+    );
+
+    local $Lyn::Project::ACTIVE_PROJECT = $self->{project};
+
+    if (ref($payload->{batch}) eq 'ARRAY') {
+        my @results;
+        for my $call (@{ $payload->{batch} }) {
+            my $res = eval {
+                Lyn::Runtime::ComponentContext->with_context($ctx, sub {
+                    $self->{project}->server_registry->invoke(
+                        $call->{fn},
+                        $call->{args} // [],
+                        user      => $req->user,
+                        request   => $req,
+                        client_ip => $req->remote_addr,
+                    );
+                });
+            };
+            if (my $err = $@) {
+                my $msg = ref($err) && $err->can('message') ? $err->message : "$err";
+                push @results, { ok => JSON::PP::false, error => $msg };
+            } else {
+                push @results, { ok => JSON::PP::true, result => $res };
+            }
+        }
+        return Lyn::Http::Response->json({ ok => JSON::PP::true, results => \@results });
+    }
+
+    my $fn   = $payload->{fn};
+    my $args = $payload->{args} // [];
+
+    my $result = Lyn::Runtime::ComponentContext->with_context($ctx, sub {
+        $self->{project}->server_registry->invoke(
+            $fn,
+            $args,
+            user      => $req->user,
+            request   => $req,
+            client_ip => $req->remote_addr,
+        );
+    });
+
+    return Lyn::Http::Response->json({ ok => JSON::PP::true, result => $result });
+}
+
+sub _handle_live ($self, $req) {
+    my $hub = $self->{project}->live_hub;
+    my $ch_raw = $req->query('channels') // $req->query('channel') // '';
+    my @channels = grep { length($_) } split /,/, $ch_raw;
+    for my $ch (@channels) {
+        unless ($hub->is_allowed($ch)) {
+            return Lyn::Http::Response->json({ error => "Channel '$ch' is not allowed" }, status => 403);
+        }
+    }
+
+    my $cursor = int($req->query('cursor') // $req->query('since') // 0);
+
+    # SSE mode (`?stream=1`)
+    if (($req->query('stream') // '') eq '1' || ($req->header('accept') // '') =~ m{text/event-stream}i) {
+        my $events = $hub->since($cursor, \@channels);
+        my $payload = encode_json({ cursor => $hub->cursor, events => $events });
+        my $sse = "event: batch\ndata: $payload\n\n";
+        return Lyn::Http::Response->new(
+            status  => 200,
+            headers => {
+                'Content-Type'  => 'text/event-stream; charset=utf-8',
+                'Cache-Control' => 'no-cache',
+            },
+            body => $sse,
+        );
+    }
+
+    my $etag = $hub->etag_for(\@channels);
+    my $inm  = $req->header('if-none-match') // '';
+    if ($inm eq $etag && $cursor >= $hub->cursor) {
+        return Lyn::Http::Response->new(
+            status  => 304,
+            headers => { 'ETag' => $etag, 'Cache-Control' => 'no-cache' },
+            body    => '',
+        );
+    }
+
+    my $events = $hub->since($cursor, \@channels);
+    return Lyn::Http::Response->json(
+        { cursor => $hub->cursor, events => $events },
+        headers => { 'ETag' => $etag, 'Cache-Control' => 'no-cache' },
+    );
+}
+
+sub _handle_endpoint ($self, $ep, $params, $req) {
+    if (defined $ep->{auth} && !defined $req->user) {
+        return Lyn::Http::Response->json({ error => 'Authentication required' }, status => 401);
+    }
+
+    my $ctx = Lyn::Runtime::ComponentContext->new(
+        live_hub => $self->{project}->live_hub,
+        user     => $req->user,
+        request  => $req,
+    );
+
+    local $Lyn::Project::ACTIVE_PROJECT = $self->{project};
+    my $res = Lyn::Runtime::ComponentContext->with_context($ctx, sub {
+        my @call_args;
+        for my $p (@{ $ep->{fn_params} // [] }) {
+            if ($p->{name} eq 'req' || $p->{name} eq 'request') {
+                push @call_args, $req;
+            } elsif (exists $params->{ $p->{name} }) {
+                push @call_args, $params->{ $p->{name} };
+            } else {
+                push @call_args, $req->param($p->{name});
+            }
+        }
+        return $ep->{sub}->(@call_args);
+    });
+
+    return $res if blessed($res) && $res->isa('Lyn::Http::Response');
+    return Lyn::Http::Response->json($res);
+}
+
+sub _serve_static ($self, $path) {
+    my $pub = $self->{config}->public_dir;
+    return undef unless defined($pub) && -d $pub;
+    return undef if $path =~ m{\.\.};
+    my $rel = $path;
+    $rel =~ s{\A/+}{};
+    return undef unless length($rel);
+    my $full = File::Spec->canonpath(File::Spec->catfile($pub, $rel));
+    my $pub_canon = File::Spec->canonpath($pub);
+    return undef unless index($full, $pub_canon) == 0 && -f $full;
+
+    open my $fh, '<:raw', $full or return undef;
+    local $/;
+    my $bytes = <$fh>;
+    close $fh;
+
+    my ($ext) = $full =~ /\.([A-Za-z0-9]+)\z/;
+    my $ct = $MIME{ lc($ext // '') } // 'application/octet-stream';
+    return Lyn::Http::Response->new(
+        status  => 200,
+        headers => {
+            'Content-Type'  => $ct,
+            'Cache-Control' => $self->{config}->dev ? 'no-cache' : 'public, max-age=3600',
+        },
+        body => $bytes // '',
+    );
+}
+
+sub _handle_error ($self, $err, $req) {
+    if (blessed($err) && $err->isa('Lyn::ValidationError')) {
+        return Lyn::Http::Response->json({ error => $err->message, errors => $err->errors }, status => 422);
+    }
+    if (blessed($err) && $err->isa('Lyn::HttpError')) {
+        return Lyn::Http::Response->json({ error => $err->message }, status => $err->status);
+    }
+    my $msg = ref($err) && $err->can('message') ? $err->message : "$err";
+    my $is_api = ($req->path =~ m{\A/_lyn/} || ($req->header('accept') // '') =~ /json/i);
+    if ($is_api) {
+        return Lyn::Http::Response->json({ error => $self->{config}->dev ? $msg : 'Internal server error' }, status => 500);
+    }
+    my $safe = Lyn::Runtime::Helpers::_lyn_esc($self->{config}->dev ? $msg : 'Internal server error');
+    return Lyn::Http::Response->html(
+        "<!doctype html><html><body style=\"font-family:system-ui;padding:32px;background:#1e1e1e;color:#f4f4f4\"><h1>500 Error</h1><pre style=\"background:#111;padding:16px;border-radius:6px;overflow:auto\">$safe</pre></body></html>",
+        status => 500,
+    );
+}
+
+1;

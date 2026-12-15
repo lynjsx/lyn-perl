@@ -1,0 +1,19 @@
+route('/api/stats', methods => ['GET']);
+sub api_stats() {
+    return TaskBoard::Store->stats;
+}
+
+route('/api/upload', methods => ['POST']);
+sub api_upload($req) {
+    my $file = $req->file('file');
+    return Lyn::Http::Response->json({ error => 'No file uploaded' }, status => 400)
+        unless $file;
+    my $meta = {
+        ok           => JSON::PP::true,
+        filename     => $file->filename,
+        content_type => $file->content_type,
+        size         => $file->size,
+    };
+    TaskBoard::Store->record_upload($meta);
+    return $meta;
+}

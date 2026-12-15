@@ -1,0 +1,155 @@
+sub list_tasks() {
+    return TaskBoard::Store->list;
+}
+
+sub create_task($title, $priority = 'medium', $assignee = 'Team') {
+    validate({ title => $title }, { title => 'required|min:2|max:120' });
+    my $all = TaskBoard::Store->create($title, $priority, $assignee);
+    live_notify('tasks', { action => 'create' });
+    return $all;
+}
+
+sub move_task($id, $col) {
+    validate({ col => $col }, { col => 'required|in:todo,doing,done' });
+    my $all = TaskBoard::Store->move($id, $col);
+    live_notify('tasks', { action => 'move', id => $id, col => $col });
+    return $all;
+}
+
+sub delete_task($id) {
+    my $all = TaskBoard::Store->remove($id);
+    live_notify('tasks', { action => 'delete', id => $id });
+    return $all;
+}
+
+sub TaskBoard() {
+    my $tasks      = live('tasks', list_tasks());
+    my $filter     = state('all');
+    my $dragging   = state('');
+    my $drop_col   = state('');
+    my $modal_open = state(0);
+    my $modal_z    = state(1300);
+    my $new_title  = state('');
+    my $new_prio   = state('medium');
+    my $err_msg    = state('');
+
+    my ($up_data, $up_status, $up_err, $up_loading, $upload_file, $up_progress) =
+        call('/api/upload', method => 'POST', lazy => 1);
+
+    Page->title("TaskBoard (" . scalar(@{$tasks}) . " tasks) — Lyn Perl");
+
+    my $set_filter = sub ($p) {
+        $filter = $p;
+        navigate($p eq 'all' ? '/' : "/?priority=$p", shallow => 1);
+    };
+
+    return (
+        <section>
+            <div class="toolbar">
+                <div class="filters">
+                    <button class={$filter eq 'all' ? 'pill active' : 'pill'} onClick={sub { $filter = 'all'; navigate('/', shallow => 1); }}>All ({scalar(@{$tasks})})</button>
+                    <button class={$filter eq 'high' ? 'pill active' : 'pill'} onClick={sub { $filter = 'high'; navigate('/?priority=high', shallow => 1); }}>High</button>
+                    <button class={$filter eq 'medium' ? 'pill active' : 'pill'} onClick={sub { $filter = 'medium'; navigate('/?priority=medium', shallow => 1); }}>Medium</button>
+                    <button class={$filter eq 'low' ? 'pill active' : 'pill'} onClick={sub { $filter = 'low'; navigate('/?priority=low', shallow => 1); }}>Low</button>
+                </div>
+                <button class="btn" onClick={sub { $modal_z = z_index_next('modal'); $modal_open = 1; $err_msg = ''; }}>+ New Task</button>
+            </div>
+
+            <div class="board">
+                {map {
+                    my $col = $_;
+                    my $col_tasks = [ grep { $_->{col} eq $col && ($filter eq 'all' || $_->{priority} eq $filter) } @{$tasks} ];
+                    <div class={$drop_col eq $col ? 'col drop-active' : 'col'}
+                         data-col={$col}
+                         onDragOver={sub ($e) { $e->preventDefault(); $e->dataTransfer->dropEffect = 'move'; $drop_col = $col; }}
+                         onDragLeave={sub { $drop_col = '' if $drop_col eq $col; }}
+                         onDrop={sub ($e) {
+                             $e->preventDefault();
+                             my $id = $dragging || $e->dataTransfer->getData('text/plain');
+                             $drop_col = '';
+                             $dragging = '';
+                             if (length($id)) {
+                                 $tasks = move_task($id, $col);
+                             }
+                         }}>
+                        <div class="col-head">
+                            <span>{uc($col)}</span>
+                            <span class="count">{scalar(@{$col_tasks})}</span>
+                        </div>
+                        {map {
+                            my $t = $_;
+                            <div class="card"
+                                 draggable="true"
+                                 data-task-id={$t->{id}}
+                                 onDragStart={sub ($e) {
+                                     $dragging = $t->{id};
+                                     $e->dataTransfer->effectAllowed = 'move';
+                                     $e->dataTransfer->setData('text/plain', $t->{id});
+                                 }}
+                                 onDragEnd={sub { $dragging = ''; $drop_col = ''; }}>
+                                <div class="card-title">{$t->{title}}</div>
+                                <div class="card-meta">
+                                    <span class={"prio prio-" . $t->{priority}}>{$t->{priority}}</span>
+                                    <span>{$t->{assignee}}</span>
+                                    <div>
+                                        {$col ne 'done' ? (
+                                            <button class="btn sec sm" onClick={sub { $tasks = move_task($t->{id}, $col eq 'todo' ? 'doing' : 'done'); }}>Next &rarr;</button>
+                                        ) : ''}
+                                        {" "}
+                                        <button class="btn sec sm" onClick={sub { $tasks = delete_task($t->{id}); }}>&times;</button>
+                                    </div>
+                                </div>
+                            </div>
+                        } @{$col_tasks}}
+                    </div>
+                } ('todo', 'doing', 'done')}
+            </div>
+
+            <div class="panel">
+                <h3>Attach Sprint Asset (6-slot <code>call()</code> with live upload progress)</h3>
+                <input type="file" onChange={sub ($e) {
+                    my $f = $e->target->files->[0];
+                    $upload_file->($f) if defined($f);
+                }} />
+                <div class="progress-track">
+                    <div class="progress-fill" style={"width: " . $up_progress . "%"}></div>
+                </div>
+                <p style="color:var(--muted);margin-top:8px">
+                    Status: <strong>{$up_status}</strong> ({$up_progress}%)
+                    {defined($up_data) ? (" — Uploaded " . $up_data->{filename} . " (" . $up_data->{size} . " bytes)") : ''}
+                </p>
+            </div>
+
+            {$modal_open ? (
+                <div class="modal-backdrop" style={"z-index: " . $modal_z}>
+                    <div class="modal-card">
+                        <h3 style="margin-top:0">New Sprint Task</h3>
+                        <div style="display:flex;flex-direction:column;gap:10px">
+                            <input type="text" placeholder="Task title..." value={$new_title} onInput={sub ($e) { $new_title = $e->target->value; }} />
+                            <select value={$new_prio} onChange={sub ($e) { $new_prio = $e->target->value; }}>
+                                <option value="high">High Priority</option>
+                                <option value="medium">Medium Priority</option>
+                                <option value="low">Low Priority</option>
+                            </select>
+                            {length($err_msg) ? <p style="color:#fca5a5;margin:0">{$err_msg}</p> : ''}
+                            <div style="display:flex;gap:8px;justify-content:flex-end">
+                                <button class="btn sec" onClick={sub { z_index_release('modal', $modal_z); $modal_open = 0; }}>Cancel</button>
+                                <button class="btn" onClick={sub {
+                                    eval {
+                                        $tasks = create_task($new_title, $new_prio, 'Team');
+                                        $new_title = '';
+                                        z_index_release('modal', $modal_z);
+                                        $modal_open = 0;
+                                    };
+                                    if ($@) {
+                                        $err_msg = $@;
+                                    }
+                                }}>Create Task</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            ) : ''}
+        </section>
+    );
+}

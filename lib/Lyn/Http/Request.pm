@@ -1,0 +1,207 @@
+package Lyn::Http::Request;
+use v5.34;
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+
+use JSON::PP qw(decode_json);
+use Lyn::Http::UploadedFile;
+
+sub new ($class, %opts) {
+    my $headers = {};
+    for my $k (keys %{ $opts{headers} // {} }) {
+        $headers->{ lc($k) } = $opts{headers}{$k};
+    }
+    return bless {
+        method       => uc($opts{method} // 'GET'),
+        path         => $opts{path} // '/',
+        query_string => $opts{query_string} // '',
+        headers      => $headers,
+        raw_body     => $opts{body} // '',
+        remote_addr  => $opts{remote_addr} // '127.0.0.1',
+        user         => $opts{user},
+        route_params => $opts{route_params} // {},
+        _parsed_q    => undef,
+        _parsed_json => undef,
+        _parsed_form => undef,
+        _parsed_mp   => 0,
+        _files       => {},
+    }, $class;
+}
+
+sub from_psgi ($class, $env) {
+    my %headers;
+    for my $k (keys %$env) {
+        if ($k =~ /\AHTTP_(.+)\z/) {
+            my $hk = lc($1);
+            $hk =~ tr/_/-/;
+            $headers{$hk} = $env->{$k};
+        }
+    }
+    $headers{'content-type'}   = $env->{CONTENT_TYPE}   if defined $env->{CONTENT_TYPE};
+    $headers{'content-length'} = $env->{CONTENT_LENGTH} if defined $env->{CONTENT_LENGTH};
+
+    my $body = '';
+    if (my $fh = $env->{'psgi.input'}) {
+        my $cl = $env->{CONTENT_LENGTH};
+        if (defined $cl && $cl > 0) {
+            my $rem = int($cl);
+            while ($rem > 0) {
+                my $buf = '';
+                my $n = $fh->read($buf, $rem);
+                last unless defined($n) && $n > 0;
+                $body .= $buf;
+                $rem -= $n;
+            }
+        } else {
+            while (1) {
+                my $buf = '';
+                my $n = $fh->read($buf, 8192);
+                last unless defined($n) && $n > 0;
+                $body .= $buf;
+            }
+        }
+    }
+
+    return $class->new(
+        method       => $env->{REQUEST_METHOD} // 'GET',
+        path         => $env->{PATH_INFO}      // '/',
+        query_string => $env->{QUERY_STRING}   // '',
+        headers      => \%headers,
+        body         => $body,
+        remote_addr  => $env->{REMOTE_ADDR}    // '127.0.0.1',
+        user         => $env->{'lyn.user'},
+    );
+}
+
+sub method ($self)       { $self->{method} }
+sub path ($self)         { $self->{path} }
+sub query_string ($self) { $self->{query_string} }
+sub raw_body ($self)     { $self->{raw_body} }
+sub remote_addr ($self)  { $self->{remote_addr} }
+sub headers ($self)      { $self->{headers} }
+
+sub header ($self, $name) {
+    return $self->{headers}{ lc($name) };
+}
+
+sub content_type ($self) {
+    return $self->{headers}{'content-type'} // '';
+}
+
+sub user ($self, $val = undef) {
+    $self->{user} = $val if @_ >= 2;
+    return $self->{user};
+}
+
+sub route_params ($self, $val = undef) {
+    $self->{route_params} = $val if @_ >= 2;
+    return $self->{route_params};
+}
+
+sub query ($self, $key = undef) {
+    $self->{_parsed_q} //= _parse_urlencoded($self->{query_string});
+    return defined($key) ? $self->{_parsed_q}{$key} : $self->{_parsed_q};
+}
+
+sub json ($self) {
+    return $self->{_parsed_json} if defined $self->{_parsed_json};
+    return undef unless length($self->{raw_body});
+    my $val = eval { decode_json($self->{raw_body}) };
+    $self->{_parsed_json} = $val;
+    return $val;
+}
+
+sub form ($self) {
+    if ($self->content_type =~ m{\Amultipart/form-data}i) {
+        $self->_parse_multipart unless $self->{_parsed_mp};
+        return $self->{_parsed_form} // {};
+    }
+    $self->{_parsed_form} //= _parse_urlencoded($self->{raw_body});
+    return $self->{_parsed_form};
+}
+
+sub files ($self) {
+    $self->_parse_multipart if !$self->{_parsed_mp} && $self->content_type =~ m{\Amultipart/form-data}i;
+    return $self->{_files};
+}
+
+sub file ($self, $field = 'file') {
+    return $self->files->{$field};
+}
+
+sub param ($self, $key) {
+    return $self->{route_params}{$key} if exists $self->{route_params}{$key};
+    my $q = $self->query;
+    return $q->{$key} if exists $q->{$key};
+    if ($self->content_type =~ /json/i) {
+        my $j = $self->json;
+        return $j->{$key} if ref($j) eq 'HASH' && exists $j->{$key};
+    }
+    my $f = $self->form;
+    return $f->{$key} if exists $f->{$key};
+    return undef;
+}
+
+sub _parse_multipart ($self) {
+    $self->{_parsed_mp} = 1;
+    $self->{_parsed_form} //= {};
+    my $ct = $self->content_type;
+    my ($boundary) = $ct =~ /boundary=(?:"([^"]+)"|([^\s;]+))/i;
+    $boundary = $1 // $2;
+    return unless defined $boundary && length($boundary);
+
+    my $delim = "--$boundary";
+    my @parts = split(/\Q$delim\E/, $self->{raw_body});
+    shift @parts; # preamble
+
+    for my $part (@parts) {
+        last if $part =~ /\A--/;
+        $part =~ s/\A\r?\n//;
+        $part =~ s/\r?\n\z//;
+        my ($hdr_block, $body) = split(/\r?\n\r?\n/, $part, 2);
+        next unless defined $body;
+
+        my %hdrs;
+        for my $line (split(/\r?\n/, $hdr_block)) {
+            if ($line =~ /\A([^:]+):\s*(.+)\z/) {
+                $hdrs{ lc($1) } = $2;
+            }
+        }
+        my $disp = $hdrs{'content-disposition'} // '';
+        my ($field)    = $disp =~ /\bname="([^"]+)"/;
+        my ($filename) = $disp =~ /\bfilename="([^"]*)"/;
+        next unless defined $field;
+
+        if (defined $filename) {
+            $self->{_files}{$field} = Lyn::Http::UploadedFile->new(
+                field        => $field,
+                filename     => $filename,
+                content_type => $hdrs{'content-type'} // 'application/octet-stream',
+                bytes        => $body,
+            );
+        } else {
+            $self->{_parsed_form}{$field} = $body;
+        }
+    }
+}
+
+sub _parse_urlencoded ($str) {
+    my %out;
+    return \%out unless defined($str) && length($str);
+    for my $pair (split /&/, $str) {
+        my ($k, $v) = split /=/, $pair, 2;
+        next unless defined $k && length($k);
+        $out{ _uri_decode($k) } = defined($v) ? _uri_decode($v) : '';
+    }
+    return \%out;
+}
+
+sub _uri_decode ($s) {
+    $s =~ tr/+/ /;
+    $s =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;
+    return $s;
+}
+
+1;

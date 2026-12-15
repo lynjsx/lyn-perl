@@ -1,0 +1,210 @@
+package Lyn::Runtime::Helpers;
+use v5.34;
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+
+use Exporter 'import';
+use Scalar::Util qw(blessed);
+
+use Lyn::Errors;
+use Lyn::Runtime::RawHtml;
+use Lyn::Runtime::Page;
+use Lyn::Runtime::ZIndex;
+use Lyn::Runtime::LiveHub;
+use Lyn::Runtime::ComponentContext;
+
+our @EXPORT = qw(
+    Page raw_html z_index z_index_next z_index_release live_notify navigate
+    trim validate min max sum
+    route auth rate_limit
+    _lyn_esc _lyn_attr _lyn_render_child _lyn_render_attr _lyn_bool
+);
+
+sub Page () { 'Lyn::Runtime::Page' }
+
+sub raw_html ($html = '') {
+    return Lyn::Runtime::RawHtml->new($html);
+}
+
+sub z_index ($layer = 'base', $offset = 0) {
+    return Lyn::Runtime::ZIndex->layer($layer, $offset);
+}
+
+sub z_index_next ($layer = 'modal') {
+    return Lyn::Runtime::ZIndex->next_for($layer);
+}
+
+sub z_index_release ($layer = 'modal', $val = 0) {
+    return Lyn::Runtime::ZIndex->release($layer, $val);
+}
+
+sub live_notify ($channel, $payload = undef) {
+    my $ctx = Lyn::Runtime::ComponentContext->current;
+    my $hub = $ctx ? $ctx->live_hub : Lyn::Runtime::LiveHub->global;
+    return $hub->notify($channel, $payload);
+}
+
+sub navigate ($url, %opts) {
+    # During SSR, navigate() acts as a no-op unless redirect is requested
+    return $url;
+}
+
+sub trim ($s = '') {
+    return '' unless defined $s;
+    my $t = "$s";
+    $t =~ s/^\s+|\s+$//g;
+    return $t;
+}
+
+sub min (@vals) {
+    my @list = (@vals == 1 && ref($vals[0]) eq 'ARRAY') ? @{ $vals[0] } : @vals;
+    return undef unless @list;
+    my $m = $list[0];
+    for my $v (@list[1..$#list]) { $m = $v if $v < $m; }
+    return $m;
+}
+
+sub max (@vals) {
+    my @list = (@vals == 1 && ref($vals[0]) eq 'ARRAY') ? @{ $vals[0] } : @vals;
+    return undef unless @list;
+    my $m = $list[0];
+    for my $v (@list[1..$#list]) { $m = $v if $v > $m; }
+    return $m;
+}
+
+sub sum (@vals) {
+    my @list = (@vals == 1 && ref($vals[0]) eq 'ARRAY') ? @{ $vals[0] } : @vals;
+    my $acc = 0;
+    $acc += ($_ // 0) for @list;
+    return $acc;
+}
+
+sub validate ($data, $rules) {
+    my %errors;
+    my %clean;
+    $data = {} unless ref($data) eq 'HASH';
+
+    for my $field (keys %$rules) {
+        my $raw_rule = $rules->{$field};
+        my @checks   = ref($raw_rule) eq 'ARRAY' ? @$raw_rule : split(/\|/, $raw_rule);
+        my $val      = $data->{$field};
+        my $present  = defined($val) && "$val" ne '';
+
+        for my $chk (@checks) {
+            if ($chk eq 'required' && !$present) {
+                $errors{$field} = "$field is required";
+                last;
+            }
+            next unless $present;
+            if ($chk =~ /\Amin:(\d+)\z/ && length("$val") < $1) {
+                $errors{$field} = "$field must be at least $1 characters";
+                last;
+            } elsif ($chk =~ /\Amax:(\d+)\z/ && length("$val") > $1) {
+                $errors{$field} = "$field must be at most $1 characters";
+                last;
+            } elsif ($chk eq 'email' && "$val" !~ /\A[^@\s]+\@[^@\s]+\.[^@\s]+\z/) {
+                $errors{$field} = "$field must be a valid email";
+                last;
+            } elsif ($chk eq 'int' && "$val" !~ /\A-?\d+\z/) {
+                $errors{$field} = "$field must be an integer";
+                last;
+            } elsif ($chk =~ /\Ain:(.+)\z/) {
+                my %ok = map { $_ => 1 } split(/,/, $1);
+                unless ($ok{"$val"}) {
+                    $errors{$field} = "$field must be one of: $1";
+                    last;
+                }
+            }
+        }
+        $clean{$field} = $val if exists $data->{$field};
+    }
+
+    if (%errors) {
+        die Lyn::ValidationError->new('Validation failed', errors => \%errors);
+    }
+    return \%clean;
+}
+
+# Annotation no-ops at runtime (parsed statically by Lyn::Compiler::Analyzer)
+sub route      (@) { return; }
+sub auth       (@) { return; }
+sub rate_limit (@) { return; }
+
+sub _lyn_bool ($v) {
+    return 0 unless defined $v;
+    return 0 if ref($v) eq 'JSON::PP::Boolean' && !$v;
+    return $v ? 1 : 0;
+}
+
+sub _lyn_esc ($val) {
+    return '' unless defined $val;
+    return $val->html if blessed($val) && $val->isa('Lyn::Runtime::RawHtml');
+    if (ref($val) eq 'JSON::PP::Boolean') {
+        return '';
+    }
+    if (ref($val) eq 'ARRAY') {
+        return join('', map { _lyn_render_child($_) } @$val);
+    }
+    my $s = "$val";
+    $s =~ s/&/&amp;/g;
+    $s =~ s/</&lt;/g;
+    $s =~ s/>/&gt;/g;
+    $s =~ s/"/&quot;/g;
+    $s =~ s/'/&#39;/g;
+    return $s;
+}
+
+sub _lyn_attr ($val) {
+    return '' unless defined $val;
+    my $s = "$val";
+    $s =~ s/&/&amp;/g;
+    $s =~ s/"/&quot;/g;
+    $s =~ s/</&lt;/g;
+    $s =~ s/>/&gt;/g;
+    return $s;
+}
+
+my %BOOL_ATTRS = map { $_ => 1 } qw(
+    disabled checked selected readonly required multiple hidden open autofocus novalidate
+);
+
+sub _lyn_render_attr ($name, $val) {
+    return '' if !defined($val) || $name eq 'html';
+    my $attr = $name eq 'className' ? 'class' : ($name eq 'htmlFor' ? 'for' : $name);
+    if ($BOOL_ATTRS{ lc($attr) }) {
+        return _lyn_bool($val) ? " $attr" : '';
+    }
+    if (ref($val) eq 'JSON::PP::Boolean') {
+        return $val ? qq{ $attr="true"} : '';
+    }
+    if ($attr eq 'style' && ref($val) eq 'HASH') {
+        my @css;
+        for my $k (sort keys %$val) {
+            next unless defined $val->{$k};
+            my $prop = $k;
+            $prop =~ s/([A-Z])/-\L$1/g;
+            push @css, "$prop: $val->{$k}";
+        }
+        return @css ? ' style="' . _lyn_attr(join('; ', @css)) . '"' : '';
+    }
+    return qq{ $attr="} . _lyn_attr($val) . '"';
+}
+
+sub _lyn_render_child (@vals) {
+    return '' unless @vals;
+    if (@vals > 1) {
+        return join('', map { _lyn_render_child($_) } @vals);
+    }
+    my $val = $vals[0];
+    return '' unless defined $val;
+    return $val->html if blessed($val) && $val->isa('Lyn::Runtime::RawHtml');
+    return '' if ref($val) eq 'JSON::PP::Boolean';
+    if (ref($val) eq 'ARRAY') {
+        return join('', map { _lyn_render_child($_) } @$val);
+    }
+    return _lyn_esc($val);
+}
+
+1;

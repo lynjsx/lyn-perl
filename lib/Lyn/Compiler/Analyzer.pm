@@ -1,0 +1,548 @@
+package Lyn::Compiler::Analyzer;
+use v5.34;
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+
+use Lyn::Errors;
+use Lyn::Compiler::JsxParser;
+
+my %SERVER_ONLY_TOKENS = map { $_ => 1 } qw(
+    open close sysopen unlink rename mkdir rmdir opendir readdir glob system exec
+    qx backticks DBI DBD File IO LWP HTTP Net Socket POSIX Time::Local gmtime localtime
+    ENV STDIN STDOUT STDERR
+);
+
+sub new ($class, $source, %opts) {
+    return bless {
+        raw  => $source // '',
+        file => $opts{file} // '<eval>',
+    }, $class;
+}
+
+sub analyze ($self) {
+    my $parsed = Lyn::Compiler::JsxParser->new($self->{raw}, file => $self->{file})->parse;
+    my $src = $parsed->{perl_source};
+    my $jsx = $parsed->{nodes};
+    $self->{perl_src} = $src;
+    $self->{jsx}      = $jsx;
+
+    my (@components, @functions, @top_level);
+    my ($pending_route, $pending_auth, $pending_rate);
+
+    my $pos = 0;
+    my $len = length($src);
+
+    while ($pos < $len) {
+        # Skip whitespace and comments
+        if (substr($src, $pos) =~ /\A([ \t\r\n]+|#[^\n]*)/) {
+            $pos += length($1);
+            next;
+        }
+
+        my $line = 1 + (() = substr($src, 0, $pos) =~ /\n/g);
+        my $rest = substr($src, $pos);
+
+        # Top-level annotations right above `sub`: route(...); auth(...); rate_limit(...);
+        if ($rest =~ /\A(route|auth|rate_limit)\s*\(/) {
+            my $kw = $1;
+            my ($stmt, $end_pos) = _read_statement($src, $pos);
+            my $ann = _parse_annotation($kw, $stmt);
+            if ($kw eq 'route')         { $pending_route = $ann; }
+            elsif ($kw eq 'auth')       { $pending_auth  = $ann; }
+            elsif ($kw eq 'rate_limit') { $pending_rate  = $ann; }
+            $pos = $end_pos;
+            next;
+        }
+
+        # Top-level `sub Name(...) { ... }`
+        if ($rest =~ /\Asub\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^)]*)\))?\s*\{/) {
+            my ($name, $sig_raw) = ($1, $2 // '');
+            my $brace_start = $pos + index($&, '{');
+            my $brace_end = _find_matching_brace($src, $brace_start);
+            if ($brace_end < 0) {
+                die Lyn::CompileError->new("Unclosed block for sub $name", file => $self->{file}, line => $line, col => 1);
+            }
+            my $body = substr($src, $brace_start + 1, $brace_end - $brace_start - 1);
+            my $params = _parse_params($sig_raw);
+
+            if ($name =~ /\A[A-Z]/) {
+                my $comp = $self->_analyze_component(
+                    name       => $name,
+                    params     => $params,
+                    body       => $body,
+                    line       => $line,
+                    route      => $pending_route,
+                    auth       => $pending_auth,
+                    rate_limit => $pending_rate,
+                );
+                push @components, $comp;
+            } else {
+                push @functions, {
+                    name                 => $name,
+                    params               => $params,
+                    body                 => $body,
+                    line                 => $line,
+                    route                => $pending_route,
+                    auth                 => $pending_auth,
+                    rate_limit           => $pending_rate,
+                    called_from_handlers => 0,
+                    can_run_in_browser   => 0,
+                };
+            }
+
+            ($pending_route, $pending_auth, $pending_rate) = (undef, undef, undef);
+            $pos = $brace_end + 1;
+            next;
+        }
+
+        # Other top-level statement (`use ...;`, `our ...;`, etc.)
+        ($pending_route, $pending_auth, $pending_rate) = (undef, undef, undef);
+        my ($stmt, $end_pos) = _read_statement($src, $pos);
+        push @top_level, $stmt if $stmt =~ /\S/;
+        $pos = $end_pos > $pos ? $end_pos : $pos + 1;
+    }
+
+    my %fn_by_name = map { $_->{name} => $_ } @functions;
+    for my $fn (@functions) {
+        $fn->{can_run_in_browser} = (!defined($fn->{route}) && !defined($fn->{auth}) && _pure_browser_fn($fn->{body})) ? 1 : 0;
+    }
+
+    # Mark lowercase functions called inside handlers / call() callbacks / live() initializers as Server RPCs
+    for my $comp (@components) {
+        $self->_mark_server_calls($comp, \%fn_by_name);
+    }
+
+    return {
+        file           => $self->{file},
+        raw_source     => $self->{raw},
+        perl_source    => $src,
+        jsx_nodes      => $jsx,
+        components     => \@components,
+        functions      => \@functions,
+        top_level_code => join("\n", @top_level),
+    };
+}
+
+sub _analyze_component ($self, %args) {
+    my $body   = $args{body};
+    my $stmts  = _split_top_statements($body);
+
+    my (@state_vars, @context_vars, @live_vars, @call_specs, @derived_vars, @local_handlers, @page_bindings);
+    my %reactive;
+
+    for my $st (@$stmts) {
+        my $s = $st;
+        $s =~ s/^\s+|\s+$//g;
+        next unless length($s);
+
+        # 1. `my ($data, $status, $err, $loading, $run, $progress) = call(...);`
+        if ($s =~ /\Amy\s*\(([^)]+)\)\s*=\s*call\s*\((.*)\)\s*;?\z/s) {
+            my ($lhs, $call_args) = ($1, $2);
+            my $spec = _parse_call_spec($lhs, $call_args, $self->{file}, $args{line});
+            push @call_specs, $spec;
+            for my $v (values %{ $spec->{vars} }) {
+                $reactive{$v} = 1 if defined $v;
+            }
+            next;
+        }
+
+        # 2. `my $x = state(...);`
+        if ($s =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*state\s*\((.*)\)\s*;?\z/s) {
+            my ($vname, $init) = ($1, $2);
+            $init =~ s/^\s+|\s+$//g;
+            $init = 'undef' unless length($init);
+            push @state_vars, { name => $vname, init_code => $init };
+            $reactive{$vname} = 1;
+            next;
+        }
+
+        # 3. `my $x = context('key', default);`
+        if ($s =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*context\s*\((.*)\)\s*;?\z/s) {
+            my ($vname, $raw_args) = ($1, $2);
+            my @parts = _split_args($raw_args);
+            die Lyn::CompileError->new("context() requires a key", file => $self->{file}, line => $args{line}, col => 1)
+                unless @parts;
+            push @context_vars, {
+                name         => $vname,
+                key_code     => $parts[0],
+                default_code => $parts[1] // 'undef',
+            };
+            $reactive{$vname} = 1;
+            next;
+        }
+
+        # 4. `my $x = live('chan', expr);` or `my $x = live(list_tasks());`
+        if ($s =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*live\s*\((.*)\)\s*;?\z/s) {
+            my ($vname, $raw_args) = ($1, $2);
+            my @parts = _split_args($raw_args);
+            die Lyn::CompileError->new("live() requires at least 1 argument", file => $self->{file}, line => $args{line}, col => 1)
+                unless @parts;
+            if (@parts >= 2) {
+                push @live_vars, { name => $vname, channel_code => $parts[0], init_code => $parts[1] };
+            } else {
+                push @live_vars, { name => $vname, channel_code => undef, init_code => $parts[0] };
+            }
+            $reactive{$vname} = 1;
+            next;
+        }
+
+        # 5. Local handler closure: `my $inc = sub ($e) { ... };` or `my $inc = sub { ... };`
+        if ($s =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(sub\s*(?:\([^)]*\))?\s*\{.*\})\s*;?\z/s) {
+            push @local_handlers, { name => $1, code => $2 };
+            next;
+        }
+
+        # 6. Derived reactive local: `my $double = $count * 2;`
+        if ($s =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?)\s*;?\z/s) {
+            my ($vname, $expr) = ($1, $2);
+            if (_reads_any_var($expr, \%reactive) || $expr =~ /\bPage->path\b/) {
+                push @derived_vars, { name => $vname, expr_code => $expr };
+                $reactive{$vname} = 1;
+            }
+            next;
+        }
+
+        # 7. Reactive `Page->title(...)`, `Page->head(...)`, `Page->redirect(...)`
+        if ($s =~ /\APage->(title|head|redirect)\s*\((.*)\)\s*;?\z/s) {
+            my ($kind, $expr) = ($1, $2);
+            if (_reads_any_var($expr, \%reactive) || $expr =~ /\bPage->path\b/) {
+                push @page_bindings, { kind => $kind, expr_code => $expr };
+            }
+            next;
+        }
+    }
+
+    my $uses_page_path = ($body =~ /\bPage->path\b/) ? 1 : 0;
+    my $has_events     = $self->_body_has_events($body);
+    my $uses_nav       = ($uses_page_path || $body =~ /\bnavigate\s*\(/) ? 1 : 0;
+
+    my $is_interactive = (@state_vars || @context_vars || @live_vars || @call_specs
+                          || @page_bindings || $has_events || $uses_page_path) ? 1 : 0;
+
+    return {
+        name           => $args{name},
+        params         => $args{params},
+        body           => $body,
+        stmts          => $stmts,
+        line           => $args{line},
+        state_vars     => \@state_vars,
+        context_vars   => \@context_vars,
+        live_vars      => \@live_vars,
+        call_specs     => \@call_specs,
+        derived_vars   => \@derived_vars,
+        local_handlers => \@local_handlers,
+        page_bindings  => \@page_bindings,
+        uses_page_path => $uses_page_path,
+        is_interactive => $is_interactive,
+        uses_blocks    => 0,
+        uses_server    => 0,
+        uses_nav       => $uses_nav,
+        route          => $args{route},
+        auth           => $args{auth},
+        rate_limit     => $args{rate_limit},
+    };
+}
+
+sub _body_has_events ($self, $code) {
+    while ($code =~ /__lyn_jsx__\((\d+)\)/g) {
+        return 1 if $self->_jsx_has_events($self->{jsx}[$1]);
+    }
+    return 0;
+}
+
+sub _jsx_has_events ($self, $node) {
+    return 0 unless ref($node) eq 'HASH';
+    if ($node->{type} eq 'element' || $node->{type} eq 'component') {
+        for my $a (@{ $node->{attrs} }) {
+            return 1 if $a->{name} =~ /\Aon[A-Z]/;
+        }
+        for my $c (@{ $node->{children} }) {
+            return 1 if $self->_jsx_has_events($c);
+        }
+    } elsif ($node->{type} eq 'fragment') {
+        for my $c (@{ $node->{children} }) {
+            return 1 if $self->_jsx_has_events($c);
+        }
+    } elsif ($node->{type} eq 'expr') {
+        return $self->_body_has_events($node->{code});
+    }
+    return 0;
+}
+
+sub _mark_server_calls ($self, $comp, $fn_by_name) {
+    my $scan_code = sub ($code) {
+        while ($code =~ /\b([a-z_][A-Za-z0-9_]*)\s*\(/g) {
+            my $fname = $1;
+            if (exists $fn_by_name->{$fname}) {
+                $fn_by_name->{$fname}{called_from_handlers} = 1;
+                $comp->{uses_server} = 1;
+            }
+        }
+    };
+
+    $scan_code->($_->{code})      for @{ $comp->{local_handlers} };
+    $scan_code->($_->{target})    for grep { $_->{is_callback} } @{ $comp->{call_specs} };
+    $scan_code->($_->{init_code}) for @{ $comp->{live_vars} };
+
+    my $walk_jsx;
+    $walk_jsx = sub ($node) {
+        return unless ref($node) eq 'HASH';
+        if ($node->{type} eq 'element' || $node->{type} eq 'component') {
+            for my $a (@{ $node->{attrs} }) {
+                $scan_code->($a->{value}) if $a->{name} =~ /\Aon[A-Z]/ && $a->{kind} eq 'expr';
+            }
+            $walk_jsx->($_) for @{ $node->{children} };
+        } elsif ($node->{type} eq 'fragment') {
+            $walk_jsx->($_) for @{ $node->{children} };
+        } elsif ($node->{type} eq 'expr') {
+            while ($node->{code} =~ /__lyn_jsx__\((\d+)\)/g) {
+                $walk_jsx->($self->{jsx}[$1]);
+            }
+        }
+    };
+
+    while ($comp->{body} =~ /__lyn_jsx__\((\d+)\)/g) {
+        $walk_jsx->($self->{jsx}[$1]);
+    }
+}
+
+sub _pure_browser_fn ($body) {
+    for my $tok (keys %SERVER_ONLY_TOKENS) {
+        return 0 if $body =~ /\b\Q$tok\E\b/;
+    }
+    return 0 if $body =~ /\b[A-Z][A-Za-z0-9_]*::/;
+    return 0 if $body =~ /\$\^[A-Z]/;
+    return 1;
+}
+
+sub _parse_call_spec ($lhs, $args_raw, $file, $line) {
+    my @slots = qw(data status error loading run progress);
+    my %vars;
+    my @names = map { s/^\s+|\s+$//gr } split /,/, $lhs;
+    for (my $i = 0; $i < @names && $i < @slots; $i++) {
+        if ($names[$i] =~ /\A\$([A-Za-z_][A-Za-z0-9_]*)\z/) {
+            my $vn = $1;
+            $vars{ $slots[$i] } = $vn unless $vn =~ /\A_/;
+        }
+    }
+
+    my @parts = _split_args($args_raw);
+    die Lyn::CompileError->new("call() requires a URL or sub target", file => $file, line => $line, col => 1)
+        unless @parts;
+
+    my $target = shift @parts;
+    my %options;
+    for (my $i = 0; $i < @parts; $i++) {
+        if ($parts[$i] =~ /\A([A-Za-z_][A-Za-z0-9_]*)\s*=>\s*(.+)\z/s) {
+            $options{$1} = $2;
+        } elsif ($i + 1 < @parts && $parts[$i] =~ /\A['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?\z/) {
+            $options{$1} = $parts[++$i];
+        }
+    }
+
+    my $is_cb = ($target =~ /\Asub\b/) ? 1 : 0;
+    return {
+        vars        => \%vars,
+        target      => $target,
+        options     => \%options,
+        is_callback => $is_cb,
+    };
+}
+
+sub _parse_annotation ($kw, $stmt) {
+    my ($inner) = $stmt =~ /\A\w+\s*\((.*)\)\s*;?\z/s;
+    $inner //= '';
+    my @parts = _split_args($inner);
+
+    if ($kw eq 'route') {
+        my $path = _unquote($parts[0] // '/');
+        my @methods = ('GET');
+        for (my $i = 1; $i < @parts; $i++) {
+            if ($parts[$i] =~ /\Amethods?\s*=>\s*(.+)\z/s) {
+                my $v = $1;
+                if ($v =~ /\A\[(.*)\]\z/s) {
+                    @methods = map { uc(_unquote($_)) } _split_args($1);
+                } else {
+                    @methods = (uc(_unquote($v)));
+                }
+            }
+        }
+        return { path => $path, methods => \@methods };
+    }
+    if ($kw eq 'auth') {
+        my $ability = @parts ? _unquote($parts[0]) : undef;
+        return { ability => $ability };
+    }
+    if ($kw eq 'rate_limit') {
+        my ($max, $per) = (60, 60);
+        for my $p (@parts) {
+            $max = int($1) if $p =~ /\Amax\s*=>\s*(\d+)/;
+            $per = int($1) if $p =~ /\A(?:per|decay_seconds)\s*=>\s*(\d+)/;
+        }
+        return { max => $max, per => $per };
+    }
+    return undef;
+}
+
+sub _parse_params ($raw) {
+    $raw =~ s/^\s+|\s+$//g;
+    return [] unless length($raw);
+    my @out;
+    for my $part (_split_args($raw)) {
+        if ($part =~ /\A([\$\@%])([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*(.+))?\z/s) {
+            push @out, {
+                sigil   => $1,
+                name    => $2,
+                default => defined($3) ? $3 : undef,
+                optional => defined($3) ? 1 : 0,
+            };
+        }
+    }
+    return \@out;
+}
+
+sub _unquote ($s) {
+    $s //= '';
+    $s =~ s/^\s+|\s+$//g;
+    $s =~ s/\A(['"])(.*)\1\z/$2/s;
+    return $s;
+}
+
+sub _reads_any_var ($expr, $set) {
+    return 0 unless %$set;
+    while ($expr =~ /\$([A-Za-z_][A-Za-z0-9_]*)/g) {
+        return 1 if $set->{$1};
+    }
+    return 0;
+}
+
+sub _find_matching_brace ($src, $open_pos) {
+    my $len = length($src);
+    my $depth = 0;
+    my $i = $open_pos;
+    while ($i < $len) {
+        my $c = substr($src, $i, 1);
+        if ($c eq '#') {
+            $i++ while $i < $len && substr($src, $i, 1) ne "\n";
+        } elsif ($c eq "'" || $c eq '"') {
+            my $q = $c;
+            $i++;
+            while ($i < $len) {
+                my $cc = substr($src, $i, 1);
+                if ($cc eq '\\') { $i += 2; next; }
+                $i++;
+                last if $cc eq $q;
+            }
+            next;
+        } elsif ($c eq '{') {
+            $depth++;
+        } elsif ($c eq '}') {
+            $depth--;
+            return $i if $depth == 0;
+        }
+        $i++;
+    }
+    return -1;
+}
+
+sub _read_statement ($src, $start) {
+    my $len = length($src);
+    my ($pd, $bd, $sd) = (0, 0, 0);
+    my $i = $start;
+    while ($i < $len) {
+        my $c = substr($src, $i, 1);
+        if ($c eq '#') {
+            $i++ while $i < $len && substr($src, $i, 1) ne "\n";
+            next;
+        }
+        if ($c eq "'" || $c eq '"') {
+            my $q = $c;
+            $i++;
+            while ($i < $len) {
+                my $cc = substr($src, $i, 1);
+                if ($cc eq '\\') { $i += 2; next; }
+                $i++;
+                last if $cc eq $q;
+            }
+            next;
+        }
+        if ($c eq '(')    { $pd++; }
+        elsif ($c eq ')') { $pd-- if $pd > 0; }
+        elsif ($c eq '{') { $bd++; }
+        elsif ($c eq '}') { $bd-- if $bd > 0; }
+        elsif ($c eq '[') { $sd++; }
+        elsif ($c eq ']') { $sd-- if $sd > 0; }
+        elsif ($c eq ';' && $pd == 0 && $bd == 0 && $sd == 0) {
+            return (substr($src, $start, $i - $start + 1), $i + 1);
+        }
+        $i++;
+    }
+    return (substr($src, $start), $len);
+}
+
+sub _split_top_statements ($body) {
+    my @stmts;
+    my $pos = 0;
+    my $len = length($body);
+    while ($pos < $len) {
+        if (substr($body, $pos) =~ /\A([ \t\r\n]+|#[^\n]*)/) {
+            $pos += length($1);
+            next;
+        }
+        last if $pos >= $len;
+        my ($stmt, $end) = _read_statement($body, $pos);
+        push @stmts, $stmt if $stmt =~ /\S/;
+        $pos = $end > $pos ? $end : $pos + 1;
+    }
+    return \@stmts;
+}
+
+sub _split_args ($raw) {
+    my @out;
+    my ($pd, $bd, $sd) = (0, 0, 0);
+    my $buf = '';
+    my $len = length($raw);
+    my $i = 0;
+    while ($i < $len) {
+        my $c = substr($raw, $i, 1);
+        if ($c eq "'" || $c eq '"') {
+            my $q = $c;
+            $buf .= $c;
+            $i++;
+            while ($i < $len) {
+                my $cc = substr($raw, $i, 1);
+                if ($cc eq '\\' && $i + 1 < $len) {
+                    $buf .= substr($raw, $i, 2);
+                    $i += 2;
+                    next;
+                }
+                $buf .= $cc;
+                $i++;
+                last if $cc eq $q;
+            }
+            next;
+        }
+        if ($c eq '(')    { $pd++; }
+        elsif ($c eq ')') { $pd-- if $pd > 0; }
+        elsif ($c eq '{') { $bd++; }
+        elsif ($c eq '}') { $bd-- if $bd > 0; }
+        elsif ($c eq '[') { $sd++; }
+        elsif ($c eq ']') { $sd-- if $sd > 0; }
+        elsif ($c eq ',' && $pd == 0 && $bd == 0 && $sd == 0) {
+            $buf =~ s/^\s+|\s+$//g;
+            push @out, $buf if length($buf);
+            $buf = '';
+            $i++;
+            next;
+        }
+        $buf .= $c;
+        $i++;
+    }
+    $buf =~ s/^\s+|\s+$//g;
+    push @out, $buf if length($buf);
+    return @out;
+}
+
+1;

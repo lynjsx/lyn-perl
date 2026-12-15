@@ -1,0 +1,96 @@
+package Lyn::Errors;
+use v5.34;
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+
+package Lyn::Error {
+    use overload '""' => sub ($self, @) { $self->{message} // 'Lyn Error' }, fallback => 1;
+    sub new ($class, $message, %extra) {
+        return bless { message => "$message", %extra }, $class;
+    }
+    sub message ($self) { $self->{message} }
+}
+
+package Lyn::CompileError {
+    our @ISA = ('Lyn::Error');
+    sub new ($class, $raw_message, %opts) {
+        my $file = $opts{file} // '<eval>';
+        my $line = $opts{line} // 1;
+        my $col  = $opts{col}  // 1;
+        return bless {
+            file        => $file,
+            line        => $line,
+            col         => $col,
+            raw_message => "$raw_message",
+            message     => "$file:$line:$col: $raw_message",
+        }, $class;
+    }
+    sub file ($self)        { $self->{file} }
+    sub line ($self)        { $self->{line} }
+    sub col ($self)         { $self->{col} }
+    sub raw_message ($self) { $self->{raw_message} }
+}
+
+package Lyn::RpcError {
+    our @ISA = ('Lyn::Error');
+    sub new ($class, $message, $status = 400, %opts) {
+        return bless {
+            message => "$message",
+            status  => int($status),
+            data    => $opts{data},
+        }, $class;
+    }
+    sub status ($self) { $self->{status} }
+    sub data ($self)   { $self->{data} }
+}
+
+package Lyn::HttpError {
+    our @ISA = ('Lyn::RpcError');
+    sub new ($class, $message, %opts) {
+        return bless {
+            message => "$message",
+            status  => int($opts{status} // 500),
+            data    => $opts{data},
+        }, $class;
+    }
+}
+
+package Lyn::ValidationError {
+    our @ISA = ('Lyn::RpcError');
+    sub new ($class, $first, @rest) {
+        my ($errors, $message);
+        if (ref($first) eq 'HASH') {
+            $errors  = $first;
+            $message = $rest[0] // 'Validation failed';
+        } else {
+            my %opts = @rest;
+            $message = "$first";
+            $errors  = $opts{errors} // {};
+        }
+        return bless {
+            message => "$message",
+            status  => 422,
+            errors  => $errors,
+            data    => { errors => $errors },
+        }, $class;
+    }
+    sub errors ($self) { $self->{errors} }
+}
+
+package Lyn::AuthError {
+    our @ISA = ('Lyn::RpcError');
+    sub new ($class, $message = 'Authentication required', $status = 401) {
+        return $class->SUPER::new($message, $status);
+    }
+}
+
+package Lyn::RateLimitError {
+    our @ISA = ('Lyn::RpcError');
+    sub new ($class, $message = 'Too many requests', $retry_after = 60) {
+        return $class->SUPER::new($message, 429, data => { retry_after => int($retry_after) });
+    }
+}
+
+1;

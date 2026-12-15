@@ -1,0 +1,46 @@
+use v5.34;
+use strict;
+use warnings;
+use File::Find;
+use ExtUtils::MakeMaker;
+
+my %PM;
+find(sub {
+    return unless -f $_ && /\.pm\z/;
+    my $src = $File::Find::name;
+    (my $rel = $src) =~ s{\Alib/}{};
+    $PM{$src} = "\$(INST_LIB)/$rel";
+}, 'lib');
+
+if (-d 'runtime/dist') {
+    opendir my $dh, 'runtime/dist' or die "Cannot read runtime/dist: $!";
+    for my $f (readdir $dh) {
+        next unless -f "runtime/dist/$f";
+        $PM{"runtime/dist/$f"} = "\$(INST_LIB)/Lyn/Runtime/dist/$f";
+    }
+    closedir $dh;
+}
+
+WriteMakefile(
+    NAME             => 'Lyn',
+    DISTNAME         => 'lyn-perl',
+    VERSION_FROM     => 'lib/Lyn.pm',
+    ABSTRACT         => 'Zero-dependency JSX-in-Perl (.lynp) reactive web framework for PSGI, Mojolicious, Dancer2 & standalone',
+    AUTHOR           => 'Lyn Framework Contributors',
+    LICENSE          => 'mit',
+    MIN_PERL_VERSION => '5.034',
+    EXE_FILES        => ['bin/lynp'],
+    PM               => \%PM,
+    PREREQ_PM        => {}, # Zero CPAN runtime dependencies! Uses Perl core only.
+    META_MERGE       => {
+        'meta-spec' => { version => 2 },
+        resources   => {
+            homepage   => 'https://lynjsx.com/perl',
+            repository => {
+                type => 'git',
+                url  => 'https://github.com/lyn-framework/lyn-perl.git',
+                web  => 'https://github.com/lyn-framework/lyn-perl',
+            },
+        },
+    },
+);

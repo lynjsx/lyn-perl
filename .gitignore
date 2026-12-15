@@ -1,0 +1,10 @@
+.lyn-cache/
+node_modules/
+blib/
+Makefile
+Makefile.old
+MYMETA.*
+pm_to_blib
+/dist/
+tmp/
+.DS_Store

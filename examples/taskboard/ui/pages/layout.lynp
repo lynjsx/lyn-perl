@@ -1,0 +1,23 @@
+sub Layout($children = '') {
+    return (
+        <html lang="en">
+        <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1" />
+            <title>TaskBoard — Lyn Perl (.lynp)</title>
+            <link rel="stylesheet" href="/style.css" />
+        </head>
+        <body>
+            <header class="nav-bar">
+                <a class="brand" href="/">TaskBoard <span class="badge-perl">lyn-perl .lynp</span></a>
+                <nav class="nav-links">
+                    <a href="/">Board</a>
+                    <a href="/about">About (0 B JS)</a>
+                    <a href="/_lyn/studio" data-reload>Lyn Studio &#8599;</a>
+                </nav>
+            </header>
+            <main class="wrap">{$children}</main>
+        </body>
+        </html>
+    );
+}

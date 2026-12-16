@@ -1,0 +1,54 @@
+# Reusable windowed Pagination component for server-rendered and SPA-navigated Lyn pages.
+#
+#   <Pagination page={$page} last_page={$last} total={$total} per_page={20} base_url="/posts?page=" />
+#
+#   page       Current 1-based page number
+#   last_page  Total number of pages (>= 1)
+#   total      Total matching records
+#   per_page   Items per page
+#   base_url   URL prefix ending with the page parameter, e.g. '/posts?page='
+#
+# A static component: it renders on the server and ships 0 bytes of JavaScript.
+sub Pagination($page = 1, $last_page = 1, $total = 0, $per_page = 20, $base_url = '?page=') {
+    my $last = $last_page < 1 ? 1 : int($last_page);
+    my $cur  = int($page);
+    $cur = 1 if $cur < 1;
+    $cur = $last if $cur > $last;
+    my $from = $total == 0 ? 0 : ($cur - 1) * $per_page + 1;
+    my $to   = $cur * $per_page > $total ? $total : $cur * $per_page;
+
+    my $start = $cur - 2 < 1 ? 1 : $cur - 2;
+    my $end   = $cur + 2 > $last ? $last : $cur + 2;
+    my @pages = ($start .. $end);
+
+    my $link  = 'padding:6px 10px;border:1px solid #cbd5e1;border-radius:6px;text-decoration:none;color:inherit';
+    my $muted = 'padding:6px 10px;border:1px solid #e2e8f0;border-radius:6px;color:#94a3b8';
+    my $gap   = 'padding:0 4px;color:#94a3b8';
+    my $here  = 'padding:6px 10px;border:1px solid #10b981;background:#10b981;color:#fff;border-radius:6px;text-decoration:none;font-weight:600';
+
+    return (
+        <nav aria-label="Pagination" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 0;font:13px/1.4 ui-sans-serif,system-ui,sans-serif">
+            <span style="color:#64748b">
+                Showing <strong>{$from}</strong>–<strong>{$to}</strong> of <strong>{$total}</strong>
+            </span>
+            <div style="display:flex;align-items:center;gap:6px">
+                {$cur > 1
+                    ? <a href={$base_url . ($cur - 1)} rel="prev" style={$link}>Prev</a>
+                    : <span style={$muted}>Prev</span>}
+                {$start > 1 ? <a href={$base_url . '1'} style={$link}>1</a> : ''}
+                {$start > 2 ? <span style={$gap}>…</span> : ''}
+                {map {
+                    my $p = $_;
+                    $p == $cur
+                        ? <a href={$base_url . $p} aria-current="page" style={$here}>{$p}</a>
+                        : <a href={$base_url . $p} style={$link}>{$p}</a>
+                } @pages}
+                {$end < $last - 1 ? <span style={$gap}>…</span> : ''}
+                {$end < $last ? <a href={$base_url . $last} style={$link}>{$last}</a> : ''}
+                {$cur < $last
+                    ? <a href={$base_url . ($cur + 1)} rel="next" style={$link}>Next</a>
+                    : <span style={$muted}>Next</span>}
+            </div>
+        </nav>
+    );
+}

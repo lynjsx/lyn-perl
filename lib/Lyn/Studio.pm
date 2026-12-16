@@ -7,8 +7,11 @@ no warnings 'experimental::signatures';
 
 use POSIX qw(strftime);
 use JSON::PP qw(encode_json);
+use Cwd qw(realpath);
+use File::Spec;
 use Lyn;
 use Lyn::Http::Response;
+use Lyn::Ui::UiKit;
 
 my $SECRET_ENV_RE = qr/(?:SECRET|TOKEN|PASSWORD|PASSWD|KEY|CREDENTIAL|AUTH|PRIVATE|DSN|DATABASE_URL)/i;
 
@@ -68,6 +71,21 @@ sub handle ($self, $req) {
     }
     if ($m eq 'GET' && $sub eq '/api/queue') {
         return Lyn::Http::Response->json(Lyn::Queue->stats);
+    }
+    if ($m eq 'GET' && $sub eq '/api/ui') {
+        return Lyn::Http::Response->json($self->_ui_payload);
+    }
+    if ($m eq 'POST' && $sub =~ m{\A/api/ui/(add|export|install)\z}) {
+        my $action = $1;
+        my $data   = $req->json;
+        $data = {} unless ref($data) eq 'HASH';
+        my $res = eval { $self->${\"_ui_$action"}($data) };
+        if (my $err = $@) {
+            $err = "$err";
+            $err =~ s/\s+\z//;
+            return Lyn::Http::Response->json({ ok => JSON::PP::false, error => $err }, status => 400);
+        }
+        return Lyn::Http::Response->json({ ok => JSON::PP::true, %$res });
     }
     return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Studio endpoint not found' }, status => 404);
 }
@@ -159,6 +177,65 @@ sub _live_payload ($self) {
         channels => $stats->{channels},
         events   => $stats->{recent},
     };
+}
+
+sub _components_dir ($self) {
+    return Lyn::Ui::UiKit->components_dir($self->{project}->config);
+}
+
+sub _ui_payload ($self) {
+    my $dir = $self->_components_dir;
+    return {
+        componentsDir => $self->_rel_path($dir),
+        catalog       => [
+            map {
+                my $i = $_;
+                +{
+                    name        => $i->{name},
+                    version     => $i->{version},
+                    category    => $i->{category},
+                    description => $i->{description},
+                    tags        => $i->{tags},
+                    installed   => (-f File::Spec->catfile($dir, "$i->{name}.lynp")) ? JSON::PP::true : JSON::PP::false,
+                }
+            } @{ Lyn::Ui::UiKit->catalog }
+        ],
+        files => [ sort map { $self->_rel_path($_) } keys %{ $self->{project}->files } ],
+    };
+}
+
+sub _ui_add ($self, $data) {
+    my $name = $data->{name} // '';
+    die "Component name is required\n" unless !ref($name) && length($name);
+    my $path = Lyn::Ui::UiKit->add($name, $self->_components_dir, overwrite => $data->{force} ? 1 : 0);
+    $self->{project}->reload_if_changed;
+    return { path => $self->_rel_path($path) };
+}
+
+# Exports only a .lynp file the project has loaded (no arbitrary paths); the bundle is returned, not written
+sub _ui_export ($self, $data) {
+    my $rel = $data->{file} // '';
+    die "A project .lynp file is required\n" unless !ref($rel) && length($rel);
+    my $abs  = realpath(File::Spec->rel2abs($rel, $self->{project}->config->root)) // '';
+    my %known = map { (realpath($_) // $_) => 1 } keys %{ $self->{project}->files };
+    die "Only .lynp files of this project can be exported\n" unless length($abs) && $known{$abs} && $abs =~ /\.lynp\z/;
+    my %meta;
+    for my $k (qw(name version author description)) {
+        my $v = $data->{$k};
+        next unless defined($v) && !ref($v);
+        $v =~ s/^\s+|\s+$//g;
+        $meta{$k} = $v if length $v;
+    }
+    return { bundle => Lyn::Ui::UiKit->export($abs, %meta) };
+}
+
+sub _ui_install ($self, $data) {
+    my $json = $data->{bundle} // '';
+    die "Paste a .lyn-ui.json bundle to install\n" unless !ref($json) && $json =~ /\S/;
+    die "Paste the bundle's JSON text\n" unless $json =~ /\A\s*\{/;
+    my $path = Lyn::Ui::UiKit->install($json, $self->_components_dir, overwrite => $data->{force} ? 1 : 0);
+    $self->{project}->reload_if_changed;
+    return { path => $self->_rel_path($path) };
 }
 
 sub _diagnostics_payload ($self) {
@@ -292,6 +369,7 @@ sub _render_html ($self, $base) {
     <button class="top-nav" data-tab="queue">Jobs &amp; Queue</button>
     <button class="top-nav" data-tab="profiler">Profiler</button>
     <button class="top-nav" data-tab="diagnostics">Diagnostics</button>
+    <button class="top-nav" data-tab="ui">UI Kit</button>
   </nav>
   <div class="tb-right">
     <button class="pill" id="tb-perl" onclick="switchTab('overview','summary')" title="Perl runtime">Perl __PERL_VER__</button>
@@ -370,6 +448,7 @@ async function loadTab(tab, sub = null) {
   if (tab === 'queue') return renderQueue(sub || 'all');
   if (tab === 'profiler') return renderProfiler(sub || 'all');
   if (tab === 'diagnostics') return renderDiagnostics(sub || 'check');
+  if (tab === 'ui') return renderUi(sub || 'catalog');
 }
 
 async function renderOverview(sub) {
@@ -656,6 +735,106 @@ async function renderDiagnostics(sub) {
       </table>
     </div>
   `);
+}
+
+async function renderUi(sub, flash = '') {
+  activeSub = sub;
+  const d = await api('ui');
+  const installedCount = d.catalog.filter(c => c.installed).length;
+  setSidebar(`
+    <div class="side-group">Shareable UI Kit</div>
+    <button class="nav ${sub === 'catalog' ? 'active' : ''}" onclick="renderUi('catalog')"><span>Built-in Components</span><span class="nav-count">${installedCount}/${d.catalog.length}</span></button>
+    <button class="nav ${sub === 'export' ? 'active' : ''}" onclick="renderUi('export')"><span>Export Bundle</span></button>
+    <button class="nav ${sub === 'install' ? 'active' : ''}" onclick="renderUi('install')"><span>Install Bundle</span></button>
+  `);
+  const note = flash ? `<div class="card"><div class="pad">${flash}</div></div>` : '';
+
+  if (sub === 'export') {
+    const opts = d.files.map(f => `<option value="${esc(f)}">${esc(f)}</option>`).join('');
+    setMain(`
+      <h1>Export a Shareable Bundle</h1>${note}
+      <div class="card">
+        <div class="card-head"><span>Package a .lynp component as <code>.lyn-ui.json</code></span><span>lyn-ui/v1 · lynp</span></div>
+        <div class="pad">
+          <div class="row" style="margin-bottom:10px">
+            <select id="ui-file" style="flex:1;min-width:260px">${opts || '<option value="">No .lynp files</option>'}</select>
+          </div>
+          <div class="row" style="margin-bottom:10px">
+            <input id="ui-name" placeholder="Bundle name (defaults to file name)" />
+            <input id="ui-version" placeholder="Version" value="1.0.0" style="width:110px" />
+            <input id="ui-author" placeholder="Author" />
+          </div>
+          <input id="ui-desc" placeholder="Description" style="width:100%;margin-bottom:10px" />
+          <button class="btn" id="ui-export">Export Bundle</button>
+          <pre id="ui-out" style="margin-top:12px">Pick a component file and click Export Bundle. The JSON appears here, ready to save or share.</pre>
+        </div>
+      </div>
+    `);
+    document.getElementById('ui-export').onclick = async () => {
+      const res = await api('ui/export', { method: 'POST', body: JSON.stringify({
+        file: document.getElementById('ui-file').value,
+        name: document.getElementById('ui-name').value,
+        version: document.getElementById('ui-version').value,
+        author: document.getElementById('ui-author').value,
+        description: document.getElementById('ui-desc').value,
+      }) });
+      document.getElementById('ui-out').textContent = res.ok ? JSON.stringify(res.bundle, null, 2) : 'Error: ' + res.error;
+    };
+    return;
+  }
+
+  if (sub === 'install') {
+    setMain(`
+      <h1>Install a Shared Bundle</h1>${note}
+      <div class="card">
+        <div class="card-head"><span>Paste a <code>.lyn-ui.json</code> bundle</span><span>into ${esc(d.componentsDir)}/</span></div>
+        <div class="pad">
+          <textarea id="ui-bundle" style="min-height:180px" placeholder='{"schema":"lyn-ui/v1","lang":"lynp","name":"...","source":"..."}'></textarea>
+          <div class="row" style="margin-top:10px">
+            <button class="btn" id="ui-install">Install Bundle</button>
+            <label class="muted"><input type="checkbox" id="ui-force" /> Overwrite an existing file</label>
+          </div>
+          <p class="muted" style="margin:10px 0 0">The bundle is compiled to check it before it is written. Its code runs in your app once installed, so only install bundles you have reviewed.</p>
+        </div>
+      </div>
+    `);
+    document.getElementById('ui-install').onclick = async () => {
+      const res = await api('ui/install', { method: 'POST', body: JSON.stringify({
+        bundle: document.getElementById('ui-bundle').value,
+        force: document.getElementById('ui-force').checked,
+      }) });
+      renderUi('install', res.ok ? `<span class="badge b-get">Installed</span> <code>${esc(res.path)}</code>` : `<span class="badge b-err">Error</span> ${esc(res.error)}`);
+    };
+    return;
+  }
+
+  setMain(`
+    <h1>Built-in UI Components <span class="badge b-attr">ui/components</span></h1>${note}
+    <div class="card">
+      <div class="card-head"><span>Copy into your project, then use them from any page</span><span>${d.catalog.length}</span></div>
+      <table>
+        <thead><tr><th>Component</th><th>Category</th><th>Description</th><th>Tags</th><th></th></tr></thead>
+        <tbody>${d.catalog.map(c => `<tr>
+          <td><code>&lt;${esc(c.name)} /&gt;</code> <span class="muted">v${esc(c.version)}</span></td>
+          <td><span class="badge b-post">${esc(c.category)}</span></td>
+          <td>${esc(c.description)}</td>
+          <td>${c.tags.map(t => `<span class="badge b-attr">${esc(t)}</span>`).join('')}</td>
+          <td style="white-space:nowrap">${c.installed
+            ? `<span class="badge b-get">Installed</span> <button class="btn sec" data-ui-add="${esc(c.name)}" data-force="1">Reinstall</button>`
+            : `<button class="btn" data-ui-add="${esc(c.name)}">Add</button>`}</td>
+        </tr>`).join('')}</tbody>
+      </table>
+    </div>
+    <p class="muted">CLI: <code>lynp ui:list</code> · <code>lynp ui:add &lt;Component&gt;</code> · <code>lynp ui:export &lt;file.lynp&gt;</code> · <code>lynp ui:install &lt;bundle.lyn-ui.json&gt;</code></p>
+  `);
+  document.querySelectorAll('[data-ui-add]').forEach(btn => {
+    btn.onclick = async () => {
+      const force = btn.dataset.force === '1';
+      if (force && !confirm(`Overwrite ${d.componentsDir}/${btn.dataset.uiAdd}.lynp with the built-in version?`)) return;
+      const res = await api('ui/add', { method: 'POST', body: JSON.stringify({ name: btn.dataset.uiAdd, force }) });
+      renderUi('catalog', res.ok ? `<span class="badge b-get">Added</span> <code>${esc(res.path)}</code> — use it from any page, e.g. <code>&lt;${esc(btn.dataset.uiAdd)} /&gt;</code>` : `<span class="badge b-err">Error</span> ${esc(res.error)}`);
+    };
+  });
 }
 
 loadTab('overview', 'summary');

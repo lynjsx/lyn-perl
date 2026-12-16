@@ -29,7 +29,7 @@ our @EXPORT = qw(
     Page Env Db Cache Queue Schedule Storage Mail Auth Events Service
     env dispatch_job job_progress emit_event
     raw_html z_index z_index_next z_index_release live_notify navigate
-    trim validate min max sum
+    trim validate min max sum sort_by slice
     route auth rate_limit
     _lyn_esc _lyn_attr _lyn_render_child _lyn_render_attr _lyn_bool _lyn_safe_url
 );
@@ -106,6 +106,40 @@ sub sum (@vals) {
     my $acc = 0;
     $acc += ($_ // 0) for @list;
     return $acc;
+}
+
+# `slice($arrayref, $offset, $length)` returns a new arrayref (like JavaScript's / PHP's array slice; a negative offset
+# counts from the end, a missing length takes the rest). Available in the browser too, e.g. for paging a list.
+sub slice ($arr, $offset = 0, $len = undef) {
+    return [] unless ref($arr) eq 'ARRAY';
+    my $n     = scalar(@$arr);
+    my $start = int($offset // 0);
+    $start = $n + $start if $start < 0;
+    $start = 0 if $start < 0;
+    return [] if $start >= $n;
+    my $end = !defined($len) ? $n : int($len) < 0 ? $n + int($len) : $start + int($len);
+    $end = $n if $end > $n;
+    return [] if $end <= $start;
+    return [ @{$arr}[ $start .. $end - 1 ] ];
+}
+
+my $NUM_RE = qr/\A\s*-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*\z/;
+
+# `sort_by($rows, $key, $dir)` returns a new arrayref of hashrefs ordered by `$key` ('asc' or 'desc'). Numbers compare
+# numerically, everything else as case-insensitive strings; the sort is stable. The browser runtime has the same helper
+# (runtime/perl.js), so server-rendered and client-updated orderings agree.
+sub sort_by ($rows, $key = '', $dir = 'asc') {
+    return [] unless ref($rows) eq 'ARRAY';
+    return [@$rows] if !defined($key) || $key eq '';
+    my $sign = lc($dir // '') eq 'desc' ? -1 : 1;
+    my $val  = sub ($r) { ref($r) eq 'HASH' ? $r->{$key} : undef };
+    return [ sort {
+        my ($x, $y) = ($val->($a), $val->($b));
+        my $c = (defined($x) && defined($y) && !ref($x) && !ref($y) && $x =~ $NUM_RE && $y =~ $NUM_RE)
+            ? ($x <=> $y)
+            : (lc($x // '') cmp lc($y // ''));
+        $sign * $c;
+    } @$rows ];
 }
 
 sub validate ($data, $rules) {

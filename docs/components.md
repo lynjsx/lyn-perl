@@ -121,3 +121,7 @@ Every DOM event handler receives `$e` (even inside dynamically rendered `map`/`g
   # On open:  $z = z_index_next('modal');
   # On close: z_index_release('modal', $z);
   ```
+
+## Pre-Built Components
+
+Need a data table, pagination, a virtualized list or a CRUD panel? `lynp ui:add DataTable` copies a ready-made component into `ui/components/`. See [Shareable UI Kit](ui-kit.md).

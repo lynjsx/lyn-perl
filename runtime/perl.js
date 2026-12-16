@@ -13,6 +13,9 @@
     const n = Number(v);
     return Number.isNaN(n) ? 0 : n;
   }
+  function looksNum(v) {
+    return (typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && /^\s*-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*$/.test(v));
+  }
 
   const pl = {
     truthy(v) {
@@ -128,6 +131,30 @@
       if (!Array.isArray(arr)) return [];
       const copy = arr.slice();
       return cmp ? copy.sort(cmp) : copy.sort((a, b) => toStr(a).localeCompare(toStr(b)));
+    },
+    slice(arr, offset, len) {
+      if (!Array.isArray(arr)) return [];
+      const n = arr.length;
+      let start = Math.trunc(toNum(offset));
+      if (start < 0) start = Math.max(0, n + start);
+      if (len === undefined || len === null) return arr.slice(start);
+      const l = Math.trunc(toNum(len));
+      return l < 0 ? arr.slice(start, Math.max(start, n + l)) : arr.slice(start, start + l);
+    },
+    sort_by(rows, key, dir) {
+      if (!Array.isArray(rows)) return [];
+      const k = toStr(key);
+      const sign = toStr(dir).toLowerCase() === 'desc' ? -1 : 1;
+      if (k === '') return rows.slice();
+      const cmp = (x, y) => {
+        const a = isHash(x) ? x[k] : null;
+        const b = isHash(y) ? y[k] : null;
+        if (looksNum(a) && looksNum(b)) return toNum(a) - toNum(b);
+        const sa = toStr(a).toLowerCase();
+        const sb = toStr(b).toLowerCase();
+        return sa < sb ? -1 : sa > sb ? 1 : 0;
+      };
+      return rows.slice().sort((x, y) => sign * cmp(x, y));
     },
     min(...args) {
       const flat = args.length === 1 && Array.isArray(args[0]) ? args[0] : args;

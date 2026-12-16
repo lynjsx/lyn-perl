@@ -1,0 +1,78 @@
+# High-performance shareable VirtualList component for rendering 10,000+ rows smoothly.
+# Only the rows inside the scroll viewport (plus an overscan buffer) exist in the DOM.
+#
+#   <VirtualList rows={$events} columns={[ { key => 'id', label => '#' }, { key => 'name', label => 'Name' } ]}
+#                row_height={40} height={460} />
+#
+#   rows                Arrayref of hashrefs (an `id` key enables row highlighting on click)
+#   columns             Arrayref of { key => ..., label => ... }
+#   row_height          Fixed row height in pixels
+#   height              Viewport height in pixels
+#   overscan            Extra rows rendered above and below the viewport
+#   search_placeholder  Placeholder for the filter box
+
+# Browser-safe helper (runs in Perl for SSR and as compiled JS in the browser): rows where any column matches.
+sub _vl_filter($rows, $columns, $query = '') {
+    my $needle = lc(trim($query // ''));
+    return $rows if $needle eq '';
+    return [ grep {
+        my $row = $_;
+        scalar(grep { index(lc($row->{ $_->{key} } // ''), $needle) >= 0 } @{$columns}) > 0
+    } @{$rows} ];
+}
+
+sub VirtualList($rows = [], $columns = [], $row_height = 40, $height = 460, $overscan = 6, $search_placeholder = 'Filter rows...') {
+    my $top    = state(0);
+    my $search = state('');
+    my $picked = state('');
+
+    my $filtered = _vl_filter($rows, $columns, $search);
+    my $total    = scalar(@{$filtered});
+    my $row_px   = max(1, int($row_height));
+    my $view_px  = max(1, int($height));
+    my $extra    = max(0, int($overscan));
+    my $in_view  = max(1, int(($view_px + $row_px - 1) / $row_px));
+    my $first    = max(0, $top - $extra);
+    my $last     = $total == 0 ? -1 : min($total - 1, $top + $in_view + $extra);
+    my $window   = $last >= $first ? slice($filtered, $first, $last - $first + 1) : [];
+    my $cell     = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-right:8px';
+
+    return (
+        <section style="font:13px/1.4 ui-sans-serif,system-ui,sans-serif;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;background:#fff;color:#0f172a">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border-bottom:1px solid #e2e8f0;background:#f8fafc">
+                <input type="search"
+                       value={$search}
+                       placeholder={$search_placeholder}
+                       onInput={sub ($e) { $search = $e->target->value; $top = 0; }}
+                       style="padding:6px 10px;border:1px solid #cbd5e1;border-radius:6px;font:13px inherit;min-width:220px" />
+                <span style="color:#64748b">
+                    {$total == 0 ? '0 rows' : 'Window ' . ($first + 1) . '–' . ($last + 1) . ' of ' . $total}
+                </span>
+            </div>
+            <div style="display:flex;padding:8px 14px;border-bottom:1px solid #e2e8f0;background:#f8fafc;font-weight:600;color:#475569">
+                {map {
+                    my $col = $_;
+                    <div style={$cell}>{$col->{label}}</div>
+                } @{$columns}}
+            </div>
+            <div onScroll={sub ($e) { $top = int($e->target->scrollTop / $row_px); }}
+                 style={'height:' . $view_px . 'px;overflow-y:auto;position:relative'}>
+                <div style={'height:' . ($total * $row_px) . 'px;position:relative'}>
+                    <div style={'transform:translateY(' . ($first * $row_px) . 'px)'}>
+                        {map {
+                            my $row = $_;
+                            my $rid = $row->{id} // '';
+                            <div onClick={sub { $picked = $rid; }}
+                                 style={'height:' . $row_px . 'px;display:flex;align-items:center;padding:0 14px;border-bottom:1px solid #f1f5f9;cursor:pointer;background:' . (length($rid) && $rid eq $picked ? '#ecfdf5' : '#fff')}>
+                                {map {
+                                    my $col = $_;
+                                    <div style={$cell}>{$row->{ $col->{key} } // ''}</div>
+                                } @{$columns}}
+                            </div>
+                        } @{$window}}
+                    </div>
+                </div>
+            </div>
+        </section>
+    );
+}

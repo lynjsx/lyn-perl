@@ -12,6 +12,8 @@ my %SERVER_ONLY_TOKENS = map { $_ => 1 } qw(
     open close sysopen unlink rename mkdir rmdir opendir readdir glob system exec
     qx backticks DBI DBD File IO LWP HTTP Net Socket POSIX Time::Local gmtime localtime
     ENV STDIN STDOUT STDERR
+    Db Cache Queue Schedule Storage Mail Auth Events Service Env
+    env dispatch_job job_progress emit_event live_notify
 );
 
 sub new ($class, $source, %opts) {
@@ -113,6 +115,17 @@ sub analyze ($self) {
         $fn->{can_run_in_browser} = (!defined($fn->{route}) && !defined($fn->{auth}) && _pure_browser_fn($fn->{body})) ? 1 : 0;
     }
 
+    # Prop-derived locals are only browser-computable when they call no server-side function
+    for my $comp (@components) {
+        $comp->{derived_vars} = [ grep {
+            my $dv = $_;
+            !$dv->{from_props} || !grep {
+                my $f = $fn_by_name{$_};
+                $f && !$f->{can_run_in_browser};
+            } ($dv->{expr_code} =~ /\b([a-z_][A-Za-z0-9_]*)\s*\(/g)
+        } @{ $comp->{derived_vars} } ];
+    }
+
     # Mark lowercase functions called inside handlers / call() callbacks / live() initializers as Server RPCs
     for my $comp (@components) {
         $self->_mark_server_calls($comp, \%fn_by_name);
@@ -139,6 +152,7 @@ sub _analyze_component ($self, %args) {
 
     my (@state_vars, @context_vars, @live_vars, @call_specs, @derived_vars, @local_handlers, @page_bindings);
     my %reactive;
+    my %prop_names = map { $_->{name} => 1 } @{ $args{params} // [] };
 
     for my $st (@$stmts) {
         my $s = $st;
@@ -207,6 +221,11 @@ sub _analyze_component ($self, %args) {
             my ($vname, $expr) = ($1, $2);
             if (_reads_any_var($expr, \%reactive) || $expr =~ /\bPage->path\b/) {
                 push @derived_vars, { name => $vname, expr_code => $expr };
+                $reactive{$vname} = 1;
+            } elsif (_pure_browser_fn($expr) && (_reads_any_var($expr, \%prop_names) || $expr !~ /[\$\@%]/)) {
+                # A local computed only from props (or from literals) is not reactive, but browser-rendered blocks
+                # may still read it, so the browser needs its expression too (dropped below if it calls server code)
+                push @derived_vars, { name => $vname, expr_code => $expr, from_props => 1 };
                 $reactive{$vname} = 1;
             }
             next;
@@ -461,6 +480,7 @@ sub _read_statement ($src, $start) {
     my $len = length($src);
     my ($pd, $bd, $sd) = (0, 0, 0);
     my $i = $start;
+    my $compound = (substr($src, $start, 200) =~ /\A(?:if|unless)\s*\(/) ? 1 : 0;
     while ($i < $len) {
         my $c = substr($src, $i, 1);
         if ($c eq '#') {
@@ -481,7 +501,18 @@ sub _read_statement ($src, $start) {
         if ($c eq '(')    { $pd++; }
         elsif ($c eq ')') { $pd-- if $pd > 0; }
         elsif ($c eq '{') { $bd++; }
-        elsif ($c eq '}') { $bd-- if $bd > 0; }
+        elsif ($c eq '}') {
+            $bd-- if $bd > 0;
+            # A compound `if (...) { ... } [elsif/else ...]` statement ends at its last block, without a `;`
+            if ($pd == 0 && $bd == 0 && $sd == 0 && $compound) {
+                my $rest = substr($src, $i + 1);
+                if ($rest !~ /\A(?:\s|#[^\n]*)*(?:elsif|else)\b/) {
+                    $rest =~ /\A[ \t]*;?/;
+                    my $end = $i + 1 + length($&);
+                    return (substr($src, $start, $end - $start), $end);
+                }
+            }
+        }
         elsif ($c eq '[') { $sd++; }
         elsif ($c eq ']') { $sd-- if $sd > 0; }
         elsif ($c eq ';' && $pd == 0 && $bd == 0 && $sd == 0) {

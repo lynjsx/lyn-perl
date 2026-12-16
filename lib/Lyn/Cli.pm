@@ -7,6 +7,7 @@ no warnings 'experimental::signatures';
 
 use File::Spec;
 use File::Path qw(make_path);
+use File::Basename qw(basename);
 use JSON::PP qw(encode_json);
 
 use Lyn;
@@ -16,6 +17,7 @@ use Lyn::Http::App;
 use Lyn::Http::DevServer;
 use Lyn::Compiler::FileCompiler;
 use Lyn::Lsp::Server;
+use Lyn::Ui::UiKit;
 
 sub run ($class, @argv) {
     my $cmd = shift @argv // 'help';
@@ -32,6 +34,10 @@ sub run ($class, @argv) {
     return $class->_cmd_queue_work(@argv)   if $cmd eq 'queue:work';
     return $class->_cmd_schedule_run(@argv) if $cmd eq 'schedule:run';
     return $class->_cmd_lsp(@argv)          if $cmd eq 'lsp';
+    return $class->_ui(\&_cmd_ui_list, @argv)    if $cmd eq 'ui:list';
+    return $class->_ui(\&_cmd_ui_add, @argv)     if $cmd eq 'ui:add';
+    return $class->_ui(\&_cmd_ui_export, @argv)  if $cmd eq 'ui:export';
+    return $class->_ui(\&_cmd_ui_install, @argv) if $cmd eq 'ui:install';
 
     warn "Unknown lynp command: $cmd\n";
     $class->_cmd_help();
@@ -57,6 +63,11 @@ Usage:
   lynp queue:work [dir] [--once]                           Process durable background jobs
   lynp schedule:run [dir]                                  Execute due cron scheduled tasks
   lynp lsp                                                 Start built-in stdio LSP 3.17 server
+  lynp ui:list                                             List the built-in shareable UI components
+  lynp ui:add <Component> [dir] [--force]                  Copy a built-in component into ui/components/
+  lynp ui:export <file.lynp> [--out=F] [--name=N] [--version=V] [--author=A] [--description=D] [--tags=a,b]
+                                                           Package a component as a shareable .lyn-ui.json bundle
+  lynp ui:install <bundle.lyn-ui.json> [dir] [--force]     Install a shared bundle into ui/components/
   lynp version                           Print version
 HELP
     return 0;
@@ -291,6 +302,84 @@ sub _cmd_clear ($class, @argv) {
 
 sub _cmd_lsp ($class, @argv) {
     Lyn::Lsp::Server->new->run;
+    return 0;
+}
+
+# UI kit commands report problems as one line on STDERR and exit 1
+sub _ui ($class, $cmd, @argv) {
+    my $rc = eval { $cmd->($class, @argv) };
+    return $rc if defined $rc;
+    my $err = "$@";
+    $err =~ s/\s+\z//;
+    warn "Error: $err\n";
+    return 1;
+}
+
+sub _parse_flags (@argv) {
+    my (@pos, %flags);
+    for my $a (@argv) {
+        if ($a =~ /\A--([A-Za-z][\w-]*)=(.*)\z/s) { $flags{$1} = $2; }
+        elsif ($a =~ /\A--([A-Za-z][\w-]*)\z/)   { $flags{$1} = 1; }
+        else                                      { push @pos, $a; }
+    }
+    return (\@pos, \%flags);
+}
+
+sub _cmd_ui_list ($class, @argv) {
+    binmode(STDOUT, ':encoding(UTF-8)');
+    print "Shareable Lyn Perl UI Components:\n\n";
+    for my $item (@{ Lyn::Ui::UiKit->catalog }) {
+        printf "  %-14s v%-6s %s\n", $item->{name}, $item->{version}, $item->{description};
+        print '  ' . (' ' x 22) . 'Tags: ' . join(', ', @{ $item->{tags} }) . "\n\n";
+    }
+    print "Install into your project: lynp ui:add <Component> [dir]\n";
+    print "Export your own to share:  lynp ui:export <file.lynp> [--out=dist/ui/Name.lyn-ui.json]\n";
+    print "Install a shared bundle:   lynp ui:install <bundle.lyn-ui.json> [dir]\n";
+    return 0;
+}
+
+sub _cmd_ui_add ($class, @argv) {
+    my ($pos, $flags) = _parse_flags(@argv);
+    my $name = $pos->[0];
+    unless (defined $name) {
+        warn "Usage: lynp ui:add <Component> [dir] [--force]\n";
+        return 1;
+    }
+    my $dest = Lyn::Ui::UiKit->components_dir(Lyn::Config->load($pos->[1] // '.'));
+    my $path = Lyn::Ui::UiKit->add($name, $dest, overwrite => $flags->{force});
+    print "Added UI component: $path\n";
+    return 0;
+}
+
+sub _cmd_ui_export ($class, @argv) {
+    my ($pos, $flags) = _parse_flags(@argv);
+    my $file = $pos->[0];
+    unless (defined $file) {
+        warn "Usage: lynp ui:export <file.lynp> [--out=path.lyn-ui.json] [--name=N] [--version=1.0.0] [--author=A] [--description=D] [--tags=a,b]\n";
+        return 1;
+    }
+    my $name = $flags->{name} // basename($file, '.lynp');
+    my $out  = $flags->{out} // File::Spec->catfile('dist', 'ui', "$name.lyn-ui.json");
+    my %meta = (name => $name, out => $out);
+    $meta{$_} = $flags->{$_} for grep { defined $flags->{$_} } qw(version author description license);
+    $meta{tags} = [ grep { length } map { s/^\s+|\s+$//gr } split /,/, $flags->{tags} ] if defined $flags->{tags};
+    my $bundle = Lyn::Ui::UiKit->export($file, %meta);
+    print "Exported shareable UI bundle: $out\n";
+    print '  Components: ' . join(', ', @{ $bundle->{components} }) . "\n";
+    return 0;
+}
+
+sub _cmd_ui_install ($class, @argv) {
+    my ($pos, $flags) = _parse_flags(@argv);
+    my $bundle = $pos->[0];
+    unless (defined $bundle) {
+        warn "Usage: lynp ui:install <bundle.lyn-ui.json> [dir] [--force]\n";
+        return 1;
+    }
+    my $dest = Lyn::Ui::UiKit->components_dir(Lyn::Config->load($pos->[1] // '.'));
+    my $path = Lyn::Ui::UiKit->install($bundle, $dest, overwrite => $flags->{force});
+    print "Installed UI component: $path\n";
+    print "Review installed code before running it: bundles from others execute in your app.\n";
     return 0;
 }
 

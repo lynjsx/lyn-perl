@@ -6,6 +6,7 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 
 use Digest::SHA qw(sha256 hmac_sha256 hmac_sha256_hex);
+use Time::HiRes ();
 use Scalar::Util qw(blessed reftype);
 require Lyn::Http::Response;
 use MIME::Base64 qw(encode_base64url decode_base64url);
@@ -14,7 +15,8 @@ use Lyn::Env;
 
 my $JSON = JSON::PP->new->utf8(1)->allow_nonref(1);
 our $SECRET;
-my $DEV_SECRET = 'lyn-dev-secret-change-in-production';
+my $DEV_SECRET;          # random, generated on first use in development (never a known constant)
+my $DEV_SECRET_FILE;     # per-project file that keeps it across restarts (set by Lyn::Http::App)
 my $WARNED_DEV_SECRET = 0;
 
 my %CONFIG = (
@@ -48,8 +50,44 @@ sub secret ($class, $val = undef) {
         return $s;
     }
     return $s if defined $s;
-    warn "Lyn::Auth: no LYN_APP_SECRET set; using the insecure development secret\n" unless $WARNED_DEV_SECRET++;
+    $DEV_SECRET //= _load_dev_secret();
+    warn "Lyn::Auth: no LYN_APP_SECRET set; using a random development secret\n" unless $WARNED_DEV_SECRET++;
     return $DEV_SECRET;
+}
+
+# Where the development secret is kept (mode 0600 in a 0700 directory). Without a file the secret is random
+# per process, so sessions end when the process does.
+sub use_dev_secret_file ($class, $path) {
+    $DEV_SECRET_FILE = $path;
+    $DEV_SECRET      = undef;
+    return $path;
+}
+sub dev_secret_file ($class = __PACKAGE__) { $DEV_SECRET_FILE }
+
+sub _load_dev_secret () {
+    my $path = $DEV_SECRET_FILE;
+    if (defined($path) && length($path)) {
+        if (-f $path && open(my $fh, '<:raw', $path)) {
+            my $v = <$fh> // '';
+            close $fh;
+            $v =~ s/\s+\z//;
+            return $v if length($v) >= MIN_SECRET_BYTES;
+        }
+        my $fresh = unpack('H*', _random_bytes(32));
+        require File::Basename;
+        require File::Path;
+        require Fcntl;
+        my $dir = File::Basename::dirname($path);
+        eval { File::Path::make_path($dir, { mode => 0700 }) } unless -d $dir;
+        if (sysopen(my $fh, "$path.$$", Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_TRUNC(), 0600)) {
+            print $fh "$fresh\n";
+            close $fh;
+            rename("$path.$$", $path) or unlink("$path.$$");
+            return $fresh;
+        }
+        return $fresh;
+    }
+    return unpack('H*', _random_bytes(32));
 }
 
 # Cryptographically secure bytes only: never fall back to rand().
@@ -267,17 +305,27 @@ sub impersonatable_accounts ($class, $limit = 50) {
     return \@out;
 }
 
+# Session tokens carry a purpose (`_p`, default 'session'), an id (`_jti`), the issue time (`_iat`) and an
+# expiry (`_exp`). The purpose is part of the signed payload and checked on decode, so a token minted for one
+# feature (the admin console, a password reset link) is never accepted as another.
 sub encode_session ($class, $payload, %opts) {
     my $ttl  = int($opts{ttl} // 86_400);
-    my %data = ( %$payload, _exp => time() + $ttl );
+    my $now  = Time::HiRes::time();
+    my %data = (
+        %$payload,
+        _p   => "" . ($opts{purpose} // 'session'),
+        _jti => encode_base64url(_random_bytes(16)),
+        _iat => 0 + sprintf('%.6f', $now),
+        _exp => int($now) + $ttl,
+    );
     my $b64  = encode_base64url($JSON->encode(\%data));
     my $sig  = hmac_sha256_hex($b64, $class->secret);
     return "$b64.$sig";
 }
 
-sub decode_session ($class, $token) {
+sub decode_session ($class, $token, %opts) {
     my ($b64, $sig) = split(/\./, $token // '', 2);
-    return undef unless defined($b64) && defined($sig) && length($b64) && length($sig);
+    return undef unless defined($b64) && defined($sig) && length($b64) && length($sig) && length($b64) <= 16_384;
     my $expected = hmac_sha256_hex($b64, $class->secret);
     return undef unless $class->secure_compare($sig, $expected);
     my $parsed = eval { $JSON->decode(decode_base64url($b64)) };
@@ -285,7 +333,41 @@ sub decode_session ($class, $token) {
     # Every token Lyn issues carries `_exp`; a token without a numeric expiry is not one of ours
     return undef unless defined($parsed->{_exp}) && $parsed->{_exp} =~ /\A\d+\z/;
     return undef if time() > $parsed->{_exp};
+    return undef unless ($parsed->{_p} // '') eq ($opts{purpose} // 'session');
+    return undef if $class->_is_revoked($parsed);
     return $parsed;
+}
+
+# Server-side logout for stateless tokens. Revocations live in Lyn::Cache until the token would have expired:
+# configure a shared store (FileStore, RedisStore) when several processes serve the app.
+sub revoke_session ($class, $token, %opts) {
+    my ($b64) = split(/\./, $token // '', 2);
+    my $d = defined($b64) ? eval { $JSON->decode(decode_base64url($b64)) } : undef;
+    return 0 unless ref($d) eq 'HASH' && defined($d->{_jti}) && defined($d->{_exp}) && $d->{_exp} =~ /\A\d+\z/;
+    my $ttl = $d->{_exp} - time();
+    return 1 if $ttl <= 0;
+    require Lyn::Cache;
+    Lyn::Cache->put('lyn:revoked:' . $d->{_jti}, 1, ttl => $ttl + 1);
+    return 1;
+}
+
+# Revokes every session of a user issued up to now (password change, "sign out everywhere", role change).
+sub revoke_user_sessions ($class, $user_id, %opts) {
+    return 0 unless defined($user_id) && length("$user_id");
+    require Lyn::Cache;
+    Lyn::Cache->put('lyn:revoked-user:' . $user_id, 0 + sprintf('%.6f', Time::HiRes::time()), ttl => int($opts{ttl} // 30 * 86_400));
+    return 1;
+}
+
+sub _is_revoked ($class, $d) {
+    require Lyn::Cache;
+    return 1 if defined($d->{_jti}) && Lyn::Cache->get('lyn:revoked:' . $d->{_jti});
+    my $uid = $d->{ $CONFIG{id_column} } // $d->{id};
+    if (defined($uid) && !ref($uid)) {
+        my $cut = Lyn::Cache->get('lyn:revoked-user:' . $uid);
+        return 1 if defined($cut) && ($d->{_iat} // 0) <= $cut;
+    }
+    return 0;
 }
 
 # Signs an arbitrary value (used for live grants etc.) with a purpose label so tokens can't be swapped
@@ -410,8 +492,12 @@ sub session_middleware ($class, %opts) {
     return sub ($req, $next) {
         my $hdr = $req->header('cookie') // '';
         if ($hdr =~ /(?:^|;\s*)\Q$cookie_name\E=([^;]+)/) {
-            my $data = $class->decode_session($1);
-            $req->user($data) if defined $data;
+            my $tok  = $1;
+            my $data = $class->decode_session($tok);
+            if (defined $data) {
+                $req->user($data);
+                $req->{lyn_session_token} = $tok;   # so a logout handler can revoke_session() it
+            }
         }
         return $next->($req);
     };

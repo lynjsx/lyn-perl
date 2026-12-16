@@ -8,7 +8,7 @@
  * so that layout and its islands keep their state, then updates the URL, title, scroll and focus. Anything
  * that can't be done in place (another site, a non-Lyn response, a new deploy) is a normal page load.
  */
-__lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, whenReady }) => {
+__lyn.extend('nav', ({ global, lyn, report, hydrateAll, rpcUrl, whenReady }) => {
   const nav = {
     controller: null,
     seq: 0,
@@ -256,6 +256,11 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, whenReady }) => {
   async function navigate(href, options) {
     const opts = options || {};
     const url = new URL(href, global.location.href);
+    // Script-capable schemes are never navigated to (lyn.navigate checks the same)
+    if (/^(?:javascript|vbscript|livescript|data):/i.test(url.protocol)) {
+      report(new Error('a ' + url.protocol + ' URL is not a page to go to'), null, 'navigate()');
+      return;
+    }
     if (opts.shallow && !opts.reload && url.origin === global.location.origin) {
       if (!emit('lyn:navigate', { url: url.href, shallow: true }, true)) return;
       ++nav.seq;

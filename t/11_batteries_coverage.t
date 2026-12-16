@@ -526,7 +526,8 @@ subtest 'Storage S3Disk and Service RPC via loopback HTTP server' => sub {
             if ($req->{fn} eq 'add') {
                 my $sig = $env->{HTTP_X_LYN_SERVICE_SIG};
                 my $ts  = $env->{HTTP_X_LYN_SERVICE_TS};
-                my $ok  = Lyn::Service->verify_request($body, $sig, $ts, $svc_secret);
+                my $ok  = Lyn::Service->verify_request($body, $sig, $ts, $svc_secret,
+                    nonce => $env->{HTTP_X_LYN_SERVICE_NONCE}, method => $m, path => $path);
                 return [ 401, ['Content-Type' => 'application/json'], [ encode_json({ ok => JSON::PP::false, error => 'Bad sig' }) ] ]
                     unless $ok;
                 my ($a, $b) = @{ $req->{args} };

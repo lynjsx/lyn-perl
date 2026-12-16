@@ -112,7 +112,7 @@ sub api_upload($req) {
     my $file = $req->file('file');
     return Lyn::Http::Response->json({ error => 'No file' }, status => 400)
         unless $file;
-    $file->save_to('/tmp/uploads/' . $file->filename);
+    $file->save_to('/tmp/uploads/' . $file->safe_store_name);   # mode 0600; pass mode => 0644 if needed
     return { filename => $file->filename, size => $file->size };
 }
 ```

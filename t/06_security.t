@@ -240,13 +240,16 @@ is(Lyn::Auth->needs_rehash($fast), 1, '#14 needs_rehash flags weak hashes');
 
 # --- #12 service signatures ------------------------------------------------------------------------
 {
-    my $body = '{"fn":"ping","args":[]}';
-    my $ts   = time();
-    my $sig  = Lyn::Service->sign_request($body, 'svc', $ts);
-    is(Lyn::Service->verify_request($body, $sig, $ts, 'svc'), 1, '#12 fresh signed request verifies');
-    is(Lyn::Service->verify_request($body, $sig, $ts - 3600, 'svc'), 0, '#12 replayed timestamp rejected');
-    my $old = Lyn::Service->sign_request($body, 'svc', $ts - 3600);
-    is(Lyn::Service->verify_request($body, $old, $ts - 3600, 'svc'), 0, '#12 stale signature rejected');
+    my $body  = '{"fn":"ping","args":[]}';
+    my $ts    = time();
+    my %o     = (method => 'POST', path => '/_lyn/rpc');
+    my $nonce = 'n' x 32;
+    my $sig   = Lyn::Service->sign_request($body, 'svc', $ts, %o, nonce => $nonce);
+    is(Lyn::Service->verify_request($body, $sig, $ts, 'svc', %o, nonce => $nonce), 1, '#12 fresh signed request verifies');
+    is(Lyn::Service->verify_request($body, $sig, $ts, 'svc', %o, nonce => $nonce), 0, 'H-18 same nonce twice is a replay');
+    is(Lyn::Service->verify_request($body, $sig, $ts - 3600, 'svc', %o, nonce => 'm' x 32), 0, '#12 replayed timestamp rejected');
+    my $old = Lyn::Service->sign_request($body, 'svc', $ts - 3600, %o, nonce => 'o' x 32);
+    is(Lyn::Service->verify_request($body, $old, $ts - 3600, 'svc', %o, nonce => 'o' x 32), 0, '#12 stale signature rejected');
 
     my $svc = Lyn::Http::App->from_dir($dir, dev => 0, service_secret => 'svc', require_service_signature => 1);
     my $mk = sub (%h) {
@@ -254,8 +257,13 @@ is(Lyn::Auth->needs_rehash($fast), 1, '#14 needs_rehash flags weak hashes');
             headers => { 'Content-Type' => 'application/json', 'X-Lyn-Rpc' => '1', %h });
     };
     is($svc->handle($mk->())->status, 401, '#12 unsigned RPC refused when signatures are required');
-    is($svc->handle($mk->('X-Lyn-Service-Sig' => $sig, 'X-Lyn-Service-Ts' => $ts))->status, 200, '#12 signed RPC accepted');
-    is($svc->handle($mk->('X-Lyn-Service-Sig' => $sig, 'X-Lyn-Service-Ts' => $ts + 1))->status, 401, '#12 tampered timestamp refused');
+    my $h1 = Lyn::Service->signed_headers($body, 'svc', %o);
+    is($svc->handle($mk->(%$h1))->status, 200, '#12 signed RPC accepted');
+    is($svc->handle($mk->(%$h1))->status, 401, 'H-18 replaying the exact signed RPC is refused');
+    my $h2 = Lyn::Service->signed_headers($body, 'svc', %o);
+    is($svc->handle($mk->(%$h2, 'X-Lyn-Service-Ts' => $h2->{'X-Lyn-Service-Ts'} + 1))->status, 401, '#12 tampered timestamp refused');
+    my $h3 = Lyn::Service->signed_headers($body, 'svc', method => 'POST', path => '/other');
+    is($svc->handle($mk->(%$h3))->status, 401, 'H-18 signature for another path refused');
 }
 
 # --- #11 SMTP ---------------------------------------------------------------------------------------

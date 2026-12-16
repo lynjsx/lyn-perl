@@ -57,7 +57,23 @@ sub text ($class, $text, %opts) {
     return $class->new(status => $opts{status} // 200, headers => \%hdrs, body => $text);
 }
 
+# True for a same-site target: a path (`/x`, `x`, `?q`, `#h`), never `scheme:`, `//host` or `/\\host`. Browsers drop
+# tabs and newlines anywhere in a URL and leading control characters and spaces, so the check does too.
+sub is_local_url ($class, $url) {
+    return 0 unless defined $url;
+    my $probe = "$url";
+    $probe =~ tr/\t\r\n//d;
+    $probe =~ s/\A[\x00-\x20]+//;
+    return 0 if $probe =~ m{\A[A-Za-z][A-Za-z0-9+.-]*:};
+    return 0 if $probe =~ m{\A[/\\][/\\]};
+    return 1;
+}
+
+# Redirects to a path on this site. An absolute or protocol-relative URL (another origin) needs
+# `allow_external => 1`, so a user-supplied `next=` value can't turn into an open redirect.
 sub redirect ($class, $location, %opts) {
+    die "Lyn::Http::Response->redirect: refusing external URL; pass allow_external => 1 to allow it\n"
+        unless $opts{allow_external} || $class->is_local_url($location);
     my %hdrs = (
         'Location' => $location,
         %{ $opts{headers} // {} },

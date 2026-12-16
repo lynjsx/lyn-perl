@@ -30,19 +30,45 @@ sub sign ($class, $body, $secret) {
     return hmac_sha256_hex("$body", "$secret");
 }
 
-# Signature over "<unix-ts>\n<body>": binds the body to a moment so captured calls can't be replayed later.
-sub sign_request ($class, $body, $secret, $ts = time()) {
-    return hmac_sha256_hex(int($ts) . "\n$body", "$secret");
+# Signature over "lyn-svc-v2\n<METHOD>\n<path>\n<unix-ts>\n<nonce>\n<body>": binds the call to one request
+# line, one moment and one nonce, so a captured call can be neither replayed nor sent to another endpoint.
+sub sign_request ($class, $body, $secret, $ts = time(), %opts) {
+    my $method = uc($opts{method} // 'POST');
+    my $path   = $opts{path}  // '/_lyn/rpc';
+    my $nonce  = $opts{nonce} // '';
+    return hmac_sha256_hex(join("\n", 'lyn-svc-v2', $method, $path, int($ts), $nonce, $body // ''), "$secret");
 }
 
-# Verifies X-Lyn-Service-Sig / X-Lyn-Service-Ts for an incoming RPC body (used by Lyn::Http::App).
+# The headers for one signed call: X-Lyn-Service-Ts, X-Lyn-Service-Nonce and X-Lyn-Service-Sig.
+sub signed_headers ($class, $body, $secret, %opts) {
+    require Lyn::Auth;
+    my $ts    = time();
+    my $nonce = unpack('H*', Lyn::Auth->random_bytes(16));
+    return {
+        'X-Lyn-Service-Ts'    => $ts,
+        'X-Lyn-Service-Nonce' => $nonce,
+        'X-Lyn-Service-Sig'   => $class->sign_request($body, $secret, $ts, %opts, nonce => $nonce),
+    };
+}
+
+# Verifies X-Lyn-Service-Sig / -Ts / -Nonce for an incoming RPC (used by Lyn::Http::App). `%opts`: nonce,
+# method, path, max_skew. A nonce is accepted once within the replay window (kept in Lyn::Cache: use a shared
+# store when several processes serve the API).
 sub verify_request ($class, $body, $provided_sig, $ts, $secret, %opts) {
+    return 0 unless defined($secret) && length($secret);
     return 0 unless defined($ts) && $ts =~ /\A\d{1,12}\z/;
+    my $nonce = $opts{nonce};
+    return 0 unless defined($nonce) && $nonce =~ /\A[A-Za-z0-9_-]{16,128}\z/;
     my $skew = $opts{max_skew} // $MAX_SKEW;
     return 0 if abs(time() - $ts) > $skew;
-    return $class->_const_eq($class->sign_request($body // '', $secret // '', $ts), $provided_sig)
-        if defined($secret) && length($secret);
-    return 0;
+    my $expected = $class->sign_request($body // '', $secret, $ts,
+        method => $opts{method} // 'POST', path => $opts{path} // '/_lyn/rpc', nonce => $nonce);
+    return 0 unless $class->_const_eq($expected, $provided_sig);
+    require Lyn::Cache;
+    my $key = "lyn:svc-nonce:$nonce";
+    return 0 if Lyn::Cache->get($key);
+    Lyn::Cache->put($key, 1, ttl => 2 * $skew + 1);
+    return 1;
 }
 
 sub _const_eq ($class, $expected, $provided) {
@@ -76,9 +102,8 @@ sub call ($class, $service_name, $fn_name, $args = [], %opts) {
         'X-Lyn-Rpc'    => '1',
     );
     if (defined($cfg->{secret}) && length($cfg->{secret})) {
-        my $ts = time();
-        $headers{'X-Lyn-Service-Ts'}  = $ts;
-        $headers{'X-Lyn-Service-Sig'} = $class->sign_request($body, $cfg->{secret}, $ts);
+        my $signed = $class->signed_headers($body, $cfg->{secret}, method => 'POST', path => $cfg->{rpc_path});
+        @headers{ keys %$signed } = values %$signed;
     }
 
     my $http = HTTP::Tiny->new(timeout => $opts{timeout} // 10, verify_SSL => $cfg->{verify_ssl} // 1);

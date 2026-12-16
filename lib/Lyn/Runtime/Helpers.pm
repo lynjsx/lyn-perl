@@ -155,6 +155,9 @@ sub sort_by ($rows, $key = '', $dir = 'asc') {
     } @$rows ];
 }
 
+my %KNOWN_RULE = map { $_ => 1 } qw(required nullable email int integer numeric bool boolean);
+my $NUM_VAL_RE  = qr/\A\s*-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*\z/;
+
 sub validate ($data, $rules) {
     my %errors;
     my %clean;
@@ -162,7 +165,14 @@ sub validate ($data, $rules) {
 
     for my $field (keys %$rules) {
         my $raw_rule = $rules->{$field};
-        my @checks   = ref($raw_rule) eq 'ARRAY' ? @$raw_rule : split(/\|/, $raw_rule);
+        my @checks   = grep { defined && length } ref($raw_rule) eq 'ARRAY' ? @$raw_rule : split(/\|/, $raw_rule // '');
+        # A misspelt rule must fail loudly, never pass silently
+        for my $chk (@checks) {
+            die "validate(): unknown rule '$chk' for field '$field'\n"
+                unless $KNOWN_RULE{$chk} || $chk =~ /\A(?:min|max):-?\d+(?:\.\d+)?\z/ || $chk =~ /\Ain:.+\z/s;
+        }
+        # With int/numeric, min:/max: bound the number itself; otherwise they bound the string length
+        my $is_num   = grep { /\A(?:int|integer|numeric)\z/ } @checks;
         my $val      = $data->{$field};
         my $present  = defined($val) && "$val" ne '';
 
@@ -172,25 +182,31 @@ sub validate ($data, $rules) {
                 last;
             }
             next unless $present;
-            if ($chk =~ /\Amin:(\d+)\z/ && length("$val") < $1) {
-                $errors{$field} = "$field must be at least $1 characters";
-                last;
-            } elsif ($chk =~ /\Amax:(\d+)\z/ && length("$val") > $1) {
-                $errors{$field} = "$field must be at most $1 characters";
-                last;
+            if ($chk =~ /\A(min|max):(-?\d+(?:\.\d+)?)\z/) {
+                my ($kind, $n) = ($1, $2);
+                if ($is_num) {
+                    next unless !ref($val) && "$val" =~ $NUM_VAL_RE;   # the int/numeric rule reports it
+                    if ($kind eq 'min' ? $val < $n : $val > $n) {
+                        $errors{$field} = "$field must be " . ($kind eq 'min' ? 'at least' : 'at most') . " $n";
+                        last;
+                    }
+                } elsif ($kind eq 'min' ? length("$val") < $n : length("$val") > $n) {
+                    $errors{$field} = "$field must be " . ($kind eq 'min' ? 'at least' : 'at most') . " $n characters";
+                    last;
+                }
             } elsif ($chk eq 'email' && "$val" !~ /\A[^@\s]+\@[^@\s]+\.[^@\s]+\z/) {
                 $errors{$field} = "$field must be a valid email";
                 last;
-            } elsif ($chk eq 'int' && "$val" !~ /\A-?\d+\z/) {
+            } elsif (($chk eq 'int' || $chk eq 'integer') && "$val" !~ /\A-?\d+\z/) {
                 $errors{$field} = "$field must be an integer";
                 last;
-            } elsif ($chk eq 'numeric' && "$val" !~ /\A\s*-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*\z/) {
+            } elsif ($chk eq 'numeric' && "$val" !~ $NUM_VAL_RE) {
                 $errors{$field} = "$field must be a number";
                 last;
-            } elsif ($chk eq 'bool' && "$val" !~ /\A(?:0|1|true|false|on|off|yes|no)\z/i) {
+            } elsif (($chk eq 'bool' || $chk eq 'boolean') && "$val" !~ /\A(?:0|1|true|false|on|off|yes|no)\z/i) {
                 $errors{$field} = "$field must be true or false";
                 last;
-            } elsif ($chk =~ /\Ain:(.+)\z/) {
+            } elsif ($chk =~ /\Ain:(.+)\z/s) {
                 my %ok = map { $_ => 1 } split(/,/, $1);
                 unless ($ok{"$val"}) {
                     $errors{$field} = "$field must be one of: $1";
@@ -267,6 +283,16 @@ sub _lyn_safe_url ($val) {
     return $s;
 }
 
+# srcset is a list of "url [descriptor]" candidates: each URL gets the same scheme check
+sub _lyn_safe_srcset ($val) {
+    return join(', ', map {
+        my $c = $_;
+        $c =~ s/\A\s+|\s+\z//g;
+        my ($u, $d) = $c =~ /\A(\S+)(\s+.*)?\z/s;
+        defined($u) ? _lyn_safe_url($u) . ($d // '') : ();
+    } split(/,/, "$val"));
+}
+
 my %BOOL_ATTRS = map { $_ => 1 } qw(
     disabled checked selected readonly required multiple hidden open autofocus novalidate
 );
@@ -291,6 +317,12 @@ sub _lyn_render_attr ($name, $val) {
         return @css ? ' style="' . _lyn_attr(join('; ', @css)) . '"' : '';
     }
     return '' unless $attr =~ /\A[A-Za-z_:][-A-Za-z0-9_:.]*\z/;
+    # Inline event handlers and srcdoc run or render markup: never bound from data (`onClick={sub {...}}`
+    # handlers are compiled separately and never reach here)
+    return '' if $attr =~ /\Aon/i || lc($attr) eq 'srcdoc';
+    if (lc($attr) eq 'srcset' || lc($attr) eq 'imagesrcset') {
+        return qq{ $attr="} . _lyn_attr(_lyn_safe_srcset($val)) . '"';
+    }
     return qq{ $attr="} . _lyn_attr($URL_ATTRS{ lc($attr) } ? _lyn_safe_url($val) : $val) . '"';
 }
 

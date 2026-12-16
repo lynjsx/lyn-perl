@@ -30,6 +30,10 @@
     defined(v) {
       return v !== null && v !== undefined;
     },
+    pk(k) {
+      const s = String(k);
+      return s === '__proto__' || s === 'constructor' || s === 'prototype' ? '\u0000' + s : k;
+    },
     ref(v) {
       if (Array.isArray(v)) return 'ARRAY';
       if (isHash(v)) return 'HASH';

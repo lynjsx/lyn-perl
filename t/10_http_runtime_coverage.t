@@ -426,7 +426,7 @@ LYNP
         sub query { bless { v => '' }, 'CovMojoPath' }
         package CovMojoReq;
         sub method  { 'GET' }
-        sub url     { bless { p => '/_lyn/hmr' }, 'CovMojoUrl' }
+        sub url     { bless { p => '/_lyn/health' }, 'CovMojoUrl' }   # (HMR is loopback-only: H-01)
         sub headers { bless {}, 'CovMojoHeaders' }
         sub body    { '' }
         package CovMojoRes;

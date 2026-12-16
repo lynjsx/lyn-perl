@@ -73,7 +73,7 @@ sub Index() {                              # PascalCase in ui/pages/ = page comp
 - **Don't expose helper subs by mistake**: Lowercase subs are RPC-callable if invoked by handlers; prefix server-only helpers with `_` (`sub _load_row`). Always validate RPC arguments with `validate(...)` and enforce `auth(...)` / `permission(...)` on the RPC itself.
 - **Don't read `Auth->user` in browser code or use plain `die` for user errors**: `Auth->user` is server-only. For user-facing errors, throw `Lyn::ValidationError->new('...')` (422) or `Lyn::RpcError`; plain `die` becomes `Internal server error` in production.
 - **Don't use Perl `sort { ... }` blocks or array slices in browser code**: Use the built-in isomorphic helpers `sort_by($rows, $key, $dir)` and `slice($arr, $offset, $len)`, and copy arrays/hashes (`[ @{$arr}, $x ]`, `{ %{$h}, k => $v }`) when updating reactive state.
-- **Don't trust `$file->client_filename` or pass user input to `html=`/`raw_html()`**: Use `$file->filename` (sanitized basename) for storage keys and never pass untrusted strings to `html=` / `raw_html()`.
+- **Don't trust `$file->client_filename` or pass user input to `html=`/`raw_html()`**: Use `$file->safe_store_name(allow => [...])` (random name + extension sniffed from the content) for storage keys, `$file->filename` (sanitized basename) for display and never pass untrusted strings to `html=` / `raw_html()`.
 
 ## Docs
 

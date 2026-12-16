@@ -435,12 +435,24 @@ sub _transpile_tokens ($self, $code) {
                     my $bend = Lyn::Compiler::Analyzer::_find_matching_brace($code, $i + 2);
                     my $key_raw = substr($code, $i + 3, $bend - $i - 3);
                     $key_raw =~ s/^\s+|\s+$//g;
-                    my $key_js = ($key_raw =~ /\A[A-Za-z_][A-Za-z0-9_-]*\z/) ? _j($key_raw) : $self->emit_expr($key_raw);
+                    # A computed key goes through pl.pk(), so '__proto__' / 'constructor' / 'prototype' from data
+                    # are plain keys and `$h->{$k1}{$k2} = $v` can never write into Object.prototype
+                    my $key_js;
+                    if ($key_raw =~ /\A[A-Za-z_][A-Za-z0-9_-]*\z/) {
+                        $key_js = _j($key_raw);
+                    } else {
+                        $self->{used_pl}{pk} = 1;
+                        $key_js = '__pe.pl.pk(' . $self->emit_expr($key_raw) . ')';
+                    }
                     push @chain, [ 'key', $key_js ];
                     $i = $bend + 1;
                 } elsif ($after =~ /\A\[/) {
                     my ($idx_raw, $end_b) = _read_brackets($code, $i + 2);
                     my $idx_js = $self->emit_expr($idx_raw);
+                    if ($idx_raw !~ /\A\s*-?\d+\s*\z/) {
+                        $self->{used_pl}{pk} = 1;
+                        $idx_js = "__pe.pl.pk($idx_js)";
+                    }
                     push @chain, [ 'idx', $idx_js ];
                     $i = $end_b;
                 } elsif ($after =~ /\A([A-Za-z_][A-Za-z0-9_]*)\s*\(/) {

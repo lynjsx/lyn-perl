@@ -32,10 +32,14 @@ use Cwd ();
 
 sub new ($class, %opts) {
     my $root = File::Spec->rel2abs($opts{root} // die('LocalDisk requires root => ...'));
-    make_path($root) unless -d $root;
+    # Files the framework writes are private to the app's user by default (0600 files, 0700 directories);
+    # pass file_mode => 0644, dir_mode => 0755 when a separate web server serves the disk.
+    my $dir_mode  = $opts{dir_mode}  // 0700;
+    my $file_mode = $opts{file_mode} // 0600;
+    make_path($root, { mode => $dir_mode }) unless -d $root;
     my $prefix = $opts{public_prefix} // '/uploads';
     $prefix =~ s{/*\z}{};
-    return bless { root => $root, public_prefix => $prefix }, $class;
+    return bless { root => $root, public_prefix => $prefix, dir_mode => $dir_mode, file_mode => $file_mode }, $class;
 }
 
 sub _safe_path ($self, $key) {
@@ -59,11 +63,15 @@ sub _safe_path ($self, $key) {
 
 sub put ($self, $key, $content) {
     my $path = $self->_safe_path($key);
-    make_path(dirname($path)) unless -d dirname($path);
+    make_path(dirname($path), { mode => $self->{dir_mode} // 0700 }) unless -d dirname($path);
     my $bytes = (ref($content) && $content->can('bytes')) ? $content->bytes : "$content";
-    open my $fh, '>:raw', $path or die "Storage put failed: $!";
+    require Fcntl;
+    sysopen(my $fh, $path, Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_TRUNC(), $self->{file_mode} // 0600)
+        or die "Storage put failed: $!";
+    binmode($fh);
     print $fh $bytes;
     close $fh;
+    chmod($self->{file_mode} // 0600, $path);
     return "$key";
 }
 

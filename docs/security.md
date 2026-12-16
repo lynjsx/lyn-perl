@@ -4,31 +4,41 @@ Lyn Perl is secure by default in production. This page lists what the framework 
 
 ## Production checklist
 
-1. **Set the environment.** Use `LYN_ENV=production`; `PLACK_ENV=deployment|production` and `MOJO_MODE=production` are also recognized. Production disables dev error pages, HMR, hot reload and Lyn Studio.
+1. **Set the environment.** Use `LYN_ENV=production`; `PLACK_ENV=deployment|production` and `MOJO_MODE=production` are also recognized. Production disables dev error pages, HMR, hot reload and Lyn Studio, even when `lyn.json` says `"dev": true` or `"studio": true`.
 2. **Set `LYN_APP_SECRET`** to at least 32 random bytes, for example `openssl rand -base64 48`. It signs sessions, live grants and CSRF state. Production refuses to start signing without it.
 3. **Behind a reverse proxy**, make sure `REMOTE_ADDR` is the real client, for example with Plack's `ReverseProxy` middleware. Per-IP `rate_limit()` depends on it.
-4. **Microservices (`--split`)**: set `LYN_SERVICE_SECRET` on every node. `--split=api` nodes then reject unsigned RPCs.
+4. **Microservices (`--split`)**: set `LYN_SERVICE_SECRET` on every node. `--split=api` nodes then reject unsigned RPCs, and refuse to start in production without it.
+5. **HTTPS**: set `"hsts": true` in `lyn.json` to send `Strict-Transport-Security` on HTTPS requests (as seen by the PSGI server's `psgi.url_scheme`).
+6. **Several processes**: session revocation and the service-call nonce cache live in `Lyn::Cache`. Configure a shared store (FileStore or Redis) when more than one process serves the app.
 
 ## What Lyn enforces
 
 | Area | Behavior |
 | --- | --- |
-| **RPC (`POST /_lyn/rpc`)** | Requires the `X-Lyn-Rpc: 1` header, which every Lyn client sends. Cross-site `Origin` and `Sec-Fetch-Site: cross-site` requests are rejected. This blocks CSRF via forms and no-cors fetches. Batches are capped (`max_rpc_batch`, default 25). |
+| **RPC (`POST /_lyn/rpc`)** | Requires the `X-Lyn-Rpc: 1` header, which every Lyn client sends. Cross-site `Origin` and `Sec-Fetch-Site: cross-site` requests are rejected. This blocks CSRF via forms and no-cors fetches. Batches are capped (`max_rpc_batch`, default 25) and bodies too (`max_json_body`, default 1 MiB). Arguments must be an array that fits the sub's signature (extra or missing ones are a 400). |
+| **Endpoints (`route()`)** | POST/PUT/PATCH/DELETE requests with a cross-site `Origin` or `Sec-Fetch-Site: cross-site` are rejected with 403 before the handler runs. Webhooks (no `Origin`) are unaffected; list other front ends in `trusted_origins`. |
 | **Exposed functions** | Lowercase subs are RPC-callable. Subs starting with `_` are **private** and never exposed. `route()` endpoints are reachable only through their HTTP route. |
 | **`auth()`** | Enforced on RPCs, endpoints, **pages and layouts**. `auth()` means "logged in". `auth('admin')` requires the user's `role`, `roles`, `abilities` or `permissions` to contain `admin` (or `$user->has_ability('admin')`), unless you install `set_auth_check`. Pages answer 401/403, or redirect to `login_path` when it is configured. |
 | **`rate_limit()`** | Enforced on RPCs and endpoints (sliding window per client IP). Returns 429 with `Retry-After`. |
 | **Live channels** | Deny by default. A channel is served when (1) an `authorize()` callback approves it, (2) a signed grant from SSR covers it, or (3) it is explicitly public through `allow()`. A poll that names no channel returns nothing. See [live.md](live.md#channel-authorization). |
-| **Output encoding** | Text and attributes are HTML-escaped. `href`/`src`/`action`/… values with `javascript:`, `vbscript:` or non-image `data:` schemes render as `about:blank#blocked`, both in SSR and in the browser. Island state JSON escapes `<`, `>`, `&` and U+2028/9. |
-| **Headers** | Response header values have CR/LF removed, and invalid header names are dropped. Defaults: `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: strict-origin-when-cross-origin` (turn off with `security_headers => 0`). |
-| **Request limits** | Bodies above `max_body_size` (default 10 MiB) get 413 without being read. Live polls accept at most `max_live_channels` (32) channels. |
+| **Output encoding** | Text and attributes are HTML-escaped. `href`/`src`/`action`/`srcset`/… values with `javascript:`, `vbscript:` or non-image `data:` schemes render as `about:blank#blocked`, both in SSR and in the browser, and `navigate()` refuses them. `on*` and `srcdoc` attributes are never bound from data. Island state JSON escapes `<`, `>`, `&` and U+2028/9. |
+| **Browser runtime** | Computed keys in compiled code and runtime state writes treat `__proto__`, `constructor` and `prototype` as plain keys, so data can't pollute `Object.prototype`. |
+| **Headers** | Response header values have CR/LF removed, and invalid header names are dropped. Defaults: `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Opener-Policy: same-origin` (each overridable by setting it yourself; turn all off with `security_headers => 0`). HSTS only with `hsts` on HTTPS. |
+| **Redirects** | `Page->redirect` and `Lyn::Http::Response->redirect` refuse other origins (`https://…`, `//host`, `/\host`) unless you pass `allow_external => 1`. The `next=` of the login redirect is never protocol-relative. |
+| **Request limits** | Bodies above `max_body_size` (default 10 MiB) get 413 without being read. Request JSON is limited to 64 levels of nesting, and forms to 1000 fields or parts. Live polls accept at most `max_live_channels` (32) channels. |
+| **Sessions** | Tokens carry a purpose, an id and an expiry. `Lyn::Auth->revoke_session` / `revoke_user_sessions` revoke them server-side; the admin console revokes its cookie at logout. Development uses a random per-project secret, never a constant. |
+| **Passwords** | PBKDF2-HMAC-SHA256 with 600,000 iterations. The admin login spends the same work on unknown accounts and upgrades weaker stored hashes on a successful login. |
+| **Models** | `Lyn::Db::Model` mass assignment is closed: declare `fillable` or `guarded`. |
+| **Validation** | With `int`/`numeric`, `min:`/`max:` compare the number. Unknown rules die. |
 | **Errors** | Production returns `Internal server error` for unexpected exceptions, single and batched, and logs details to STDERR. `Lyn::RpcError` subclasses keep their status. |
 | **Static files** | Dotfiles and dot-directories in `public/` are never served (except `.well-known/`). Symlinks cannot escape the public root. |
-| **Lyn Studio** | On only in dev, and only for loopback clients without proxy headers (`studio_remote => 1` to override). Mutating calls need `X-Lyn-Studio: 1`. |
+| **Lyn Studio & HMR** | On only in dev, and only for loopback clients without proxy headers whose `Host` is `localhost`/`127.x`/`[::1]` (DNS rebinding). Cross-site requests are refused. `studio_remote => 1` lifts the peer and Host checks. Mutating Studio calls need `X-Lyn-Studio: 1`. |
 | **Database** | The sqlite3 CLI driver inlines text as hex blobs, so NUL bytes and newlines can't corrupt statements. It runs the CLI with `-safe -bail -batch`. Errors never echo bound values. |
 | **Mail** | SMTP addresses with CR/LF/`<>` are rejected, subjects are RFC 2047-encoded, and bodies are dot-stuffed (no SMTP smuggling). |
 | **TLS** | `S3Disk` and `Lyn::Service` verify certificates (`verify_ssl => 0` only for local MinIO or dev). |
-| **Uploads & storage** | `$file->filename` is a sanitized basename (`client_filename` is the raw value). `LocalDisk` rejects `..`, NUL and symlink escapes. S3 keys reject `.`/`..` segments. |
-| **Files on disk** | Queue job files and FileStore cache entries are written with mode 0600 in 0700 directories. |
+| **Uploads & storage** | `$file->filename` is a sanitized basename (`client_filename` is the raw value). `$file->safe_store_name(allow => [...])` gives a random name with the extension sniffed from the content. `LocalDisk` rejects `..`, NUL and symlink escapes. S3 keys reject `.`/`..` segments. |
+| **Files on disk** | Queue job files, FileStore cache entries, `LocalDisk` files, `save_to` uploads and the dev secret are written with mode 0600 in 0700 directories (`file_mode`/`dir_mode`/`mode` to change). |
+| **Service calls** | Signed over method, path, timestamp, nonce and body; each nonce is accepted once. |
 
 ## `lyn.json` security keys
 
@@ -41,7 +51,10 @@ Lyn Perl is secure by default in production. This page lists what the framework 
   "login_path": "/login",
   "studio": false,
   "studio_remote": false,
-  "require_service_signature": true
+  "require_service_signature": true,
+  "max_json_body": 1048576,
+  "trusted_origins": ["https://admin.example.com"],
+  "hsts": true
 }
 ```
 
@@ -50,7 +63,7 @@ Lyn Perl is secure by default in production. This page lists what the framework 
 ## Your responsibilities
 
 - `html={…}` and `raw_html()` render **trusted** HTML. Never pass user input to them.
-- `Page->redirect($url)` does not restrict the target. Validate user-supplied return URLs, and allow only relative paths.
-- Signed sessions are stateless. Keep the TTL short, or rotate `LYN_APP_SECRET` to revoke every session.
+- Only pass `allow_external => 1` to a redirect for URLs you built yourself, never for a user-supplied return URL.
+- Call `Lyn::Auth->revoke_session` in your logout handler, and `revoke_user_sessions` after a password or role change.
 - Serve user uploads from a separate domain or bucket (or with `Content-Disposition: attachment`) when they may contain HTML or SVG.
 - Add `Lyn::Auth->csrf_middleware` when you accept classic `<form>` posts on `route()` endpoints.

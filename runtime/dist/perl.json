@@ -1,18 +1,33 @@
 {
  "params": "{php,global}",
  "helpers": {
-  "isHash": "function isHash(r){return null!==r&&\"object\"==typeof r&&!Array.isArray(r)}",
-  "toStr": "function toStr(n){return null==n?\"\":String(n)}",
-  "toNum": "function toNum(u){const N=Number(u);return Number.isNaN(N)?0:N}",
+  "isHash": "function isHash(t){if(null===t||\"object\"!=typeof t||Array.isArray(t))return!1;const e=Object.getPrototypeOf(t);return null===e||null===Object.getPrototypeOf(e)}",
+  "refOf": "function refOf(n){return null===n||\"object\"!=typeof n&&\"function\"!=typeof n?null:php.raw(n)}",
+  "toStr": "function toStr(t){return\"string\"==typeof t?t:null==t?\"\":\"boolean\"==typeof t?t?\"1\":\"0\":\"number\"==typeof t?php.strval(t):String(t)}",
+  "numPrefix": "function numPrefix(n){return/^\\s*([+-]?)\\s*(inf(?:inity)?|nan|(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?)/i.exec(n)}",
+  "toNum": "function toNum(r){if(\"number\"==typeof r)return r;if(null==r||!1===r)return 0;if(!0===r)return 1;if(\"string\"==typeof r){const e=numPrefix(r);if(!e)return 0;const n=e[2].toLowerCase(),t=\"i\"===n[0]?1/0:\"n\"===n[0]?NaN:Number(e[2]);return\"-\"===e[1]?-t:t}return Array.isArray(r)?r.length:isHash(r)?Object.keys(r).length:NaN}",
+  "strCmp": "function strCmp(t,n){if(t===n)return 0;const r=Array.from(t),e=Array.from(n),o=Math.min(r.length,e.length);for(let t=0;t<o;t++)if(r[t]!==e[t])return r[t].codePointAt(0)<e[t].codePointAt(0)?-1:1;return r.length<e.length?-1:r.length>e.length?1:0}",
   "looksNum": "function looksNum(e){return\"number\"==typeof e&&Number.isFinite(e)||\"string\"==typeof e&&/^\\s*-?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?\\s*$/.test(e)}"
  },
  "functions": {
   "truthy": "truthy:l=>!1!==l&&null!=l&&\"\"!==l&&0!==l&&\"0\"!==l",
   "str": "str:r=>toStr(r)",
   "num": "num:m=>toNum(m)",
-  "defined": "defined:d=>null!=d",
-  "pk": "pk(o){const r=String(o);return\"__proto__\"===r||\"constructor\"===r||\"prototype\"===r?\"\\0\"+r:o}",
-  "ref": "ref:r=>Array.isArray(r)?\"ARRAY\":isHash(r)?\"HASH\":\"function\"==typeof r?\"CODE\":\"\"",
+  "tv": "tv:l=>pl.truthy(l)?l:null",
+  "fv": "fv:l=>pl.truthy(l)?null:{v:l}",
+  "neq": "neq(n,r){const u=refOf(n),e=refOf(r);return null!==u||null!==e?u===e:toNum(n)===toNum(r)}",
+  "seq": "seq(r,t){const e=refOf(r),f=refOf(t);return null!==e||null!==f?e===f:toStr(r)===toStr(t)}",
+  "ncmp": "ncmp(N,u){const m=toNum(N),r=toNum(u);return Number.isNaN(m)||Number.isNaN(r)?null:m<r?-1:m>r?1:0}",
+  "scmp": "scmp:(t,r)=>strCmp(toStr(t),toStr(r))",
+  "div": "div(o,r){const i=toNum(r);if(0===i)throw new Error(\"Illegal division by zero\");return toNum(o)/i}",
+  "mod": "mod(o,r){const t=Math.trunc(toNum(o)),u=Math.trunc(toNum(r));if(0===u)throw new Error(\"Illegal modulus zero\");const n=t%u;return 0!==n&&n<0!=u<0?n+u:n}",
+  "rep": "rep(t,r){const e=Math.trunc(toNum(r));return e>0?toStr(t).repeat(e):\"\"}",
+  "neg": "neg(r){if(\"string\"==typeof r&&\"\"!==r){if(/^[A-Za-z_]/.test(r))return\"-\"+r;if(\"-\"===r[0]&&!numPrefix(r))return\"+\"+r.slice(1)}return-toNum(r)}",
+  "at": "at(l,n){if(!Array.isArray(l))return null!=l?l[pl.pk(n)]??null:null;let r=Math.trunc(toNum(n));return r<0&&(r+=l.length),r>=0&&r<l.length?l[r]??null:null}",
+  "ix": "ix(r,t){let a=Math.trunc(toNum(t));if(a<0&&Array.isArray(r)&&(a+=r.length),a<0)throw new Error(\"Modification of non-creatable array value attempted, subscript \"+a);return a}",
+  "defined": "defined:d=>null!=d?1:\"\"",
+  "pk": "pk(o){const t=toStr(o);return\"__proto__\"===t||\"constructor\"===t||\"prototype\"===t?\"\\0\"+t:t}",
+  "ref": "ref:r=>Array.isArray(r)?\"ARRAY\":null!==r&&\"object\"==typeof r?\"HASH\":\"function\"==typeof r?\"CODE\":\"\"",
   "uc": "uc:o=>toStr(o).toUpperCase()",
   "lc": "lc:o=>toStr(o).toLowerCase()",
   "ucfirst": "ucfirst(t){const r=toStr(t);return 0===r.length?\"\":r[0].toUpperCase()+r.slice(1)}",
@@ -23,23 +38,24 @@
   "substr": "substr(t,r,s){const e=toStr(t),o=r<0?Math.max(0,e.length+r):r;return void 0===s?e.slice(o):e.slice(o,o+s)}",
   "index": "index:(t,o,r)=>toStr(t).indexOf(toStr(o),r||0)",
   "rindex": "rindex(t,r,o){const n=toStr(t);return void 0===o?n.lastIndexOf(toStr(r)):n.lastIndexOf(toStr(r),o)}",
-  "join": "join(r,...o){const n=[];for(const r of o)Array.isArray(r)?n.push(...r):n.push(r);return n.map(r=>null==r?\"\":String(r)).join(toStr(r))}",
+  "join": "join(r,...o){const t=[];for(const r of o)Array.isArray(r)?t.push(...r):t.push(r);return t.map(toStr).join(toStr(r))}",
   "split": "split(t,i,r){const s=toStr(i);if(t instanceof RegExp)return void 0===r?s.split(t):s.split(t,r);if(\" \"===t){const t=s.trim();return\"\"===t?[]:t.split(/\\s+/)}return void 0===r?s.split(toStr(t)):s.split(toStr(t),r)}",
   "sprintf": "sprintf(t,...r){let e=0;return toStr(t).replace(/%(\\.(\\d+))?([dfs])/g,(t,n,o,u)=>{const a=r[e++];return\"d\"===u?String(Math.trunc(toNum(a))):\"f\"===u?toNum(a).toFixed(o?parseInt(o,10):6):toStr(a)})}",
   "int": "int:t=>Math.trunc(toNum(t))",
   "abs": "abs:a=>Math.abs(toNum(a))",
   "scalar": "scalar:a=>Array.isArray(a)?a.length:isHash(a)?Object.keys(a).length:a",
-  "keys": "keys:s=>isHash(s)?Object.keys(s):[]",
-  "values": "values:a=>isHash(a)?Object.values(a):[]",
-  "exists": "exists:(t,r)=>!!isHash(t)&&Object.prototype.hasOwnProperty.call(t,String(r))",
+  "keys": "keys:a=>Array.isArray(a)?a.map((a,r)=>r):isHash(a)?php.ownKeys(a):[]",
+  "values": "values:a=>Array.isArray(a)?a.slice():isHash(a)?php.ownKeys(a).map(s=>a[s]):[]",
+  "delete": "delete(l,n){if(Array.isArray(l)){const r=pl.ix(l,n);if(r>=l.length)return null;const t=l[r]??null;return r===l.length-1?l.length=r:l[r]=null,t}if(!isHash(l))return null;const r=pl.pk(n);if(!Object.prototype.hasOwnProperty.call(l,r))return null;const t=l[r];return php.delKey(l,r),t}",
+  "exists": "exists:(p,s)=>isHash(p)&&Object.prototype.hasOwnProperty.call(p,pl.pk(s))?1:\"\"",
   "map": "map:(a,r)=>Array.isArray(a)?a.map((a,m)=>r(a,m)):[]",
   "grep": "grep:(r,a)=>Array.isArray(r)?r.filter((r,t)=>pl.truthy(a(r,t))):[]",
   "reverse": "reverse:r=>Array.isArray(r)?r.slice().reverse():Array.from(toStr(r)).reverse().join(\"\")",
-  "sort": "sort(r,t){if(!Array.isArray(r))return[];const o=r.slice();return t?o.sort(t):o.sort((r,t)=>toStr(r).localeCompare(toStr(t)))}",
+  "sort": "sort(r,t){if(!Array.isArray(r))return[];const o=r.slice();return t?o.sort(t):o.sort((r,t)=>strCmp(toStr(r),toStr(t)))}",
   "slice": "slice(t,r,a){if(!Array.isArray(t))return[];const e=t.length;let n=Math.trunc(toNum(r));if(n<0&&(n=Math.max(0,e+n)),null==a)return t.slice(n);const c=Math.trunc(toNum(a));return c<0?t.slice(n,Math.max(n,e+c)):t.slice(n,n+c)}",
   "sort_by": "sort_by(o,r,t){if(!Array.isArray(o))return[];const s=toStr(r),e=\"desc\"===toStr(t).toLowerCase()?-1:1;return\"\"===s?o.slice():o.slice().sort((o,r)=>e*((o,r)=>{const t=isHash(o)?o[s]:null,e=isHash(r)?r[s]:null;if(looksNum(t)&&looksNum(e))return toNum(t)-toNum(e);const u=toStr(t).toLowerCase(),n=toStr(e).toLowerCase();return u<n?-1:u>n?1:0})(o,r))}",
-  "min": "min(...n){const r=1===n.length&&Array.isArray(n[0])?n[0]:n;return r.length?Math.min(...r.map(toNum)):null}",
-  "max": "max(...a){const r=1===a.length&&Array.isArray(a[0])?a[0]:a;return r.length?Math.max(...r.map(toNum)):null}",
+  "min": "min(...r){const t=1===r.length&&Array.isArray(r[0])?r[0]:r;let n=t.length?t[0]:null;for(const r of t)toNum(r)<toNum(n)&&(n=r);return n}",
+  "max": "max(...r){const t=1===r.length&&Array.isArray(r[0])?r[0]:r;let o=t.length?t[0]:null;for(const r of t)toNum(r)>toNum(o)&&(o=r);return o}",
   "sum": "sum(r,t){if(!Array.isArray(r))return 0;let e=0;for(let u=0;u<r.length;u++)e+=toNum(t?t(r[u],u):r[u]);return e}",
   "range": "range(r,e){const n=[];for(let o=r;o<=e;o++)n.push(o);return n}",
   "z_index": "z_index:(o,t)=>(({base:0,dropdown:1e3,sticky:1100,overlay:1200,modal:1300,popover:1400,toast:1500,tooltip:1600}[toStr(o||\"base\")]??0)+toNum(t))",
@@ -50,8 +66,14 @@
  },
  "needs": {
   "isHash": [],
+  "refOf": [],
   "toStr": [],
-  "toNum": [],
+  "numPrefix": [],
+  "toNum": [
+   "isHash",
+   "numPrefix"
+  ],
+  "strCmp": [],
   "looksNum": [],
   "truthy": [],
   "str": [
@@ -60,11 +82,53 @@
   "num": [
    "toNum"
   ],
-  "defined": [],
-  "pk": [],
-  "ref": [
-   "isHash"
+  "tv": [
+   "truthy"
   ],
+  "fv": [
+   "truthy"
+  ],
+  "neq": [
+   "refOf",
+   "toNum"
+  ],
+  "seq": [
+   "refOf",
+   "toStr"
+  ],
+  "ncmp": [
+   "toNum"
+  ],
+  "scmp": [
+   "toStr",
+   "strCmp"
+  ],
+  "div": [
+   "toNum"
+  ],
+  "mod": [
+   "toNum"
+  ],
+  "rep": [
+   "toStr",
+   "toNum"
+  ],
+  "neg": [
+   "numPrefix",
+   "toNum"
+  ],
+  "at": [
+   "pk",
+   "toNum"
+  ],
+  "ix": [
+   "toNum"
+  ],
+  "defined": [],
+  "pk": [
+   "toStr"
+  ],
+  "ref": [],
   "uc": [
    "toStr"
   ],
@@ -120,7 +184,13 @@
   "values": [
    "isHash"
   ],
+  "delete": [
+   "ix",
+   "pk",
+   "isHash"
+  ],
   "exists": [
+   "pk",
    "isHash"
   ],
   "map": [],
@@ -131,7 +201,8 @@
    "toStr"
   ],
   "sort": [
-   "toStr"
+   "toStr",
+   "strCmp"
   ],
   "slice": [
    "toNum"

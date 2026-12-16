@@ -290,16 +290,16 @@ sub Fixes($rows = [], $cols = []) {
 }
 LYNP
     my $js = $c->{js_browser_fn} . $c->{js_components}{Fixes};
-    like($js, qr/if \(__pe\.pl\.truthy\(\$q === ""\)\) \{ return \$rows; \}/, 'postfix `return X if Y` compiles to a guarded return');
-    like($js, qr/if \(__pe\.pl\.truthy\(s\.dir === "asc"\)\) \{ s\.dir = "desc"; \} else \{ s\.dir = "asc"; \} s\.items = /, 'an if/else block ends its statement without a semicolon');
-    like($js, qr/s\.dir = \(__pe\.pl\.truthy\(s\.dir === "asc"\) \? \("desc"\) : \("asc"\)\);/, '`$x = cond ? a : b` assigns the whole conditional');
-    like($js, qr/s\.items = \[\.\.\.\(s\.items \?\? \[\]\), \(\{\.\.\.\(s\.draft \?\? \{\}\), "id": 7\}\)\]/, 'array and hash spreads copy and extend');
-    like($js, qr/s\.draft = \(\{\.\.\.\(s\.draft \?\? \{\}\)\}\); s\.items = \[\.\.\.\(s\.items \?\? \[\]\)\];/, '`{ %{$h} }` and `[ @{$a} ]` make copies');
-    like($js, qr/"colspan": \(__pe\.pl\.scalar\(p\.cols\) \+ 1\)/, 'a prop-derived local is available to browser-rendered blocks');
+    like($js, qr/if \(\(__pe\.pl\.str\(\$q\) === ""\)\) \{ return \$rows; \}/, 'postfix `return X if Y` compiles to a guarded return');
+    like($js, qr/if \(\(__pe\.pl\.str\(s\.dir\) === "asc"\)\) \{ s\.dir = "desc"; \} else \{ s\.dir = "asc"; \} s\.items = /, 'an if/else block ends its statement without a semicolon');
+    like($js, qr/s\.dir = \(\(__pe\.pl\.str\(s\.dir\) === "asc"\) \? \("desc"\) : \("asc"\)\);/, '`$x = cond ? a : b` assigns the whole conditional');
+    like($js, qr/s\.items = \[\.\.\.\(s\.items \?\? \[\]\), __pe\.php\.object\(\[\.\.\.__pe\.php\.entries\(s\.draft \?\? \{\}\), \["id", 7\]\]\)\]/, 'array and hash spreads copy and extend (a hash spread keeps its key order)');
+    like($js, qr/s\.draft = __pe\.php\.object\(\[\.\.\.__pe\.php\.entries\(s\.draft \?\? \{\}\)\]\); s\.items = \[\.\.\.\(s\.items \?\? \[\]\)\];/, '`{ %{$h} }` and `[ @{$a} ]` make copies');
+    like($js, qr/"colspan": \(\(__pe\.pl\.num\(__pe\.pl\.scalar\(p\.cols\)\) \+ 1\)\)/, 'a prop-derived local is available to browser-rendered blocks');
     like($js, qr/"Total"/, 'a literal local is available to browser-rendered blocks');
     ok(node_check("const __pe = {}, __lyn = {};\n$js"), 'fixes compile to valid JS') if $has_node;
     my %pl = map { $_ => 1 } @{ $c->{meta}{Fixes}{pl} };
-    ok($pl{grep} && $pl{scalar} && $pl{truthy}, 'pl helpers used only by browser functions (grep in _pick) ship with the component');
+    ok($pl{grep} && $pl{scalar} && $pl{str}, 'pl helpers used only by browser functions (grep in _pick) ship with the component');
 }
 {
     # A prop-derived local that calls a server-only function stays server-side

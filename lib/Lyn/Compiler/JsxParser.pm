@@ -134,6 +134,8 @@ sub _scan_perl ($self, $stop_on_rbrace) {
             my $start_line = $self->{line};
             my $node = $self->_parse_jsx_node;
             my $end_line = $self->{line};
+            # Source line where the JSX ends: the emitter resyncs `#line` here after expanding the placeholder
+            $node->{end_line} = $end_line if ref($node) eq 'HASH';
             my $id = scalar(@{ $self->{nodes} });
             push @{ $self->{nodes} }, $node;
             my $nls = "\n" x ($end_line > $start_line ? $end_line - $start_line : 0);
@@ -358,12 +360,14 @@ sub _parse_jsx_attrs ($self) {
                 $self->_advance;
                 push @attrs, { name => $name, kind => 'string', value => $val, line => $aline, col => $acol };
             } elsif ($q eq '{') {
+                my $vline = $self->{line};
                 $self->_advance;
                 my $code = $self->_scan_perl(1);
                 $self->_error("Unterminated '{' in attribute $name", $aline, $acol) unless $self->_peek eq '}';
                 $self->_advance;
+                $vline += _leading_newlines($code);
                 $code =~ s/^\s+|\s+$//g;
-                push @attrs, { name => $name, kind => 'expr', value => $code, line => $aline, col => $acol };
+                push @attrs, { name => $name, kind => 'expr', value => $code, line => $aline, col => $acol, code_line => $vline };
             } else {
                 $self->_error("Attribute $name= expects a string or {expression}");
             }
@@ -419,8 +423,9 @@ sub _parse_jsx_children ($self, $open_tag, $open_line, $open_col) {
             my $code = $self->_scan_perl(1);
             $self->_error("Unterminated '{' in JSX expression", $eline, $ecol) unless $self->_peek eq '}';
             $self->_advance;
+            my $code_line = $eline + _leading_newlines($code);
             $code =~ s/^\s+|\s+$//g;
-            push @children, { type => 'expr', code => $code, line => $eline, col => $ecol } if length($code);
+            push @children, { type => 'expr', code => $code, line => $eline, col => $ecol, code_line => $code_line } if length($code);
             next;
         }
 
@@ -473,6 +478,13 @@ sub _skip_ws ($self) {
     while (!$self->_eof && $self->_peek =~ /[ \t\r\n]/) {
         $self->_advance;
     }
+}
+
+
+# Newlines before the first non-blank character, so trimmed code keeps its real starting line
+sub _leading_newlines ($code) {
+    my ($lead) = ($code // '') =~ /\A(\s*)/;
+    return scalar(() = $lead =~ /\n/g);
 }
 
 1;

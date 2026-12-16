@@ -66,6 +66,8 @@ sub analyze ($self) {
             }
             my $body = substr($src, $brace_start + 1, $brace_end - $brace_start - 1);
             my $params = _parse_params($sig_raw);
+            # Source line of the opening `{`: the body's first character sits on it (signatures may span lines)
+            my $body_line = $line + (() = substr($src, $pos, $brace_start - $pos) =~ /\n/g);
 
             if ($name =~ /\A[A-Z]/) {
                 my $comp = $self->_analyze_component(
@@ -73,6 +75,7 @@ sub analyze ($self) {
                     params     => $params,
                     body       => $body,
                     line       => $line,
+                    body_line  => $body_line,
                     route      => $pending_route,
                     auth       => $pending_auth,
                     rate_limit => $pending_rate,
@@ -84,6 +87,7 @@ sub analyze ($self) {
                     params               => $params,
                     body                 => $body,
                     line                 => $line,
+                    body_line            => $body_line,
                     route                => $pending_route,
                     auth                 => $pending_auth,
                     rate_limit           => $pending_rate,
@@ -100,7 +104,7 @@ sub analyze ($self) {
         # Other top-level statement (`use ...;`, `our ...;`, etc.)
         ($pending_route, $pending_auth, $pending_rate) = (undef, undef, undef);
         my ($stmt, $end_pos) = _read_statement($src, $pos);
-        push @top_level, $stmt if $stmt =~ /\S/;
+        push @top_level, { code => $stmt, line => $line } if $stmt =~ /\S/;
         $pos = $end_pos > $pos ? $end_pos : $pos + 1;
     }
 
@@ -121,13 +125,17 @@ sub analyze ($self) {
         jsx_nodes      => $jsx,
         components     => \@components,
         functions      => \@functions,
-        top_level_code => join("\n", @top_level),
+        top_level_code => join("\n", map { $_->{code} } @top_level),
+        top_level      => \@top_level,
     };
 }
 
 sub _analyze_component ($self, %args) {
     my $body   = $args{body};
-    my $stmts  = _split_top_statements($body);
+    my @stmt_pos;
+    my $stmts  = _split_top_statements($body, \@stmt_pos);
+    my $body_line = $args{body_line} // $args{line} // 1;
+    my @stmt_lines = map { $body_line + (() = substr($body, 0, $_) =~ /\n/g) } @stmt_pos;
 
     my (@state_vars, @context_vars, @live_vars, @call_specs, @derived_vars, @local_handlers, @page_bindings);
     my %reactive;
@@ -226,7 +234,9 @@ sub _analyze_component ($self, %args) {
         params         => $args{params},
         body           => $body,
         stmts          => $stmts,
+        stmt_lines     => \@stmt_lines,
         line           => $args{line},
+        body_line      => $body_line,
         state_vars     => \@state_vars,
         context_vars   => \@context_vars,
         live_vars      => \@live_vars,
@@ -482,7 +492,8 @@ sub _read_statement ($src, $start) {
     return (substr($src, $start), $len);
 }
 
-sub _split_top_statements ($body) {
+# Optional $positions arrayref receives each statement's start offset within $body (parallel to the result)
+sub _split_top_statements ($body, $positions = undef) {
     my @stmts;
     my $pos = 0;
     my $len = length($body);
@@ -493,7 +504,10 @@ sub _split_top_statements ($body) {
         }
         last if $pos >= $len;
         my ($stmt, $end) = _read_statement($body, $pos);
-        push @stmts, $stmt if $stmt =~ /\S/;
+        if ($stmt =~ /\S/) {
+            push @stmts, $stmt;
+            push @$positions, $pos if $positions;
+        }
         $pos = $end > $pos ? $end : $pos + 1;
     }
     return \@stmts;

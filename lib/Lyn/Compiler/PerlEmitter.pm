@@ -16,7 +16,45 @@ sub new ($class, $analysis, %opts) {
         analysis => $analysis,
         pkg      => $opts{package} // 'Lyn::Compiled::File',
         jsx      => $analysis->{jsx_nodes} // [],
+        file     => $analysis->{file},
     }, $class;
+}
+
+# --- Source mapping -------------------------------------------------------------------------------
+# Generated Perl carries `#line N "file"` directives so `die`, warnings and `caller` report the .lynp
+# file and line instead of `(eval 57) line 12`. Directives must sit alone on a line; `_at` wraps one in
+# newlines for use inside an expression. After each JSX placeholder is expanded we resync to the line
+# where that JSX ended, since the expansion's own line count never matches the source.
+
+sub _line_dir ($self, $line) {
+    return '' unless defined($line) && $line =~ /\A\d+\z/ && $line > 0;
+    my $f = $self->{file} // '';
+    return "#line $line" unless length $f;
+    $f =~ s/["\r\n]/_/g;
+    return qq{#line $line "$f"};
+}
+
+sub _at ($self, $line) {
+    my $dir = $self->_line_dir($line);
+    return length($dir) ? "\n$dir\n" : ' ';
+}
+
+sub _expand_jsx ($self, $code, $cb) {
+    $code =~ s{__lyn_jsx__\((\d+)\)(\n*)}{
+        my ($node, $nls) = ($self->{jsx}[$1], $2);
+        my $end = ref($node) eq 'HASH' ? $node->{end_line} : undef;
+        $cb->($node) . (defined($end) ? $self->_at($end) : $nls)
+    }ge;
+    return $code;
+}
+
+sub _static_jsx_in ($self, $code) {
+    return $self->_expand_jsx($code, sub ($node) { $self->_emit_static_jsx($node) });
+}
+
+# `do { CODE }` with CODE mapped to the source line it came from
+sub _do_block ($self, $code, $line) {
+    return 'do {' . $self->_at($line) . "$code }";
 }
 
 sub emit ($self) {
@@ -37,7 +75,14 @@ sub emit ($self) {
     );
 
     # Emit top-level statements (`use ...;`, `our ...;`, etc.)
-    if (length($a->{top_level_code} // '')) {
+    if (ref($a->{top_level}) eq 'ARRAY' && @{ $a->{top_level} }) {
+        for my $item (@{ $a->{top_level} }) {
+            my $dir = $self->_line_dir($item->{line});
+            push @lines, $dir if length $dir;
+            push @lines, $self->_static_jsx_in($item->{code});
+        }
+        push @lines, "";
+    } elsif (length($a->{top_level_code} // '')) {
         push @lines, $a->{top_level_code}, "";
     }
 
@@ -64,10 +109,11 @@ sub emit ($self) {
 
 sub _emit_function ($self, $fn) {
     my $sig = _build_perl_sig($fn->{params});
-    my $body = $fn->{body};
     # Replace any JSX placeholders inside helper functions as static HTML
-    $body =~ s/__lyn_jsx__\((\d+)\)/$self->_emit_static_jsx($self->{jsx}[$1])/ge;
-    return "sub $fn->{name} ($sig) {\n$body\n}";
+    my $body = $self->_static_jsx_in($fn->{body});
+    my $dir  = $self->_line_dir($fn->{body_line} // $fn->{line});
+    $dir .= "\n" if length $dir;
+    return "sub $fn->{name} ($sig) {\n$dir$body\n}";
 }
 
 sub _emit_component ($self, $comp) {
@@ -141,6 +187,8 @@ sub _emit_component ($self, $comp) {
 
     # Component receives `%__lyn_p` (hashref of props) so named props & defaults work cleanly
     my @header;
+    my $sub_dir = $self->_line_dir($comp->{line});
+    push @header, $sub_dir if length $sub_dir;
     push @header, "sub $name (\$__lyn_props = {}) {";
     push @header, "    \$__lyn_props = {} unless ref(\$__lyn_props) eq 'HASH';";
     for my $p (@{ $comp->{params} }) {
@@ -171,6 +219,8 @@ sub _emit_component ($self, $comp) {
         $s =~ s/^\s+|\s+$//g;
         next unless length($s);
         my $is_last = ($i == $n - 1);
+        my $stmt_dir = $self->_line_dir(($comp->{stmt_lines} // [])->[$i]);
+        push @body_lines, $stmt_dir if length $stmt_dir;
 
         # 1. `my ($d, $st, $e, $l, $run, $prog) = call(...);`
         if ($s =~ /\Amy\s*\(([^)]+)\)\s*=\s*call\s*\((.*)\)\s*;?\z/s) {
@@ -190,7 +240,7 @@ sub _emit_component ($self, $comp) {
             my ($vn, $init) = ($1, $2);
             $init =~ s/^\s+|\s+$//g;
             $init = 'undef' unless length($init);
-            $init =~ s/__lyn_jsx__\((\d+)\)/$self->_emit_static_jsx($self->{jsx}[$1])/ge;
+            $init = $self->_static_jsx_in($init);
             push @body_lines, "    \$$vn = ($init);";
             next;
         }
@@ -290,13 +340,11 @@ sub _emit_component ($self, $comp) {
 }
 
 sub _replace_jsx ($self, $code, $plan, $reactive, $is_interactive, $is_root) {
-    my $out = $code;
-    $out =~ s/__lyn_jsx__\((\d+)\)/
+    return $self->_expand_jsx($code, sub ($node) {
         $is_interactive
-            ? $self->_emit_interactive_jsx($self->{jsx}[$1], $plan, $reactive, $is_root)
-            : $self->_emit_static_jsx($self->{jsx}[$1])
-    /ge;
-    return $out;
+            ? $self->_emit_interactive_jsx($node, $plan, $reactive, $is_root)
+            : $self->_emit_static_jsx($node);
+    });
 }
 
 sub _emit_static_jsx ($self, $node) {
@@ -307,9 +355,8 @@ sub _emit_static_jsx ($self, $node) {
         return "raw_html(" . _perl_sq(_escape_static_text($node->{text})) . ")";
     }
     if ($t eq 'expr') {
-        my $c = $node->{code};
-        $c =~ s/__lyn_jsx__\((\d+)\)/$self->_emit_static_jsx($self->{jsx}[$1])/ge;
-        return "_lyn_render_child(do { $c })";
+        my $c = $self->_static_jsx_in($node->{code});
+        return "_lyn_render_child(" . $self->_do_block($c, $node->{code_line} // $node->{line}) . ")";
     }
     if ($t eq 'fragment') {
         my @parts = map { $self->_emit_static_jsx($_) } @{ $node->{children} };
@@ -323,7 +370,9 @@ sub _emit_static_jsx ($self, $node) {
         for my $a (@{ $node->{attrs} }) {
             next if $a->{name} =~ /\Aon[A-Z]/;
             if ($a->{name} eq 'html') {
-                $html_attr_expr = $a->{kind} eq 'string' ? _perl_sq($a->{value}) : $a->{value};
+                $html_attr_expr = $a->{kind} eq 'string'
+                    ? _perl_sq($a->{value})
+                    : $self->_do_block($self->_static_jsx_in($a->{value}), $a->{code_line} // $a->{line});
                 next;
             }
             if ($a->{kind} eq 'bool') {
@@ -333,16 +382,15 @@ sub _emit_static_jsx ($self, $node) {
                 my $an = $a->{name} eq 'className' ? 'class' : ($a->{name} eq 'htmlFor' ? 'for' : $a->{name});
                 push @parts, _perl_sq(qq{ $an="} . _escape_attr_static($a->{value}) . '"');
             } else {
-                my $vc = $a->{value};
-                $vc =~ s/__lyn_jsx__\((\d+)\)/$self->_emit_static_jsx($self->{jsx}[$1])/ge;
-                push @parts, "_lyn_render_attr(" . _perl_sq($a->{name}) . ", scalar(do { $vc }))";
+                my $vc = $self->_static_jsx_in($a->{value});
+                push @parts, "_lyn_render_attr(" . _perl_sq($a->{name}) . ", scalar(" . $self->_do_block($vc, $a->{code_line} // $a->{line}) . "))";
             }
         }
         push @parts, _perl_sq(">");
 
         if (!$VOID_TAGS{ lc($tag) }) {
             if (defined $html_attr_expr) {
-                push @parts, "(scalar(do { $html_attr_expr }) // '')";
+                push @parts, "(scalar($html_attr_expr) // '')";
             } else {
                 for my $ch (@{ $node->{children} }) {
                     push @parts, $self->_emit_static_jsx($ch);
@@ -374,27 +422,27 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
         my $has_jsx  = ($code =~ /__lyn_jsx__\(\d+\)/) ? 1 : 0;
         my $is_react = $self->_expr_reactive($code, $reactive);
 
+        my $src_line = $node->{code_line} // $node->{line};
+
         if ($has_jsx) {
             # Dynamic JSX block (e.g. map/grep/ternary rendering elements)
             if ($is_react || $self->_expr_has_events($code)) {
                 my $bid = ++$plan->{block_seq};
                 push @{ $plan->{blocks} }, { slot => $bid, code => $code };
-                my $ssr_code = $code;
-                $ssr_code =~ s/__lyn_jsx__\((\d+)\)/$self->_emit_static_jsx($self->{jsx}[$1])/ge;
-                return "raw_html(" . _perl_sq("<!--pe:b:$bid-->") . " . _lyn_render_child([ do { $ssr_code } ]) . " . _perl_sq("<!--/pe:b:$bid-->") . ")";
+                my $ssr_code = $self->_static_jsx_in($code);
+                return "raw_html(" . _perl_sq("<!--pe:b:$bid-->") . " . _lyn_render_child([ " . $self->_do_block($ssr_code, $src_line) . " ]) . " . _perl_sq("<!--/pe:b:$bid-->") . ")";
             }
-            my $ssr_code = $code;
-            $ssr_code =~ s/__lyn_jsx__\((\d+)\)/$self->_emit_interactive_jsx($self->{jsx}[$1], $plan, $reactive, 0)/ge;
-            return "_lyn_render_child([ do { $ssr_code } ])";
+            my $ssr_code = $self->_expand_jsx($code, sub ($n) { $self->_emit_interactive_jsx($n, $plan, $reactive, 0) });
+            return "_lyn_render_child([ " . $self->_do_block($ssr_code, $src_line) . " ])";
         }
 
         if ($is_react) {
             my $tid = ++$plan->{text_seq};
             push @{ $plan->{texts} }, { slot => $tid, code => $code };
-            return "raw_html(" . _perl_sq("<!--pe:t:$tid-->") . " . _lyn_render_child(scalar(do { $code })))";
+            return "raw_html(" . _perl_sq("<!--pe:t:$tid-->") . " . _lyn_render_child(scalar(" . $self->_do_block($code, $src_line) . ")))";
         }
 
-        return "_lyn_render_child(scalar(do { $code }))";
+        return "_lyn_render_child(scalar(" . $self->_do_block($code, $src_line) . "))";
     }
     if ($t eq 'element') {
         my $tag = $node->{tag};
@@ -433,7 +481,9 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
         for my $a (@{ $node->{attrs} }) {
             next if $a->{name} =~ /\Aon[A-Z]/;
             if ($a->{name} eq 'html') {
-                $html_attr_expr = $a->{kind} eq 'string' ? _perl_sq($a->{value}) : $a->{value};
+                $html_attr_expr = $a->{kind} eq 'string'
+                    ? _perl_sq($a->{value})
+                    : $self->_do_block($self->_static_jsx_in($a->{value}), $a->{code_line} // $a->{line});
                 next;
             }
             if ($a->{kind} eq 'bool') {
@@ -443,16 +493,15 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
                 my $an = $a->{name} eq 'className' ? 'class' : ($a->{name} eq 'htmlFor' ? 'for' : $a->{name});
                 push @parts, _perl_sq(qq{ $an="} . _escape_attr_static($a->{value}) . '"');
             } else {
-                my $vc = $a->{value};
-                $vc =~ s/__lyn_jsx__\((\d+)\)/$self->_emit_static_jsx($self->{jsx}[$1])/ge;
-                push @parts, "_lyn_render_attr(" . _perl_sq($a->{name}) . ", scalar(do { $vc }))";
+                my $vc = $self->_static_jsx_in($a->{value});
+                push @parts, "_lyn_render_attr(" . _perl_sq($a->{name}) . ", scalar(" . $self->_do_block($vc, $a->{code_line} // $a->{line}) . "))";
             }
         }
         push @parts, _perl_sq(">");
 
         if (!$VOID_TAGS{ lc($tag) }) {
             if (defined $html_attr_expr) {
-                push @parts, "(scalar(do { $html_attr_expr }) // '')";
+                push @parts, "(scalar($html_attr_expr) // '')";
             } else {
                 for my $ch (@{ $node->{children} }) {
                     push @parts, $self->_emit_interactive_jsx($ch, $plan, $reactive, 0);
@@ -479,9 +528,8 @@ sub _emit_component_call ($self, $node, $plan, $reactive, $is_interactive) {
         } elsif ($a->{kind} eq 'string') {
             $v = _perl_sq($a->{value});
         } else {
-            my $vc = $a->{value};
-            $vc =~ s/__lyn_jsx__\((\d+)\)/$self->_emit_static_jsx($self->{jsx}[$1])/ge;
-            $v = "scalar(do { $vc })";
+            my $vc = $self->_static_jsx_in($a->{value});
+            $v = "scalar(" . $self->_do_block($vc, $a->{code_line} // $a->{line}) . ")";
         }
         push @pairs, "$k => $v";
     }

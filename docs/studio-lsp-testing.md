@@ -20,6 +20,16 @@ Zero-dependency stdio **LSP 3.17** server for Neovim, Helix, Emacs, and VS Code:
 - Document outline (`documentSymbol`) distinguishing Static (0 B JS) vs Interactive Islands, Endpoints, and Server RPCs
 - Completions and Markdown hover docs for `state`, `context`, `live`, `call`, `Page->*`, `navigate`, `live_notify`, `z_index*`, `validate`, `route`, `auth`, and `rate_limit`
 
+## Error Locations
+
+Errors from your `.lynp` code name the `.lynp` file and source line, the same as a plain `.pm` module:
+
+```
+db connect failed at ui/pages/index.lynp line 12.
+```
+
+Runtime errors, warnings, `caller` and `lynp check` all report lines this way, including code inside or after multi-line JSX. In dev the message is shown in the browser or RPC response. In production the client gets `Internal server error` and the full message, with its location, goes to STDERR as `[lyn] internal error: ...`.
+
 ## Testing with `Lyn::Testing::AppTester`
 
 Test SSR pages, Server RPCs, auth guards, live channels, Studio APIs, and multipart uploads directly in `Test::More` with zero network overhead:

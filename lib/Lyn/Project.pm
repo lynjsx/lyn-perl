@@ -218,8 +218,17 @@ sub _eval_compiled ($self, $compiled) {
     my $ok = eval $code;
     if (!$ok) {
         my $err = $@ || 'Unknown Perl eval error';
-        die Lyn::CompileError->new("Compiled Perl error in $compiled->{file}: $err", file => $compiled->{file}, line => 1);
+        die Lyn::CompileError->new("Compiled Perl error in $compiled->{file}: $err",
+            file => $compiled->{file}, line => _error_line($err, $compiled->{file}));
     }
+    return 1;
+}
+
+# Generated Perl carries `#line` directives (see PerlEmitter), so Perl's own message names the .lynp line
+sub _error_line ($err, $file) {
+    my $f = $file // '';
+    $f =~ s/["\r\n]/_/g;
+    return $1 if length($f) && "$err" =~ / at \Q$f\E line (\d+)/;
     return 1;
 }
 
@@ -500,7 +509,10 @@ sub check_all ($self) {
             my $compiled = Lyn::Compiler::FileCompiler->compile_file($path);
             # Check generated Perl syntax cleanly via eval in a throwaway package
             my $ok = eval $compiled->{perl_code};
-            die Lyn::CompileError->new($@ || 'Perl syntax error', file => $path, line => 1) unless $ok;
+            unless ($ok) {
+                my $err = $@ || 'Perl syntax error';
+                die Lyn::CompileError->new($err, file => $path, line => _error_line($err, $path));
+            }
         };
         if (my $err = $@) {
             if (ref($err) && $err->can('line')) {

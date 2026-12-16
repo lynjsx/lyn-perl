@@ -12,6 +12,7 @@ Auto-enabled during development, **Lyn Studio** delivers the exact same dark/lig
 - **Jobs & Queue**: Track queued, running, completed, and failed background jobs with live percentage progress
 - **Request Profiler**: Live HTTP/RPC timing log with 4xx/5xx error filtering
 - **Diagnostics**: Static `.lynp` check + per-file emitted JS bytes, runtime modules, and tree-shaken `__pe.pl` helpers
+- **UI Kit**: Add the built-in [DataTable, Pagination, VirtualList & CrudPanel](ui-kit.md) components, export any project `.lynp` file as a `.lyn-ui.json` bundle, and install a pasted bundle
 
 ## Built-In Language Server (`lynp lsp`)
 

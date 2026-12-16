@@ -17,7 +17,13 @@ The `lynp` executable ships with `lyn-perl` and runs on stock Perl 5.34+ with ze
 | `lynp queue:work [dir] [--once]` | Process durable background jobs (`--once` drains queued jobs and exits) |
 | `lynp schedule:run [dir]` | Execute all due cron tasks registered in `Lyn::Schedule` |
 | `lynp lsp` | Start the built-in stdio LSP 3.17 language server |
+| `lynp ui:list` | List the built-in UI components (DataTable, Pagination, VirtualList, CrudPanel) |
+| `lynp ui:add <Component> [dir] [--force]` | Copy a built-in component into `ui/components/` |
+| `lynp ui:export <file.lynp> [--out=F] [--name=N] [--version=V] [--author=A] [--description=D] [--tags=a,b]` | Package a component as a shareable `.lyn-ui.json` bundle (default `dist/ui/<Name>.lyn-ui.json`) |
+| `lynp ui:install <bundle.lyn-ui.json> [dir] [--force]` | Install a shared bundle into `ui/components/` after checking that it compiles |
 | `lynp version` | Print `lyn-perl` and Perl version |
+
+See [Shareable UI Kit](ui-kit.md) for the components' props and the bundle format.
 
 ## CI / GitHub Actions Integration
 

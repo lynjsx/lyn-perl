@@ -99,7 +99,7 @@ LYNP
     });
     ok($ctx->has_islands, 'Interactive Widget registered island');
     like("$html", qr/data-pe-id="i1" data-pe-comp="Widget"/, 'Island root markers emitted');
-    like("$html", qr/<!--pe:t:1-->5 \/ <!--pe:t:2-->10/, 'Reactive text slots match SSR values');
+    like("$html", qr/<!--pe:t:1-->5<!--\/pe:t:1--> \/ <!--pe:t:2-->10<!--\/pe:t:2-->/, 'Reactive text slots match SSR values, each closed so following text stays separate');
     like("$html", qr/<li>PERL<\/li>/, 'SSR rendered filtered map list');
     unlike("$html", qr/SKIP/, 'SSR excluded falsy grep item');
     my $state_html = $ctx->render_state_scripts;

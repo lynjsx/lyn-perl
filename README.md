@@ -31,6 +31,7 @@ sub Notes() {
 | Layer | Built-in Module | Highlights |
 | --- | --- | --- |
 | **UI & Islands** | `Compiler` + `BrowserRuntime` | Inline JSX in Perl 5.34+, 0 B JS when static, zero `async`/`await`, tree-shaken `__pe.pl`, HTML5 DnD, reactive `Page->*`, `z_index` |
+| **UI Kit** | `Lyn::Ui::UiKit` | Pre-built `DataTable`, `Pagination`, `VirtualList` & `CrudPanel` (`lynp ui:add`), shareable `.lyn-ui.json` bundles (`ui:export` / `ui:install`) |
 | **Config & `.env`** | `Lyn::Env` | Zero-dep `.env` loader (`Env->load`, `Env->get`, `Env->int`, `Env->bool`, `Env->require_key`) |
 | **Database & ORM** | `Lyn::Db` | Lazy `Db->register`, opt-in WAL SQLite3 + pluggable `DBI` (`$dbh`), fluent `Query`, `Model` with `live_channel`, `Migrator` |
 | **Cache & Redis** | `Lyn::Cache` | `MemoryStore`, `FileStore`, and pure-Perl `IO::Socket::INET` RESP2 `RedisStore` (`remember`, `increment`, TTL) |
@@ -54,6 +55,7 @@ sub Notes() {
 - [Pages, Layouts, Dynamic Routes & SPA Nav](docs/pages.md)
 - [Shared Context, Reactive `Page` & `z_index`](docs/context.md)
 - [Perl Functions in the Browser (`__pe.pl`)](docs/browser-stdlib.md)
+- [Shareable UI Kit: DataTable, Pagination, VirtualList & CrudPanel](docs/ui-kit.md)
 
 ### Backend & Data
 - [JSON Endpoints, Validation & Middleware](docs/endpoints.md)

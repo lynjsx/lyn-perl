@@ -47,6 +47,8 @@ my @COMPLETIONS = (
     { label => 'z_index_release', kind => 3, detail => "z_index_release('modal', \$z)",                documentation => 'Release a previously allocated stacking z-index.' },
     { label => 'validate',        kind => 3, detail => 'validate($data, { field => "required|min:2" })', documentation => 'Validate input data; dies with HTTP 422 ValidationError on failure.' },
     { label => 'raw_html',        kind => 3, detail => 'raw_html($html)',                              documentation => 'Mark trusted HTML to bypass auto-escaping.' },
+    { label => 'sort_by',         kind => 3, detail => "sort_by(\$rows, 'key', 'asc')",                documentation => 'New arrayref of hashrefs ordered by a key (numbers numerically, strings case-insensitively); same on server and browser.' },
+    { label => 'slice',           kind => 3, detail => 'slice($arrayref, $offset, $length)',           documentation => 'New arrayref with part of a list (negative offset counts from the end); same on server and browser.' },
     { label => 'route',           kind => 14, detail => "route('/api/path', methods => ['POST'])",     documentation => 'Attach an explicit HTTP route to a component or endpoint sub.' },
     { label => 'auth',            kind => 14, detail => "auth('admin')",                               documentation => 'Require authentication / ability before invoking this route or RPC.' },
     { label => 'rate_limit',      kind => 14, detail => 'rate_limit(max => 30, per => 60)',            documentation => 'Sliding-window rate limiter for server RPCs and endpoints.' },

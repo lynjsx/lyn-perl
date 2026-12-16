@@ -178,6 +178,7 @@ sub emit ($self) {
 
     # Emit pure browser helper functions (`__pe.fn.name = (...) => { ... }`) if any
     my $fn_js = '';
+    my %fn_pl;
     for my $fname (sort keys %browser_fns) {
         my $fn = $browser_fns{$fname};
         my $p2j = Lyn::Compiler::PerlToJs->new(
@@ -188,6 +189,15 @@ sub emit ($self) {
         my $params_js = join(', ', map { "\$$_->{name}" } @{ $fn->{params} });
         my $body_js   = $p2j->emit_block_body($fn->{body}, return_last => 1);
         $fn_js .= "__pe.fn.$fname = ($params_js) => { $body_js };\n";
+        $fn_pl{$_} = 1 for @{ $p2j->used_pl };
+    }
+
+    # The helpers ship with the file's interactive components, so those components need the helpers' `pl` functions
+    if (%fn_pl) {
+        for my $m (grep { $_->{interactive} } values %comp_meta) {
+            my %all = map { $_ => 1 } @{ $m->{pl} }, keys %fn_pl;
+            $m->{pl} = [ sort keys %all ];
+        }
     }
 
     return {

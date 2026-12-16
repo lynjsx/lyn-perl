@@ -3,7 +3,8 @@
  "helpers": {
   "isHash": "function isHash(r){return null!==r&&\"object\"==typeof r&&!Array.isArray(r)}",
   "toStr": "function toStr(n){return null==n?\"\":String(n)}",
-  "toNum": "function toNum(u){const N=Number(u);return Number.isNaN(N)?0:N}"
+  "toNum": "function toNum(u){const N=Number(u);return Number.isNaN(N)?0:N}",
+  "looksNum": "function looksNum(e){return\"number\"==typeof e&&Number.isFinite(e)||\"string\"==typeof e&&/^\\s*-?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?\\s*$/.test(e)}"
  },
  "functions": {
   "truthy": "truthy:l=>!1!==l&&null!=l&&\"\"!==l&&0!==l&&\"0\"!==l",
@@ -34,6 +35,8 @@
   "grep": "grep:(r,a)=>Array.isArray(r)?r.filter((r,t)=>pl.truthy(a(r,t))):[]",
   "reverse": "reverse:r=>Array.isArray(r)?r.slice().reverse():Array.from(toStr(r)).reverse().join(\"\")",
   "sort": "sort(r,t){if(!Array.isArray(r))return[];const o=r.slice();return t?o.sort(t):o.sort((r,t)=>toStr(r).localeCompare(toStr(t)))}",
+  "slice": "slice(t,r,a){if(!Array.isArray(t))return[];const e=t.length;let n=Math.trunc(toNum(r));if(n<0&&(n=Math.max(0,e+n)),null==a)return t.slice(n);const c=Math.trunc(toNum(a));return c<0?t.slice(n,Math.max(n,e+c)):t.slice(n,n+c)}",
+  "sort_by": "sort_by(o,r,t){if(!Array.isArray(o))return[];const s=toStr(r),e=\"desc\"===toStr(t).toLowerCase()?-1:1;return\"\"===s?o.slice():o.slice().sort((o,r)=>e*((o,r)=>{const t=isHash(o)?o[s]:null,e=isHash(r)?r[s]:null;if(looksNum(t)&&looksNum(e))return toNum(t)-toNum(e);const u=toStr(t).toLowerCase(),n=toStr(e).toLowerCase();return u<n?-1:u>n?1:0})(o,r))}",
   "min": "min(...n){const r=1===n.length&&Array.isArray(n[0])?n[0]:n;return r.length?Math.min(...r.map(toNum)):null}",
   "max": "max(...a){const r=1===a.length&&Array.isArray(a[0])?a[0]:a;return r.length?Math.max(...r.map(toNum)):null}",
   "sum": "sum(r,t){if(!Array.isArray(r))return 0;let e=0;for(let u=0;u<r.length;u++)e+=toNum(t?t(r[u],u):r[u]);return e}",
@@ -46,6 +49,7 @@
   "isHash": [],
   "toStr": [],
   "toNum": [],
+  "looksNum": [],
   "truthy": [],
   "str": [
    "toStr"
@@ -124,6 +128,15 @@
   ],
   "sort": [
    "toStr"
+  ],
+  "slice": [
+   "toNum"
+  ],
+  "sort_by": [
+   "isHash",
+   "toStr",
+   "toNum",
+   "looksNum"
   ],
   "min": [
    "toNum"

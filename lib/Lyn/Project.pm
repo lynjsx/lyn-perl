@@ -476,6 +476,8 @@ HTML
             $html .= "\n$scripts";
         }
     }
+    # JSX can't spell a doctype, so a layout's `<html>` document gets one here (without it browsers use quirks mode)
+    $html = "<!DOCTYPE html>\n$html" unless $html =~ /\A\s*<!doctype/i;
     return $html;
 }
 

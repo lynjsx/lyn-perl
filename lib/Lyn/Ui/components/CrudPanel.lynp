@@ -1,0 +1,142 @@
+# Shareable interactive CRUD Panel component (Create, Read, Update, Delete, Search & Pagination).
+# Use it standalone for prototyping, or wire the rows to your own server functions for persistence.
+#
+#   <CrudPanel title="Contacts"
+#              columns={[ { key => 'name', label => 'Name', required => 1 }, { key => 'email', label => 'Email' } ]}
+#              initial_rows={$contacts} per_page={10} />
+#
+#   title         Panel heading
+#   columns       Arrayref of { key => ..., label => ..., required => 0|1 }
+#   initial_rows  Arrayref of hashrefs with numeric `id` keys
+#   per_page      Rows per page
+
+# Browser-safe helper (runs in Perl for SSR and as compiled JS in the browser): rows where any column matches.
+sub _cp_filter($rows, $columns, $query = '') {
+    my $needle = lc(trim($query // ''));
+    return $rows if $needle eq '';
+    return [ grep {
+        my $row = $_;
+        scalar(grep { index(lc($row->{ $_->{key} } // ''), $needle) >= 0 } @{$columns}) > 0
+    } @{$rows} ];
+}
+
+sub CrudPanel($title = 'Records', $columns = [], $initial_rows = [], $per_page = 10) {
+    my $rows       = state($initial_rows);
+    my $next_id    = state(max(0, map { int($_->{id} // 0) } @{$initial_rows}) + 1);
+    my $search     = state('');
+    my $page       = state(1);
+    my $editing_id = state(0);
+    my $show_form  = state(0);
+    my $draft      = state({});
+    my $error      = state('');
+
+    my $size      = max(1, int($per_page));
+    my $filtered  = _cp_filter($rows, $columns, $search);
+    my $total     = scalar(@{$filtered});
+    my $last_page = $total > 0 ? int(($total + $size - 1) / $size) : 1;
+    my $cur_page  = min(max(1, $page), $last_page);
+    my $visible   = slice($filtered, ($cur_page - 1) * $size, $size);
+    my $n_columns = scalar(@{$columns}) + 1;
+
+    return (
+        <section style="font:14px/1.5 ui-sans-serif,system-ui,sans-serif;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;background:#fff;color:#0f172a">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid #e2e8f0;background:#f8fafc">
+                <strong style="font-size:16px">{$title}</strong>
+                <div style="display:flex;gap:8px;align-items:center">
+                    <input type="search"
+                           value={$search}
+                           placeholder="Search..."
+                           onInput={sub ($e) { $search = $e->target->value; $page = 1; }}
+                           style="padding:6px 10px;border:1px solid #cbd5e1;border-radius:6px;font:13px inherit" />
+                    <button onClick={sub { $editing_id = 0; $draft = {}; $error = ''; $show_form = 1; }}
+                            style="padding:7px 12px;border:none;border-radius:6px;background:#10b981;color:#fff;font-weight:600;cursor:pointer">+ New</button>
+                </div>
+            </div>
+
+            {$show_form ? (
+                <div style="padding:14px 16px;border-bottom:1px solid #e2e8f0;background:#f0fdf4">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+                        <strong>{$editing_id > 0 ? 'Edit #' . $editing_id : 'Create New'}</strong>
+                        <button onClick={sub { $show_form = 0; }} aria-label="Close" style="background:none;border:none;cursor:pointer;color:#64748b;padding:2px 6px">✕</button>
+                    </div>
+                    {length($error) ? <p style="color:#dc2626;margin:0 0 8px;font-size:13px">{$error}</p> : ''}
+                    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-bottom:12px">
+                        {map {
+                            my $col = $_;
+                            <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:#334155">
+                                <span>{$col->{label}}{$col->{required} ? ' *' : ''}</span>
+                                <input value={$draft->{ $col->{key} } // ''}
+                                       onInput={sub ($e) { $draft->{ $col->{key} } = $e->target->value; }}
+                                       style="padding:6px 8px;border:1px solid #cbd5e1;border-radius:6px;font:13px inherit;background:#fff" />
+                            </label>
+                        } @{$columns}}
+                    </div>
+                    <div style="display:flex;gap:8px">
+                        <button onClick={sub {
+                                    my $missing = [ grep { $_->{required} && trim($draft->{ $_->{key} } // '') eq '' } @{$columns} ];
+                                    if (scalar(@{$missing}) > 0) {
+                                        $error = $missing->[0]->{label} . ' is required.';
+                                        return;
+                                    }
+                                    if ($editing_id > 0) {
+                                        $rows = [ map { int($_->{id} // 0) == $editing_id ? { %{$draft}, id => $editing_id } : $_ } @{$rows} ];
+                                    } else {
+                                        $rows = [ @{$rows}, { %{$draft}, id => $next_id } ];
+                                        $next_id = $next_id + 1;
+                                    }
+                                    $show_form = 0;
+                                    $error = '';
+                                }}
+                                style="padding:7px 14px;border:none;border-radius:6px;background:#10b981;color:#fff;font-weight:600;cursor:pointer">Save</button>
+                        <button onClick={sub { $show_form = 0; }} style="padding:7px 12px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:#0f172a;cursor:pointer">Cancel</button>
+                    </div>
+                </div>
+            ) : ''}
+
+            <div style="overflow-x:auto">
+                <table style="width:100%;border-collapse:collapse;font-size:13px;color:inherit">
+                    <thead>
+                        <tr style="background:#f8fafc;border-bottom:1px solid #e2e8f0">
+                            {map {
+                                my $col = $_;
+                                <th style="padding:10px 14px;text-align:left;color:#475569">{$col->{label}}</th>
+                            } @{$columns}}
+                            <th style="padding:10px 14px;text-align:right;color:#475569">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {$total == 0
+                            ? <tr><td colspan={$n_columns} style="padding:20px;text-align:center;color:#64748b">No records yet.</td></tr>
+                            : map {
+                                my $row = $_;
+                                <tr style="border-bottom:1px solid #f1f5f9">
+                                    {map {
+                                        my $col = $_;
+                                        <td style="padding:10px 14px">{$row->{ $col->{key} } // ''}</td>
+                                    } @{$columns}}
+                                    <td style="padding:10px 14px;text-align:right;white-space:nowrap">
+                                        <button onClick={sub { $editing_id = int($row->{id} // 0); $draft = { %{$row} }; $error = ''; $show_form = 1; }}
+                                                style="padding:4px 9px;border:1px solid #cbd5e1;border-radius:5px;background:#fff;color:#0f172a;cursor:pointer;margin-right:6px">Edit</button>
+                                        <button onClick={sub {
+                                                    my $rid = int($row->{id} // 0);
+                                                    $rows = [ grep { int($_->{id} // 0) != $rid } @{$rows} ];
+                                                }}
+                                                style="padding:4px 9px;border:1px solid #fecdd3;border-radius:5px;background:#fff1f2;color:#be123c;cursor:pointer">Delete</button>
+                                    </td>
+                                </tr>
+                            } @{$visible}}
+                    </tbody>
+                </table>
+            </div>
+
+            <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 16px;border-top:1px solid #e2e8f0;background:#f8fafc;font-size:13px">
+                <span style="color:#64748b">{$total} total</span>
+                <div style="display:flex;gap:8px;align-items:center">
+                    <button disabled={$cur_page <= 1} onClick={sub { $page = max(1, $cur_page - 1); }} style="padding:4px 10px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:#0f172a;cursor:pointer">Prev</button>
+                    <span>{$cur_page} / {$last_page}</span>
+                    <button disabled={$cur_page >= $last_page} onClick={sub { $page = min($last_page, $cur_page + 1); }} style="padding:4px 10px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:#0f172a;cursor:pointer">Next</button>
+                </div>
+            </div>
+        </section>
+    );
+}

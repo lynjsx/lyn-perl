@@ -439,7 +439,9 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
         if ($is_react) {
             my $tid = ++$plan->{text_seq};
             push @{ $plan->{texts} }, { slot => $tid, code => $code };
-            return "raw_html(" . _perl_sq("<!--pe:t:$tid-->") . " . _lyn_render_child(scalar(" . $self->_do_block($code, $src_line) . ")))";
+            # The closing marker keeps the slot its own text node: static text after it would otherwise merge into it
+            # and be overwritten by the first browser update
+            return "raw_html(" . _perl_sq("<!--pe:t:$tid-->") . " . _lyn_render_child(scalar(" . $self->_do_block($code, $src_line) . ")) . " . _perl_sq("<!--/pe:t:$tid-->") . ")";
         }
 
         return "_lyn_render_child(scalar(" . $self->_do_block($code, $src_line) . "))";

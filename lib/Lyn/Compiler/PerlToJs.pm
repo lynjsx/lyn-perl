@@ -26,9 +26,12 @@ sub _decode_entities ($s) {
 
 my %PL_FUNCS = map { $_ => $_ } qw(
     uc lc ucfirst lcfirst trim chomp length substr index rindex join split sprintf
-    int abs scalar keys values exists reverse sort min max sum defined ref
+    int abs scalar keys values exists reverse sort sort_by slice min max sum defined ref
     z_index z_index_next z_index_release
 );
+
+# Assignable target: `$name` plus any `->{...}`, `->[...]`, `->prop` chain
+my $ASSIGN_LHS_RE = qr/\$[A-Za-z_][A-Za-z0-9_]*(?:->(?:(\{(?:[^{}]++|(?-1))*\})|\[[^\[\]]*\]|[A-Za-z_][A-Za-z0-9_]*))*/;
 
 sub new ($class, %opts) {
     return bless {
@@ -133,10 +136,6 @@ sub emit_stmt ($self, $st, %opts) {
     $st =~ s/^\s+|\s+$//g;
     $st =~ s/;\z//;
 
-    # `return expr`
-    if ($st =~ /\Areturn(?:\s+(.+))?\z/s) {
-        return defined($1) ? 'return ' . $self->emit_expr($1) . ';' : 'return;';
-    }
 
     # `push @{$arr}, $val` or `push @$arr, $val` -> reactive spread assignment
     if ($st =~ /\Apush\s+(?:\@\{([^}]+)\}|\@(\$[A-Za-z_][A-Za-z0-9_]*))\s*,\s*(.+)\z/s) {
@@ -163,12 +162,27 @@ sub emit_stmt ($self, $st, %opts) {
         return "if ($c_js) { " . $self->emit_stmt($inner, as_return => $as_return) . ' }';
     }
 
+    # `return expr` (after the statement-modifier check, so `return $x if $cond` becomes a guarded return)
+    if ($st =~ /\Areturn(?:\s+(.+))?\z/s) {
+        return defined($1) ? 'return ' . $self->emit_expr($1) . ';' : 'return;';
+    }
+
     # `my $x = expr`
     if ($st =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)\z/s) {
         my ($vn, $val) = ($1, $2);
         $self->{locals}{$vn} = 1;
         my $js_v = $self->emit_expr($val);
         return $as_return ? "let \$$vn = $js_v; return \$$vn;" : "let \$$vn = $js_v;";
+    }
+
+    # Assignment `$x = expr` / `$h->{k} .= expr`: Perl's `=` binds looser than `?:`, so emit the right-hand side
+    # as its own expression (otherwise `$x = $c ? 1 : 2` would compile as `($x = $c) ? 1 : 2`)
+    if ($st =~ /\A(?<lhs>$ASSIGN_LHS_RE)\s*(?<op>=|\.=|\+=|-=|\*=|\/=|\/\/=|\|\|=)(?![=~>])\s*(?<rhs>.+)\z/s) {
+        my ($lhs, $op, $rhs) = @+{qw(lhs op rhs)};
+        my $lhs_js = $self->_transpile_tokens("$lhs $op");
+        $lhs_js =~ s/\s+\z//;
+        my $expr = $lhs_js . ' ' . $self->emit_expr($rhs);
+        return $as_return ? "return ($expr);" : "$expr;";
     }
 
     my $expr = $self->emit_expr($st);
@@ -456,6 +470,11 @@ sub _transpile_tokens ($self, $code) {
                 my $inner = substr($code, $i + 1, $bend - $i - 1);
                 my @pairs;
                 for my $item (Lyn::Compiler::Analyzer::_split_args($inner)) {
+                    # `%{$h}` / `%$h` inside a hash literal flattens it: `{ %{$row}, id => 7 }` copies and extends
+                    if ($item =~ /\A\s*%(?:\{(.+)\}|(\$[A-Za-z_][A-Za-z0-9_]*))\s*\z/s) {
+                        push @pairs, '...(' . $self->emit_expr($1 // $2) . ' ?? {})';
+                        next;
+                    }
                     if ($item =~ /\A(.+?)\s*=>\s*(.+)\z/s) {
                         my ($k, $v) = ($1, $2);
                         $k =~ s/^\s+|\s+$//g;
@@ -473,10 +492,17 @@ sub _transpile_tokens ($self, $code) {
         if (substr($code, $i, 1) eq '[') {
             my ($inner, $end_b) = _read_brackets($code, $i);
             my @raw_elems = Lyn::Compiler::Analyzer::_split_args($inner);
-            if (@raw_elems == 1 && $raw_elems[0] =~ /\A(?:map|grep)\s*\{|\A(?:sort|reverse|keys|values|split)\s*\(|\A\@[\{\$]/) {
+            if (@raw_elems == 1 && $raw_elems[0] =~ /\A\s*\@(?:\{(.+)\}|(\$[A-Za-z_][A-Za-z0-9_]*))\s*\z/s) {
+                $out .= '[...(' . $self->emit_expr($1 // $2) . ' ?? [])]';
+            } elsif (@raw_elems == 1 && $raw_elems[0] =~ /\A(?:map|grep)\s*\{|\A(?:sort|reverse|keys|values|split)\s*\(|\A\@[\{\$]/) {
                 $out .= $self->emit_expr($raw_elems[0]);
             } else {
-                my @elems = map { $self->emit_expr($_) } @raw_elems;
+                # `@{$list}` / `@$list` among other elements flattens it: `[ @{$rows}, $new ]` copies and appends
+                my @elems = map {
+                    /\A\s*\@(?:\{(.+)\}|(\$[A-Za-z_][A-Za-z0-9_]*))\s*\z/s
+                        ? '...(' . $self->emit_expr($1 // $2) . ' ?? [])'
+                        : $self->emit_expr($_)
+                } @raw_elems;
                 $out .= '[' . join(', ', @elems) . ']';
             }
             $i = $end_b;

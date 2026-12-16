@@ -16,9 +16,11 @@ Auto-enabled during development, **Lyn Studio** delivers the exact same dark/lig
 ## Built-In Language Server (`lynp lsp`)
 
 Zero-dependency stdio **LSP 3.17** server for Neovim, Helix, Emacs, and VS Code:
-- Live `.lynp` diagnostics on `didOpen` / `didChange`
+- Live `.lynp` diagnostics on `didOpen` / `didChange`: JSX and structure errors, plus Perl syntax errors, `strict` errors and compile-time warnings on the exact `.lynp` line
 - Document outline (`documentSymbol`) distinguishing Static (0 B JS) vs Interactive Islands, Endpoints, and Server RPCs
 - Completions and Markdown hover docs for `state`, `context`, `live`, `call`, `Page->*`, `navigate`, `live_notify`, `z_index*`, `validate`, `route`, `auth`, and `rate_limit`
+
+The Perl check compiles the file in a short-lived child `perl`, so `use` statements and `BEGIN` blocks run, as with `perl -c`. Top-level statements are not executed. The child sees the server's `@INC` plus the app's `lib/` and `local/lib/perl5/`, found by walking up to the folder that holds `lyn.json` or `ui/`. A module it can't find is reported as a warning, because the editor's `@INC` may differ from production. A check that takes longer than 5 seconds is abandoned. `Lyn::Lsp::Server->new(perl_check => 0)` turns the Perl check off, and `perl_timeout => $seconds` changes the limit.
 
 ## Error Locations
 
@@ -28,7 +30,7 @@ Errors from your `.lynp` code name the `.lynp` file and source line, the same as
 db connect failed at ui/pages/index.lynp line 12.
 ```
 
-Runtime errors, warnings, `caller` and `lynp check` all report lines this way, including code inside or after multi-line JSX. In dev the message is shown in the browser or RPC response. In production the client gets `Internal server error` and the full message, with its location, goes to STDERR as `[lyn] internal error: ...`.
+Runtime errors, warnings, `caller`, `lynp check` and the LSP all report lines this way, including code inside or after multi-line JSX. In dev the message is shown in the browser or RPC response. In production the client gets `Internal server error` and the full message, with its location, goes to STDERR as `[lyn] internal error: ...`.
 
 ## Testing with `Lyn::Testing::AppTester`
 

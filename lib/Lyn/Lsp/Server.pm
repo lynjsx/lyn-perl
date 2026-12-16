@@ -6,8 +6,30 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 
 use JSON::PP qw(encode_json decode_json);
+use File::Spec;
+use File::Basename qw(dirname);
+use IPC::Open3 qw(open3);
+use Symbol qw(gensym);
+use Encode qw(encode_utf8);
 use Lyn;
 use Lyn::Compiler::Analyzer;
+use Lyn::Compiler::FileCompiler;
+
+# Compile-only checker run in a child perl: reads generated Perl on STDIN, compiles it without running
+# its top-level statements (`return 1;` executes first) and prints errors + compile-time warnings as JSON.
+my $PERL_CHECK_DRIVER = <<'DRIVER';
+use strict; use warnings; use JSON::PP ();
+binmode STDIN, ':raw';
+my $code = do { local $/; <STDIN> };
+close STDIN;    # otherwise Perl appends ", <STDIN> line 1." to every message
+utf8::decode($code);
+open STDERR, '>', File::Spec->devnull if eval { require File::Spec; 1 };
+my @warn;
+local $SIG{__WARN__} = sub { push @warn, "$_[0]" };
+my $ok = eval "return 1;\n" . $code;
+my $err = $ok ? '' : ($@ // 'compile failed');
+print STDOUT "LYNCHECK:" . JSON::PP->new->canonical->encode({ error => "$err", warnings => \@warn }) . "\n";
+DRIVER
 
 my @COMPLETIONS = (
     { label => 'state',           kind => 3, detail => 'my $x = state($init)',                         documentation => 'Reactive client-side state persisted across re-renders.' },
@@ -38,6 +60,9 @@ sub new ($class, %opts) {
         out       => $opts{out} // \*STDOUT,
         documents => {},
         shutdown  => 0,
+        # Perl syntax diagnostics compile the file in a child perl (runs `use`/BEGIN, like `perl -c`)
+        perl_check   => $opts{perl_check} // 1,
+        perl_timeout => $opts{perl_timeout} // 5,
     }, $class;
 }
 
@@ -183,10 +208,13 @@ sub handle_message ($self, $msg) {
 
 sub _diagnostics_notification ($self, $uri, $text) {
     my @diags;
-    eval {
+    my $parsed = eval {
         Lyn::Compiler::Analyzer->new($text, file => $uri)->analyze;
+        1;
     };
-    if (my $err = $@) {
+    if ($parsed && $self->{perl_check}) {
+        push @diags, $self->_perl_diagnostics($uri, $text);
+    } elsif (my $err = $@) {
         my $l = (ref($err) && $err->can('line') ? ($err->line || 1) : 1) - 1;
         my $c = (ref($err) && $err->can('col')  ? ($err->col  || 1) : 1) - 1;
         my $m = ref($err) && $err->can('message') ? $err->message : "$err";
@@ -202,6 +230,127 @@ sub _diagnostics_notification ($self, $uri, $text) {
         method  => 'textDocument/publishDiagnostics',
         params  => { uri => $uri, diagnostics => \@diags },
     };
+}
+
+# --- Perl syntax diagnostics ---------------------------------------------------------------------------
+# The generated Perl carries `#line N "<file>"` directives (see PerlEmitter), so the compiler's messages
+# already name .lynp lines; we only parse them out of the child's report.
+
+sub _perl_diagnostics ($self, $uri, $text) {
+    my $path  = _uri_to_path($uri);
+    my $label = defined($path) ? $path : $uri;
+    $label =~ s/["\r\n]/_/g;    # matches the sanitizing in PerlEmitter::_line_dir
+
+    my $compiled = eval { Lyn::Compiler::FileCompiler->compile_source($text, file => $label) };
+    return () unless $compiled;
+
+    my $report = $self->_run_perl_check($compiled->{perl_code}, $path);
+    return () unless $report;
+    my @src_lines = split /\n/, $text, -1;
+
+    my @out;
+    my %seen;
+    my $add = sub ($severity, $line, $msg) {
+        $line = 1 if $line < 1;
+        $line = scalar(@src_lines) if @src_lines && $line > @src_lines;
+        $msg =~ s/\s*\(\@INC contains: .*?\)(?=\s*\z)//s;    # the full @INC dump is noise in an editor
+        $msg =~ s/\s+\z//;
+        return if $seen{"$line\0$msg"}++;
+        my $l = $line - 1;
+        my $len = length($src_lines[$l] // '');
+        push @out, {
+            range    => { start => { line => $l, character => 0 }, end => { line => $l, character => $len } },
+            severity => $severity,
+            source   => 'perl',
+            message  => $msg,
+        };
+    };
+
+    if (length($report->{error} // '')) {
+        my @found = _parse_perl_messages($report->{error}, $label);
+        # "Can't locate Foo.pm" depends on the editor's @INC rather than the code, so it is a warning
+        $add->(($_->{msg} =~ /\ACan't locate \S+ in \@INC/ ? 2 : 1), $_->{line}, $_->{msg}) for @found;
+        if (!@found) {
+            (my $msg = $report->{error}) =~ s/\s+\z//;
+            $add->(1, 1, $msg);
+        }
+    }
+    for my $w (@{ $report->{warnings} // [] }) {
+        $add->(2, $_->{line}, $_->{msg}) for _parse_perl_messages($w, $label);
+    }
+    return @out;
+}
+
+# Split a Perl error/warning dump into { line, msg } entries that point into $label
+sub _parse_perl_messages ($text, $label) {
+    my @msgs;
+    for my $ln (split /\n/, $text) {
+        if ($ln =~ /\A(.*?) at \Q$label\E line (\d+)(.*)\z/) {
+            my ($head, $line, $tail) = ($1, $2, $3);
+            next if $head =~ /\A(?:BEGIN not safe after errors|BEGIN failed)--compilation aborted\z/;
+            $tail =~ s/\A\.\z//;
+            $tail =~ s/\A,\s*/ /;    # "syntax error at F line 3, near "x"" -> "syntax error near "x""
+            push @msgs, { line => $line, msg => $head . $tail };
+        } elsif (@msgs && $ln =~ /\S/ && $ln !~ /\A\S.* (?:had compilation errors|has too many errors)\.\z/) {
+            $msgs[-1]{msg} .= "\n$ln";    # continuation, e.g. a multi-line `near "..."`
+        }
+    }
+    return @msgs;
+}
+
+sub _run_perl_check ($self, $code, $path) {
+    my @inc = grep { !ref($_) && length($_) } @INC;
+    if (defined $path) {
+        # Let the file's own app modules resolve: <app>/lib and <app>/local/lib/perl5 (Carton)
+        my $root = _app_root(dirname($path));
+        if (defined $root) {
+            for my $d (File::Spec->catdir($root, 'local', 'lib', 'perl5'), File::Spec->catdir($root, 'lib')) {
+                unshift @inc, $d if -d $d;
+            }
+        }
+    }
+    my ($in, $out);
+    my $pid = eval { open3($in, $out, undef, $^X, (map { "-I$_" } @inc), '-e', $PERL_CHECK_DRIVER) };
+    return undef unless $pid;
+    binmode($in, ':raw');
+    my $buf = '';
+    my $ok = eval {
+        local $SIG{ALRM} = sub { die "timeout\n" };
+        local $SIG{PIPE} = 'IGNORE';
+        alarm($self->{perl_timeout});
+        print {$in} encode_utf8($code);
+        close $in;
+        local $/;
+        $buf = <$out> // '';
+        alarm(0);
+        1;
+    };
+    alarm(0);
+    kill('KILL', $pid) unless $ok;
+    close $out;
+    waitpid($pid, 0);
+    return undef unless $ok;
+    my ($json) = $buf =~ /^LYNCHECK:(.*)$/m or return undef;
+    return eval { decode_json($json) };
+}
+
+sub _uri_to_path ($uri) {
+    return undef unless defined($uri) && $uri =~ m{\Afile://(?:localhost)?(/.*)\z}i;
+    my $p = $1;
+    $p =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/ge;
+    $p =~ s{\A/([A-Za-z]:)}{$1};    # file:///C:/... on Windows
+    return $p;
+}
+
+# Nearest ancestor holding lyn.json or a ui/ directory
+sub _app_root ($dir) {
+    for (1 .. 12) {
+        return $dir if -f File::Spec->catfile($dir, 'lyn.json') || -d File::Spec->catdir($dir, 'ui');
+        my $up = dirname($dir);
+        last if $up eq $dir;
+        $dir = $up;
+    }
+    return undef;
 }
 
 sub _word_at ($line, $col) {

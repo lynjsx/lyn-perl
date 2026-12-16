@@ -146,4 +146,82 @@ is($diag->{line}, 10, 'syntax error diagnostic points at the .lynp line');
 like($diag->{message}, qr/line 10\b/, 'diagnostic message names the .lynp line');
 unlike($diag->{message}, qr/\(eval \d+\)/, 'diagnostic message has no (eval N) location');
 
+# --- LSP: Perl syntax diagnostics -----------------------------------------------------------------------
+{
+    require Lyn::Lsp::Server;
+    require Time::HiRes;
+    my $lsp = Lyn::Lsp::Server->new;
+    my $open = sub ($uri, $text, $srv = $lsp) {
+        my $r = $srv->handle_message({ jsonrpc => '2.0', method => 'textDocument/didOpen',
+                                      params => { textDocument => { uri => $uri, text => $text } } });
+        return $r->[0]{params}{diagnostics};
+    };
+
+    my $app_dir = tempdir(CLEANUP => 1);
+    make_path("$app_dir/ui/pages", "$app_dir/lib/My");
+    write_file("$app_dir/lib/My/Helper.pm", "package My::Helper; sub hi { 'hi' } 1;\n");
+    my $file = "$app_dir/ui/pages/index.lynp";
+    my $text = <<'LYNP';
+use My::Helper;
+
+sub label() {
+    my @a = (1, 2);
+    my $x = @a[0];
+    return "h\x{e9}llo $x";
+}
+
+sub Home() {
+    my $t = label();
+    return (
+        <div title={$t}>
+            <p>{$t}</p>
+        </div>
+    );
+}
+
+sub broken($a) {
+    my $y = $a + ;
+    return $y;
+}
+LYNP
+    my $d = $open->("file://$file", $text);
+    my %by_line = map { ($_->{range}{start}{line} + 1) => $_ } @$d;
+    ok($by_line{19} && $by_line{19}{severity} == 1, 'LSP: Perl syntax error reported as an error');
+    like($by_line{19}{message} // '', qr/\Asyntax error\b/, 'LSP: syntax error message');
+    unlike(join("\n", map { $_->{message} } @$d), qr/ at \S+ line \d|\(eval \d+\)|<STDIN>/, 'LSP: messages carry no file/eval/STDIN location noise');
+    ok($by_line{20} && $by_line{20}{message} =~ /Global symbol "\$y"/, 'LSP: strict error on the following line');
+    ok($by_line{5} && $by_line{5}{severity} == 2, 'LSP: compile-time warning reported as a warning');
+    is($by_line{5}{range}{end}{character}, length('    my $x = @a[0];'), 'LSP: range spans the source line');
+    ok(!grep({ $_->{message} =~ /My::Helper|My\/Helper/ } @$d), "LSP: the app's lib/ is on \@INC");
+    is($by_line{1}, undef, 'LSP: no diagnostic for the resolvable use line');
+
+    is_deeply($open->("file://$file", <<'LYNP'), [], 'LSP: a clean file has no diagnostics');
+sub Home() {
+    my $n = state(0);
+    return (<button onClick={sub { $n++ }}>{$n}</button>);
+}
+LYNP
+
+    my $missing = $open->("file://$app_dir/ui/pages/m.lynp", "use No::Such::Lyn::Module;\nsub M() { return (<p>x</p>); }\n");
+    is(scalar(@$missing), 1, 'LSP: one diagnostic for a missing module');
+    is($missing->[0]{severity}, 2, 'LSP: a missing module is a warning (editor @INC may differ)');
+    unlike($missing->[0]{message}, qr/\@INC contains/, 'LSP: @INC dump trimmed');
+
+    my $untitled = $open->('untitled:Untitled-1', "sub f() {\n    my \$q = (1 + ;\n}\n");
+    ok((grep { $_->{range}{start}{line} == 1 && $_->{severity} == 1 } @$untitled), 'LSP: unsaved buffers are checked too');
+
+    # Top-level code is compiled, never run; a hanging BEGIN is cut off by the timeout
+    my $marker = "$app_dir/ran";
+    $open->("file://$app_dir/ui/pages/r.lynp", "open my \$fh, '>', '$marker';\nsub R() { return (<p>x</p>); }\n");
+    ok(!-e $marker, 'LSP: top-level statements are not executed');
+    my $slow = Lyn::Lsp::Server->new(perl_timeout => 1);
+    my $t0 = Time::HiRes::time();
+    my $hang = $open->("file://$app_dir/ui/pages/h.lynp", "BEGIN { sleep 30 }\nsub H() { return (<p>x</p>); }\n", $slow);
+    ok(Time::HiRes::time() - $t0 < 5, 'LSP: a hanging compile is killed after the timeout');
+    is_deeply($hang, [], 'LSP: no diagnostics when the check times out');
+
+    my $off = Lyn::Lsp::Server->new(perl_check => 0);
+    is_deeply($open->("file://$file", $text, $off), [], 'LSP: perl_check => 0 disables Perl diagnostics');
+}
+
 done_testing;

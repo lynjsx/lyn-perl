@@ -189,7 +189,12 @@ LYNP
     ok($by_line{19} && $by_line{19}{severity} == 1, 'LSP: Perl syntax error reported as an error');
     like($by_line{19}{message} // '', qr/\Asyntax error\b/, 'LSP: syntax error message');
     unlike(join("\n", map { $_->{message} } @$d), qr/ at \S+ line \d|\(eval \d+\)|<STDIN>/, 'LSP: messages carry no file/eval/STDIN location noise');
-    ok($by_line{20} && $by_line{20}{message} =~ /Global symbol "\$y"/, 'LSP: strict error on the following line');
+    if ($] < 5.038) {
+        ok($by_line{20} && $by_line{20}{message} =~ /Global symbol "\$y"/, 'LSP: strict error on the following line');
+    } else {
+        # Perl 5.38+ stops compiling at the first syntax error, so the follow-on strict error isn't reported
+        ok(!$by_line{20}, 'LSP: no follow-on error after the syntax error (Perl 5.38+ stops at it)');
+    }
     ok($by_line{5} && $by_line{5}{severity} == 2, 'LSP: compile-time warning reported as a warning');
     is($by_line{5}{range}{end}{character}, length('    my $x = @a[0];'), 'LSP: range spans the source line');
     ok(!grep({ $_->{message} =~ /My::Helper|My\/Helper/ } @$d), "LSP: the app's lib/ is on \@INC");

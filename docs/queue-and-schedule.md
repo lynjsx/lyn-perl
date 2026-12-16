@@ -71,6 +71,8 @@ Lyn::Schedule->weekly('sunday_backup', sub { dispatch_job('backup_db') }, day =>
 Lyn::Schedule->cron('every_10m', '*/10 * * * *', sub { Lyn::Events->emit('metrics.flush') });
 ```
 
+Expressions are read in the local time zone (`TZ`). Daylight-saving changes follow Vixie cron: a fixed-time task (`30 1 * * *`) runs once when the clocks go back, and in the first minute after the change when its time is skipped going forward (`30 2 * * *` runs at 03:00); tasks whose minute or hour starts with `*` follow the real clock.
+
 Invoke every minute from system cron:
 
 ```cron

@@ -1,0 +1,49 @@
+name: tests
+
+# Every push and pull request: the test suite on the oldest Perl Makefile.PL and cpanfile allow (5.34), one in
+# between and the newest. The suite uses the sqlite3 command-line tool (Lyn::Db's zero-dependency driver) and
+# runs the browser runtime's tests in Node; DBI and DBD::SQLite are installed so the transaction tests also run
+# against a real driver (they are skipped without it).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Perl ${{ matrix.perl }}
+    strategy:
+      fail-fast: false
+      matrix:
+        perl: ['5.34', '5.38', '5.44']
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: ${{ matrix.perl }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: sqlite3 command-line tool
+        run: |
+          if ! command -v sqlite3 >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y sqlite3
+          fi
+          sqlite3 -version
+      - name: Dependencies
+        run: |
+          cpanm --notest --installdeps .
+          cpanm --notest DBI DBD::SQLite
+      - name: Tests
+        run: prove -l t

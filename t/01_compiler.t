@@ -127,4 +127,30 @@ LYNP
     like($err->message, qr/Mismatched closing tag/, 'Clear mismatch diagnostic');
 }
 
+# 5. Multi-parameter local handler sub preserves all parameters in JS emission
+{
+    my $src = <<'LYNP';
+sub MultiParamCard() {
+    my $emp  = state(0);
+    my $dept = state(1);
+    my $day  = state(0);
+    my $open_modal = sub ($emp_id, $dept_id, $day_idx) {
+        $emp  = $emp_id;
+        $dept = $dept_id;
+        $day  = $day_idx;
+    };
+    return (
+        <div>
+            <button type="button" onClick={sub { $open_modal->(7, 3, 2); }}>Add</button>
+            <span>{$emp}:{$dept}:{$day}</span>
+        </div>
+    );
+}
+LYNP
+    my $cf = Lyn::Compiler::FileCompiler->compile_source($src, file => 'multi_param.lynp');
+    my $js = $cf->{js_components}{MultiParamCard};
+    like($js, qr/\(s, p, \$emp_id, \$dept_id, \$day_idx\) =>/, 'All 3 local handler parameters preserved in JS');
+    like($js, qr/\(s, p, 7, 3, 2\)/, 'All 3 arguments forwarded to local handler');
+}
+
 done_testing;

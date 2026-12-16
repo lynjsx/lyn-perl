@@ -77,19 +77,26 @@ sub emit_handler ($self, $raw_code, $default_param = 'e') {
         }
     }
 
-    my ($p_name, $body_raw) = ($default_param, $code);
+    my (@params, $body_raw) = ((), $code);
     if ($code =~ /\Asub\s*(?:\(([^)]*)\))?\s*\{(.*)\}\s*\z/s) {
         my ($sig, $inner) = ($1 // '', $2);
-        if ($sig =~ /\$([A-Za-z_][A-Za-z0-9_]*)/) {
-            $p_name = "\$$1";
-        }
+        @params = ($sig =~ /\$([A-Za-z_][A-Za-z0-9_]*)/g);
         $body_raw = $inner;
     }
 
     my %saved_locals = %{ $self->{locals} };
-    my $bare_p = $p_name;
-    $bare_p =~ s/^\$//;
-    $self->{locals}{$bare_p} = 1;
+    my $param_list;
+    if (@params) {
+        for my $pn (@params) {
+            $self->{locals}{$pn} = 1;
+        }
+        $param_list = join(', ', map { "\$$_" } @params);
+    } else {
+        my $bare_p = $default_param;
+        $bare_p =~ s/^\$//;
+        $self->{locals}{$bare_p} = 1;
+        $param_list = $default_param;
+    }
 
     my $body_js = $self->emit_block_body($body_raw, return_last => ($default_param eq 'el' ? 1 : 0));
     $self->{locals} = \%saved_locals;
@@ -98,7 +105,7 @@ sub emit_handler ($self, $raw_code, $default_param = 'e') {
     $self->{needs_async} = $prev_async || $was_async;
     my $prefix = $was_async ? 'async ' : '';
     return {
-        code  => "${prefix}(s, p, $p_name) => { $body_js }",
+        code  => "${prefix}(s, p, $param_list) => { $body_js }",
         async => $was_async,
     };
 }

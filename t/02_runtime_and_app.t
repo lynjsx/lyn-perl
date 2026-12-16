@@ -56,18 +56,26 @@ $t->rpc('delete_task', [ $new_task->{id} ])->assert_ok;
 my $after_del = $t->json_body->{result};
 ok(!(grep { $_->{id} eq $new_task->{id} } @$after_del), 'delete_task RPC removed task');
 
-# 5. Live Hub: ETag 304 + SSE stream
-my $live_res = $t->get('/_lyn/live?channels=tasks&cursor=0')->assert_ok;
+# 5. Live Hub: signed SSR grants, ETag 304 + SSE stream
+$t->get('/_lyn/live?channels=tasks&cursor=0')->assert_status(403);
+$t->get('/')->assert_ok;
+my ($state_json) = $t->body =~ m{<script type="application/json" data-pe-state="[^"]+">(.*?)</script>}s;
+my $grant;
+for my $spec (values %{ decode_json($state_json)->{live} // {} }) {
+    $grant = $spec->{grant} if grep { $_ eq 'tasks' } @{ $spec->{channels} // [] };
+}
+ok($grant, 'SSR embeds a signed live grant for the tasks channel');
+my $live_res = $t->get("/_lyn/live?channels=tasks&grants=$grant&cursor=0")->assert_ok;
 my $live_json = $t->json_body;
 ok($live_json->{cursor} >= 1, 'Live hub cursor incremented after mutations');
 ok(@{ $live_json->{events} } >= 1, 'Live hub returned task mutation events');
 
 my $etag = $live_res->header('ETag');
 ok($etag, 'Live endpoint sets ETag');
-$t->get("/_lyn/live?channels=tasks&cursor=$live_json->{cursor}", headers => { 'If-None-Match' => $etag })
+$t->get("/_lyn/live?channels=tasks&grants=$grant&cursor=$live_json->{cursor}", headers => { 'If-None-Match' => $etag })
   ->assert_status(304);
 
-my $sse = $t->get('/_lyn/live?channels=tasks&cursor=0&stream=1')->assert_ok;
+my $sse = $t->get("/_lyn/live?channels=tasks&grants=$grant&cursor=0&stream=1")->assert_ok;
 like($sse->header('Content-Type'), qr{text/event-stream}, 'SSE returns text/event-stream');
 like($sse->body, qr/^event: batch\ndata: \{/m, 'SSE payload formatted cleanly');
 
@@ -96,7 +104,8 @@ $t->get('/_lyn/studio/api/overview')->assert_ok->assert_json_path('framework', '
 $t->get('/_lyn/studio/api/routes')->assert_ok->assert_see('move_task');
 $t->get('/_lyn/studio/api/diagnostics')->assert_ok->assert_json_path('ok', 1);
 $t->get('/_lyn/studio/api/profiler')->assert_ok->assert_see('/api/upload');
-$t->post_json('/_lyn/studio/api/live/notify', { channel => 'tasks', payload => { test => 1 } })->assert_ok;
+$t->post_json('/_lyn/studio/api/live/notify', { channel => 'tasks', payload => { test => 1 } })->assert_status(403);
+$t->post_json('/_lyn/studio/api/live/notify', { channel => 'tasks', payload => { test => 1 } }, headers => { 'X-Lyn-Studio' => '1' })->assert_ok;
 
 # 8. Auth, rate_limit, dynamic route [id].lynp, and custom not_found.lynp in temp app
 {

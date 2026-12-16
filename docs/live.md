@@ -43,8 +43,19 @@ live_notify("project:$project_id", { action => 'moved' });
 
 ## Channel Authorization
 
-Restrict allowed channels in `bootstrap.pl`:
+Channels are **deny-by-default**. `/_lyn/live` serves a channel only when one of these holds (first match wins):
 
-```perl
-Lyn::Runtime::LiveHub->global->allow('orders', 'tasks', 'project:*', 'job:*', 'jobs');
-```
+1. **An `authorize()` callback** approves it for the current user:
+   ```perl
+   Lyn::Runtime::LiveHub->global->authorize('project:*', sub ($user, $channel, $req) {
+       my ($id) = $channel =~ /\Aproject:(\d+)\z/;
+       return $user && Project->find($id) && Project->find($id)->{owner_id} == $user->{id};
+   });
+   ```
+2. **A signed grant** covers it. When a page renders `live('orders', …)`, the server signs exactly that channel list (with `LYN_APP_SECRET`) into the island state, and `live.js` sends it back on every poll. Anything a user could render, they can follow, and nothing else. You don't have to configure this.
+3. **It is public**, through `allow()`. Use this for channels anyone may read, including clients that poll `/_lyn/live` by hand:
+   ```perl
+   Lyn::Runtime::LiveHub->global->allow('news', 'status:*');
+   ```
+
+`->allow_all(1)` restores the old open behavior. Use it only for fully public data. A poll that names no channel returns no events.

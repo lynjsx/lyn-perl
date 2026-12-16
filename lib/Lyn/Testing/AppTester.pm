@@ -61,11 +61,12 @@ sub post_json ($self, $path, $data = {}, %opts) {
 }
 
 sub rpc ($self, $fn, $args = [], %opts) {
+    my $extra = delete($opts{headers}) // {};
     return $self->post_json(
         $self->{app}->config->rpc_path,
         { fn => $fn, args => $args },
-        headers => { 'X-Lyn-Rpc' => '1', %{ $opts{headers} // {} } },
         %opts,
+        headers => { 'X-Lyn-Rpc' => '1', %$extra },
     );
 }
 

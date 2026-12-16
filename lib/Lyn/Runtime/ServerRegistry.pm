@@ -5,12 +5,19 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 
+use Scalar::Util qw(blessed reftype);
 use Lyn::Errors;
+
+use constant {
+    MAX_RATE_KEYS  => 50_000,   # hard cap on tracked (fn, ip) buckets
+    SWEEP_INTERVAL => 60,       # seconds between stale-bucket sweeps
+};
 
 sub new ($class) {
     return bless {
         fns         => {},
         rate_counts => {},
+        last_sweep  => time(),
         auth_check  => undef,
     }, $class;
 }
@@ -20,7 +27,13 @@ sub set_auth_check ($self, $cb) {
     return $self;
 }
 
+# Subs whose names start with `_` are private helpers and are never callable over RPC.
+sub is_private_name ($class_or_self, $name) {
+    return (!defined($name) || !length($name) || $name =~ /\A_/) ? 1 : 0;
+}
+
 sub register ($self, $name, $code, %meta) {
+    return $self if $self->is_private_name($name);
     $self->{fns}{$name} = {
         name       => $name,
         code       => $code,
@@ -37,37 +50,85 @@ sub has ($self, $name) { exists $self->{fns}{$name} ? 1 : 0 }
 sub get ($self, $name) { $self->{fns}{$name} }
 sub all ($self)        { [ sort { $a->{name} cmp $b->{name} } values %{ $self->{fns} } ] }
 
+# Default ability check when no `set_auth_check` callback is installed. Fails closed: a named ability must
+# be granted explicitly by the user record (`role`, `roles`, `abilities`, `permissions`, or `->has_ability`).
+sub _user_has_ability ($user, $ability) {
+    return 0 unless defined $user;
+    if (blessed($user) && $user->can('has_ability')) {
+        return $user->has_ability($ability) ? 1 : 0;
+    }
+    return 0 unless (reftype($user) // '') eq 'HASH';
+    return 1 if defined($user->{role}) && !ref($user->{role}) && $user->{role} eq $ability;
+    for my $k (qw(roles abilities permissions)) {
+        my $list = $user->{$k};
+        next unless ref($list) eq 'ARRAY';
+        return 1 if grep { defined($_) && !ref($_) && $_ eq $ability } @$list;
+    }
+    return 0;
+}
+
+# Shared guard for RPCs, HTTP endpoints and pages. `$auth` is the parsed `auth(...)` annotation
+# (`{ ability => 'admin' }` or `{ ability => undef }`). Dies with a Lyn::HttpError (401/403) on failure.
+sub authorize ($self, $auth, $user, $req = undef) {
+    return 1 unless defined $auth;
+    my $ability = ref($auth) eq 'HASH' ? $auth->{ability} : undef;
+    $ability = undef if defined($ability) && ($ability eq '' || $ability eq 'authenticated');
+
+    if (ref($self->{auth_check}) eq 'CODE') {
+        my $ok = $self->{auth_check}->($user, $ability, $req);
+        die Lyn::HttpError->new(defined($user) ? 'Forbidden' : 'Authentication required', status => defined($user) ? 403 : 401)
+            unless $ok;
+        return 1;
+    }
+    die Lyn::HttpError->new('Authentication required', status => 401) unless defined $user;
+    if (defined $ability) {
+        die Lyn::HttpError->new('Forbidden', status => 403) unless _user_has_ability($user, $ability);
+    }
+    return 1;
+}
+
+# Sliding-window limiter keyed by (name, client ip). Dies with 429 when the window is full.
+sub throttle ($self, $name, $rate, $ip = undef) {
+    return 1 unless defined $rate;
+    my $max = $rate->{max} // 60;
+    my $per = $rate->{per} // 60;
+    my $now = time();
+    $self->_sweep($now);
+    my $key = "$name|" . ($ip // '');
+    my $bucket = $self->{rate_counts}{$key};
+    if (!$bucket) {
+        # Under a key flood, refuse new buckets rather than growing without bound
+        die Lyn::RateLimitError->new("Rate limit exceeded for $name()", $per)
+            if keys(%{ $self->{rate_counts} }) >= MAX_RATE_KEYS;
+        $bucket = $self->{rate_counts}{$key} = [];
+    }
+    @$bucket = grep { $_ > $now - $per } @$bucket;
+    if (@$bucket >= $max) {
+        die Lyn::RateLimitError->new("Rate limit exceeded for $name()", $per);
+    }
+    push @$bucket, $now;
+    return 1;
+}
+
+sub _sweep ($self, $now) {
+    return if $now - $self->{last_sweep} < SWEEP_INTERVAL;
+    $self->{last_sweep} = $now;
+    my $rc = $self->{rate_counts};
+    for my $k (keys %$rc) {
+        my $b = $rc->{$k};
+        # Buckets are trimmed lazily on use; drop ones idle for longer than any sane window (1 day)
+        delete $rc->{$k} if !@$b || $b->[-1] < $now - 86_400;
+    }
+    return;
+}
+
 sub invoke ($self, $name, $args = [], %ctx) {
-    my $fn = $self->{fns}{$name};
-    die Lyn::HttpError->new("Unknown server function: $name", status => 404)
+    my $fn = $self->is_private_name($name) ? undef : $self->{fns}{ "$name" };
+    die Lyn::HttpError->new('Unknown server function: ' . (defined($name) ? "$name" : ''), status => 404)
         unless $fn;
 
-    # Auth guard
-    if (defined $fn->{auth}) {
-        my $ability = $fn->{auth}{ability};
-        my $user    = $ctx{user};
-        if (ref($self->{auth_check}) eq 'CODE') {
-            my $ok = $self->{auth_check}->($user, $ability, $ctx{request});
-            die Lyn::HttpError->new('Unauthorized', status => defined($user) ? 403 : 401) unless $ok;
-        } elsif (!defined $user) {
-            die Lyn::HttpError->new('Authentication required', status => 401);
-        }
-    }
-
-    # Sliding window rate limiter
-    if (defined $fn->{rate_limit}) {
-        my $max = $fn->{rate_limit}{max} // 60;
-        my $per = $fn->{rate_limit}{per} // 60;
-        my $ip  = $ctx{client_ip} // '127.0.0.1';
-        my $key = "$name|$ip";
-        my $now = time();
-        my $bucket = $self->{rate_counts}{$key} //= [];
-        @$bucket = grep { $_ > $now - $per } @$bucket;
-        if (@$bucket >= $max) {
-            die Lyn::HttpError->new("Rate limit exceeded for $name()", status => 429);
-        }
-        push @$bucket, $now;
-    }
+    $self->authorize($fn->{auth}, $ctx{user}, $ctx{request});
+    $self->throttle("$name", $fn->{rate_limit}, $ctx{client_ip});
 
     my @call_args = ref($args) eq 'ARRAY' ? @$args : ();
     return $fn->{code}->(@call_args);

@@ -7,9 +7,20 @@ no warnings 'experimental::signatures';
 
 use File::Spec;
 use JSON::PP qw(decode_json);
+use Lyn::Env;
+
+# Keys copied verbatim from lyn.json (directory keys are resolved separately below)
+my @SCALAR_KEYS = qw(
+    navigation dev studio studio_remote rpc_path live_path title port host
+    max_body_size max_rpc_batch max_live_channels security_headers login_path
+    service_secret require_service_signature
+);
 
 sub new ($class, %opts) {
     my $root = File::Spec->rel2abs($opts{root} // '.');
+    my $dev  = defined($opts{dev}) ? ($opts{dev} ? 1 : 0) : (Lyn::Env->is_production ? 0 : 1);
+    my $service_secret = $opts{service_secret} // $ENV{LYN_SERVICE_SECRET};
+    $service_secret = undef if defined($service_secret) && !length($service_secret);
     return bless {
         root       => $root,
         ui_dir     => $opts{ui_dir}     // File::Spec->catdir($root, 'ui'),
@@ -17,17 +28,30 @@ sub new ($class, %opts) {
         cache_dir  => $opts{cache_dir}  // File::Spec->catdir($root, '.lyn-cache'),
         bootstrap  => $opts{bootstrap}  // ( -f File::Spec->catfile($root, 'bootstrap.pl') ? File::Spec->catfile($root, 'bootstrap.pl') : undef ),
         navigation => $opts{navigation} // 'spa',
-        dev        => defined($opts{dev}) ? ($opts{dev} ? 1 : 0) : (($ENV{LYN_ENV} // 'development') ne 'production' ? 1 : 0),
-        studio     => defined($opts{studio}) ? ($opts{studio} ? 1 : 0) : 1,
+        dev        => $dev,
+        # Studio exposes app internals: on by default only in dev, and only to loopback clients unless studio_remote
+        studio        => defined($opts{studio}) ? ($opts{studio} ? 1 : 0) : $dev,
+        studio_remote => $opts{studio_remote} ? 1 : 0,
         rpc_path   => $opts{rpc_path}   // '/_lyn/rpc',
         live_path  => $opts{live_path}  // '/_lyn/live',
         title      => $opts{title}      // 'Lyn Perl App',
         port       => $opts{port}       // 8083,
         host       => $opts{host}       // '127.0.0.1',
+        # Request hardening limits
+        max_body_size     => int($opts{max_body_size}     // 10 * 1024 * 1024),
+        max_rpc_batch     => int($opts{max_rpc_batch}     // 25),
+        max_live_channels => int($opts{max_live_channels} // 32),
+        security_headers  => defined($opts{security_headers}) ? ($opts{security_headers} ? 1 : 0) : 1,
+        login_path        => $opts{login_path},
+        # Microservice RPC signing (`Lyn::Service`): verify signed calls; require them on `--split=api` nodes
+        service_secret            => $service_secret,
+        require_service_signature => defined($opts{require_service_signature})
+            ? ($opts{require_service_signature} ? 1 : 0)
+            : ((defined($service_secret) && ($ENV{LYN_SPLIT_ROLE} // '') eq 'api') ? 1 : 0),
     }, $class;
 }
 
-sub load ($class, $dir = '.') {
+sub load ($class, $dir = '.', %overrides) {
     my $root = File::Spec->rel2abs($dir);
     my %opts = (root => $root);
     my $json_path = File::Spec->catfile($root, 'lyn.json');
@@ -38,7 +62,7 @@ sub load ($class, $dir = '.') {
         close $fh;
         my $cfg = decode_json($raw);
         if (ref($cfg) eq 'HASH') {
-            for my $k (qw(navigation dev studio rpc_path live_path title port host)) {
+            for my $k (@SCALAR_KEYS) {
                 $opts{$k} = $cfg->{$k} if exists $cfg->{$k};
             }
             for my $dir_key (qw(ui_dir public_dir cache_dir)) {
@@ -55,6 +79,8 @@ sub load ($class, $dir = '.') {
             }
         }
     }
+    # Explicit overrides win over lyn.json and feed the derived defaults (e.g. `studio` follows `dev`)
+    $opts{$_} = $overrides{$_} for keys %overrides;
     return $class->new(%opts);
 }
 
@@ -71,5 +97,13 @@ sub live_path ($self)  { $self->{live_path} }
 sub title ($self)      { $self->{title} }
 sub port ($self)       { $self->{port} }
 sub host ($self)       { $self->{host} }
+sub studio_remote ($self)     { $self->{studio_remote} }
+sub max_body_size ($self)     { $self->{max_body_size} }
+sub max_rpc_batch ($self)     { $self->{max_rpc_batch} }
+sub max_live_channels ($self) { $self->{max_live_channels} }
+sub security_headers ($self)  { $self->{security_headers} }
+sub login_path ($self)        { $self->{login_path} }
+sub service_secret ($self)    { $self->{service_secret} }
+sub require_service_signature ($self) { $self->{require_service_signature} }
 
 1;

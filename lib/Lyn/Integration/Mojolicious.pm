@@ -73,6 +73,8 @@ sub attach ($class, $mojo_app, %opts) {
                 headers      => $req_headers,
                 body         => $c->req->body // '',
                 user         => $c->stash->{'lyn.user'},
+                # Real peer address: rate limits and Studio's loopback check depend on it
+                remote_addr  => _peer_address($c),
             );
             my $lyn_res = $lyn_app->handle($lyn_req);
             for my $hk (keys %{ $lyn_res->headers }) {
@@ -83,6 +85,12 @@ sub attach ($class, $mojo_app, %opts) {
     }
 
     return $lyn_app;
+}
+
+sub _peer_address ($c) {
+    return '' unless $c->can('tx');
+    my $tx = $c->tx;
+    return ($tx && $tx->can('remote_address')) ? ($tx->remote_address // '') : '';
 }
 
 1;

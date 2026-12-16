@@ -58,6 +58,17 @@ sub bool ($class, $key, $default = 0) {
     return (lc($val) =~ /\A(?:1|true|yes|on)\z/) ? 1 : 0;
 }
 
+# Production detection shared by Config, Auth and Studio. An explicit LYN_ENV always wins; otherwise the
+# conventional PSGI / Mojolicious signals (PLACK_ENV=deployment|production, MOJO_MODE=production) count.
+sub is_production ($class = __PACKAGE__) {
+    my $lyn = $ENV{LYN_ENV};
+    return lc($lyn) eq 'production' ? 1 : 0 if defined($lyn) && length($lyn);
+    my $plack = lc($ENV{PLACK_ENV} // '');
+    return 1 if $plack eq 'deployment' || $plack eq 'production';
+    return 1 if lc($ENV{MOJO_MODE} // '') eq 'production';
+    return 0;
+}
+
 sub require_key ($class, $key) {
     my $val = $class->get($key);
     die "Required environment variable $key is missing" unless defined $val;

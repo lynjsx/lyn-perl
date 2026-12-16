@@ -80,9 +80,10 @@ use Time::HiRes qw(time);
 use Digest::SHA qw(sha1_hex);
 use File::Path qw(make_path);
 use File::Spec;
+use Fcntl ();
 
 sub new ($class, $dir) {
-    make_path($dir) unless -d $dir;
+    make_path($dir, { mode => 0700 }) unless -d $dir;
     return bless { dir => $dir }, $class;
 }
 
@@ -108,9 +109,13 @@ sub get ($self, $key) {
 
 sub put ($self, $key, $val, %opts) {
     my $exp = defined($opts{ttl}) ? time() + $opts{ttl} : undef;
-    open my $fh, '>:raw', $self->_path($key) or die "Cache write error: $!";
+    my $path = $self->_path($key);
+    my $tmp  = "$path.tmp$$";
+    sysopen(my $fh, $tmp, Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_TRUNC(), 0600) or die "Cache write error: $!";
+    binmode($fh, ':raw');
     print $fh $JSON->encode({ val => $val, exp => $exp });
     close $fh;
+    rename($tmp, $path) or die "Cache write error: $!";
     return $val;
 }
 
@@ -144,6 +149,7 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 use IO::Socket::INET;
+use Socket ();
 
 sub new ($class, %opts) {
     return bless {
@@ -197,6 +203,10 @@ sub command ($self, @parts) {
         Timeout  => $self->{timeout},
     ) or die "Redis connect failed ($self->{host}:$self->{port}): $!";
     binmode($sock, ':raw');
+    # Connect timeout alone is not enough: a stalled server would block reads forever
+    my $tv = pack('l!l!', int($self->{timeout}) || 2, 0);
+    setsockopt($sock, Socket::SOL_SOCKET(), Socket::SO_RCVTIMEO(), $tv);
+    setsockopt($sock, Socket::SOL_SOCKET(), Socket::SO_SNDTIMEO(), $tv);
     if (defined($self->{password}) && length($self->{password})) {
         _send_resp($sock, 'AUTH', $self->{password});
         _read_resp($sock);

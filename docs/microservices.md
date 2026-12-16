@@ -28,7 +28,7 @@ Lyn::Service->register(
 my $receipt = Lyn::Service->call('billing', 'charge_invoice', [ $invoice_id, $amount_cents ]);
 ```
 
-Verify incoming service signatures on the worker node with `Lyn::Service->verify_signature($req->raw_body, $req->header('x-lyn-service-sig'), $secret)`.
+Every call carries `X-Lyn-Service-Ts` and `X-Lyn-Service-Sig`, an HMAC over `"<ts>\n<body>"`. The receiving app verifies them automatically when `LYN_SERVICE_SECRET` (or `service_secret` in `lyn.json`) is set, and rejects calls older than 5 minutes (replay protection). Nodes started with `--split=api`, or configured with `require_service_signature: true`, refuse unsigned RPCs. Outgoing calls verify TLS certificates; pass `verify_ssl => 0` to `register` only for local development.
 
 ## 2. Domain Events (`Lyn::Events`)
 

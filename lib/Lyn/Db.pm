@@ -94,15 +94,19 @@ sub quote_ident ($self, $name) {
     return qq{"$clean"};
 }
 
+# Values are inlined for the sqlite3 CLI driver, which reads SQL line by line as C strings. A quoted literal
+# is not safe there: a NUL byte truncates the line (dropping the closing quote) and a newline lets the next
+# line start a sqlite3 dot-command such as `.shell`. Text is therefore emitted as a hex blob cast to TEXT,
+# so no quote, newline or NUL from user data ever reaches the CLI.
 sub quote_val ($self, $val) {
     return 'NULL' unless defined $val;
     if (ref($val) eq 'JSON::PP::Boolean') {
         return $val ? '1' : '0';
     }
-    return "$val" if $val =~ /\A-?(?:0|[1-9]\d*)(?:\.\d+)?\z/ && !utf8::is_utf8($val) && $val !~ /\A0\d/;
     my $s = "$val";
-    $s =~ s/'/''/g;
-    return "'$s'";
+    return $s if $s =~ /\A-?(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,17})?\z/;
+    utf8::encode($s) if utf8::is_utf8($s);
+    return "CAST(X'" . unpack('H*', $s) . "' AS TEXT)";
 }
 
 sub _interpolate ($self, $sql, $params = []) {
@@ -111,7 +115,7 @@ sub _interpolate ($self, $sql, $params = []) {
     my $out = $sql;
     $out =~ s/\?/
         $idx >= @$params
-            ? die("Not enough bind parameters for SQL: $sql")
+            ? die("Not enough bind parameters for SQL statement\n")
             : $self->quote_val($params->[$idx++])
     /ge;
     return $out;
@@ -123,10 +127,35 @@ sub _ensure_wal ($self) {
     $self->_run_sqlite_cli('PRAGMA journal_mode = WAL;', 0);
 }
 
+my $SQLITE_FLAGS;
+
+# `-safe` (sqlite3 >= 3.37) disables .shell/.system/.load/ATTACH-style escapes; `-bail` stops at the
+# first error. Probed once per process so older CLIs keep working.
+sub _sqlite_flags ($class) {
+    return @$SQLITE_FLAGS if $SQLITE_FLAGS;
+    my @flags = ('-batch', '-bail');
+    my $out = eval {
+        my $err = Symbol::gensym();
+        my $pid = IPC::Open3::open3(my $in, my $o, $err, 'sqlite3', '-safe', ':memory:');
+        print $in "SELECT 1;\n";
+        close $in;
+        local $/;
+        my $r = <$o> // '';
+        waitpid($pid, 0);
+        ($? >> 8) == 0 ? $r : '';
+    } // '';
+    push @flags, '-safe' if $out =~ /\A1\s*\z/;
+    $SQLITE_FLAGS = \@flags;
+    return @flags;
+}
+
 sub _run_sqlite_cli ($self, $sql, $as_json) {
-    my @cmd = ('sqlite3');
+    my @cmd = ('sqlite3', __PACKAGE__->_sqlite_flags);
     push @cmd, '-json' if $as_json;
-    push @cmd, $self->{path};
+    my $path = $self->{path};
+    # A path starting with `-` would be parsed as a CLI option
+    $path = "./$path" if $path =~ /\A-/;
+    push @cmd, $path;
 
     my $err_fh = gensym;
     my $pid = open3(my $in_fh, my $out_fh, $err_fh, @cmd);
@@ -144,7 +173,12 @@ sub _run_sqlite_cli ($self, $sql, $as_json) {
     close $err_fh;
     waitpid($pid, 0);
     my $exit = $? >> 8;
-    die "SQLite error: $stderr (SQL: $sql)" if $exit != 0;
+    if ($exit != 0) {
+        # Never echo the interpolated SQL: it contains bound values (passwords, tokens, PII)
+        $stderr =~ s/\s+\z//;
+        $stderr = substr($stderr, 0, 500) if length($stderr) > 500;
+        die "SQLite error: $stderr\n";
+    }
     return $stdout;
 }
 

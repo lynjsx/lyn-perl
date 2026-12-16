@@ -2,6 +2,8 @@
 
 ## Unified Lyn Studio (`/_lyn/studio`)
 
+> Studio is a development tool. It is enabled only in dev mode and served only to loopback clients that carry no proxy headers. Set `"studio_remote": true` in `lyn.json` to override (not recommended). Mutating Studio API calls require the `X-Lyn-Studio: 1` header, which the Studio UI sends.
+
 Auto-enabled during development, **Lyn Studio** delivers the exact same dark/light Developer Management UI across Lyn PHP, Lyn Rails, Lyn Go, and Lyn Perl:
 
 - **Overview & Redacted ENV**: Perl version, `.lynp` file count, Static vs Interactive split, and redacted `LYN_*`/`PLACK_*`/`MOJO_*`/`DANCER_*` variables

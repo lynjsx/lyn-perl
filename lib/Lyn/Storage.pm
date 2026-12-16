@@ -28,6 +28,7 @@ use File::Spec;
 use File::Find;
 use File::Path qw(make_path);
 use File::Basename qw(dirname);
+use Cwd ();
 
 sub new ($class, %opts) {
     my $root = File::Spec->rel2abs($opts{root} // die('LocalDisk requires root => ...'));
@@ -39,12 +40,20 @@ sub new ($class, %opts) {
 
 sub _safe_path ($self, $key) {
     my $clean = "$key";
+    die 'Invalid storage key' if $clean =~ /\x00/;
     $clean =~ tr{\\}{/};
     $clean =~ s{\A/+}{};
     die 'Path traversal not allowed' if grep { $_ eq '..' } split('/', $clean);
     my $full = File::Spec->canonpath(File::Spec->catfile($self->{root}, $clean));
     my $r    = File::Spec->canonpath($self->{root});
     die 'Path escapes storage root' unless $full eq $r || index($full, "$r/") == 0;
+    # Symlinks inside the root must not lead outside it: resolve the deepest existing ancestor
+    my $probe = $full;
+    $probe = dirname($probe) while !-e $probe && $probe ne $r && length($probe) > length($r);
+    my ($real_probe, $real_root) = (Cwd::realpath($probe), Cwd::realpath($r));
+    die 'Path escapes storage root'
+        unless defined($real_probe) && defined($real_root)
+            && ($real_probe eq $real_root || index($real_probe, "$real_root/") == 0);
     return $full;
 }
 
@@ -118,7 +127,13 @@ sub new ($class, %opts) {
         secret_key => $opts{secret_key} // '',
         region     => $region,
         endpoint   => $ep,
+        # Verify TLS certificates (HTTP::Tiny < 0.083 defaults to not verifying); opt out only for local MinIO
+        verify_ssl => defined($opts{verify_ssl}) ? ($opts{verify_ssl} ? 1 : 0) : 1,
     }, $class;
+}
+
+sub _http ($self) {
+    return HTTP::Tiny->new(timeout => 30, verify_SSL => $self->{verify_ssl});
 }
 
 sub _uri_encode ($s) {
@@ -131,7 +146,10 @@ sub _uri_encode ($s) {
 sub _encode_key ($key) {
     my $k = "$key";
     $k =~ s{\A/+}{};
-    return join('/', map { _uri_encode($_) } split('/', $k));
+    # `.`/`..` segments could be normalised by proxies or path-style endpoints into another bucket/prefix
+    die 'Path traversal not allowed' if grep { $_ eq '..' || $_ eq '.' } split('/', $k, -1);
+    die 'Invalid storage key' if $k =~ /[\x00-\x1f\x7f]/ || !length($k);
+    return join('/', map { _uri_encode($_) } split('/', $k, -1));
 }
 
 sub _signing_key ($self, $date_stamp) {
@@ -144,6 +162,8 @@ sub _signing_key ($self, $date_stamp) {
 sub signed_url ($self, $key, %opts) {
     my $method     = uc($opts{method}  // 'GET');
     my $expires    = int($opts{expires} // 3600);
+    $expires = 1      if $expires < 1;
+    $expires = 604800 if $expires > 604800; # SigV4 maximum (7 days)
     my $epoch      = $opts{now} // time();
     my $amz_date   = strftime('%Y%m%dT%H%M%SZ', gmtime($epoch));
     my $date_stamp = strftime('%Y%m%d', gmtime($epoch));
@@ -170,17 +190,17 @@ sub signed_url ($self, $key, %opts) {
 sub put ($self, $key, $content, %opts) {
     my $url = $self->signed_url($key, method => 'PUT', expires => 300);
     my $ct  = $opts{content_type} // 'application/octet-stream';
-    my $res = HTTP::Tiny->new->request('PUT', $url, {
+    my $res = $self->_http->request('PUT', $url, {
         headers => { 'Content-Type' => $ct },
         content => "$content",
     });
-    die "S3 PUT failed (HTTP $res->{status}): $res->{content}" unless $res->{success};
+    die "S3 PUT failed (HTTP $res->{status})" unless $res->{success};
     return "$key";
 }
 
 sub get ($self, $key) {
     my $url = $self->signed_url($key, method => 'GET', expires => 300);
-    my $res = HTTP::Tiny->new->get($url);
+    my $res = $self->_http->get($url);
     return undef if $res->{status} == 404;
     die "S3 GET failed (HTTP $res->{status})" unless $res->{success};
     return $res->{content};
@@ -188,7 +208,7 @@ sub get ($self, $key) {
 
 sub delete_key ($self, $key) {
     my $url = $self->signed_url($key, method => 'DELETE', expires => 300);
-    my $res = HTTP::Tiny->new->request('DELETE', $url);
+    my $res = $self->_http->request('DELETE', $url);
     return ($res->{success} || $res->{status} == 404) ? 1 : 0;
 }
 

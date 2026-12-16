@@ -73,6 +73,7 @@ use Time::HiRes qw(time);
 use Digest::SHA qw(sha1_hex);
 use File::Path qw(make_path);
 use File::Spec;
+use Fcntl ();
 use Lyn::Runtime::LiveHub;
 
 sub new ($class, %opts) {
@@ -84,7 +85,7 @@ sub new ($class, %opts) {
         seq         => 0,
     }, $class;
     if (defined $self->{storage_dir}) {
-        make_path($self->{storage_dir}) unless -d $self->{storage_dir};
+        make_path($self->{storage_dir}, { mode => 0700 }) unless -d $self->{storage_dir};
         $self->_load_persisted;
     }
     return $self;
@@ -100,7 +101,9 @@ sub define ($self, $name, $cb, %opts) {
 
 sub dispatch ($self, $name, $payload = {}, %opts) {
     $self->{seq}++;
-    my $id   = 'job_' . substr(sha1_hex(time() . ':' . $$ . ':' . $self->{seq} . ':' . rand()), 0, 12);
+    # 96 random bits: job ids double as live channel names (`job:<id>`), so they must not be guessable
+    require Lyn::Auth;
+    my $id   = 'job_' . unpack('H*', Lyn::Auth->random_bytes(12));
     my $spec = $self->{handlers}{$name};
     my $now  = time();
     my $rec  = {
@@ -239,14 +242,18 @@ sub _publish ($self, $rec) {
 sub _persist ($self, $rec) {
     return unless defined $self->{storage_dir};
     my $path = File::Spec->catfile($self->{storage_dir}, "$rec->{id}.json");
-    open my $fh, '>:raw', $path or die "Queue persist failed: $!";
+    # Payloads may hold PII or secrets: owner-only file, written atomically via rename
+    my $tmp = "$path.tmp$$";
+    sysopen(my $fh, $tmp, Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_TRUNC(), 0600) or die "Queue persist failed: $!";
+    binmode($fh, ':raw');
     print $fh $JSON->encode($rec);
     close $fh;
+    rename($tmp, $path) or die "Queue persist failed: $!";
 }
 
 sub _load_persisted ($self) {
     opendir my $dh, $self->{storage_dir} or return;
-    for my $f (sort grep { /\Ajob_.*\.json\z/ } readdir($dh)) {
+    for my $f (sort grep { /\Ajob_[A-Za-z0-9]+\.json\z/ } readdir($dh)) {
         open my $fh, '<:raw', File::Spec->catfile($self->{storage_dir}, $f) or next;
         local $/;
         my $raw = <$fh>;

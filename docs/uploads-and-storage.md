@@ -32,6 +32,7 @@ sub handle_upload($req) {
     return Lyn::Http::Response->json({ error => 'No file uploaded' }, status => 400)
         unless $file;
 
+    # `filename` is a sanitized basename; the raw client value is `$file->client_filename`
     my $key = 'avatars/' . time() . '-' . $file->filename;
     Lyn::Storage->disk('local')->put($key, $file);
     return {

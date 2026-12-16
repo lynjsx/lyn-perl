@@ -6,13 +6,16 @@
 
 ```perl
 my $hash = Lyn::Auth->hash_password('s3cr3t-pass!');
-# "pbkdf2$20000$<32-hex-salt>$<64-hex-dk>"
+# "pbkdf2$600000$<32-hex-salt>$<64-hex-dk>"   (OWASP-recommended 600k iterations)
 
 Lyn::Auth->verify_password('s3cr3t-pass!', $hash); # 1
 Lyn::Auth->verify_password('wrong', $hash);        # 0
+Lyn::Auth->needs_rehash($hash);                    # 1 for hashes below the current cost: rehash on login
 ```
 
 ## Signed Stateless Session Cookies
+
+In production (`LYN_ENV=production`), Lyn refuses to sign anything unless `LYN_APP_SECRET` is set to at least 32 bytes. Development falls back to a fixed insecure secret and prints a warning.
 
 ```perl
 Lyn::Auth->secret(Lyn::Env->require_key('LYN_APP_SECRET'));
@@ -21,15 +24,18 @@ my $token = Lyn::Auth->encode_session({ id => 42, role => 'admin' }, ttl => 86_4
 my $user  = Lyn::Auth->decode_session($token); # { id => 42, role => 'admin', _exp => ... }
 ```
 
-Attach `Lyn::Auth->session_middleware` to hydrate `$req->user` automatically on every request:
+Attach `Lyn::Auth->session_middleware` to hydrate `$req->user` automatically on every request, and issue the cookie with `session_cookie`. It sets `HttpOnly`, `SameSite=Lax` and `Path=/`, and adds `Secure` in production:
 
 ```perl
 $app->use(Lyn::Auth->session_middleware(cookie_name => 'lyn_session'));
+
+my $res = Lyn::Http::Response->redirect('/dashboard');
+$res->set_header('Set-Cookie', Lyn::Auth->session_cookie($token, max_age => 86_400));
 ```
 
 ## Declarative `auth()` & `rate_limit()` Guards
 
-Protect any server RPC or HTTP endpoint right above `sub`:
+Protect any server RPC, HTTP endpoint, page or layout right above `sub`. `auth()` alone means "logged in". `auth('admin')` requires the user's `role`, `roles`, `abilities` or `permissions` to include `admin` (or `$user->has_ability('admin')`). Pages answer 401/403, or redirect to `login_path` from `lyn.json`:
 
 ```perl
 auth('admin');
@@ -39,14 +45,23 @@ sub delete_user($id) {
 }
 ```
 
-Customize authorization logic with `$app->project->server_registry->set_auth_check(sub ($user, $ability, $req) { ... })`.
+Customize authorization logic with `$app->project->server_registry->set_auth_check(sub ($user, $ability, $req) { ... })`. `$ability` is `undef` for a plain `auth()`.
 
-## CSRF Helpers
+Subs whose names start with `_` are private helpers: they are never callable over RPC. `route()` endpoints are reachable only through their HTTP route.
+
+## CSRF Protection
+
+`POST /_lyn/rpc` is protected out of the box: it requires the `X-Lyn-Rpc` header and rejects cross-site `Origin`s. For classic `<form>` posts to `route()` endpoints, add the double-submit middleware. It issues an `XSRF-TOKEN` cookie, the Lyn runtime echoes it as `X-XSRF-TOKEN`, and forms send it as a `_token` field:
 
 ```perl
+$app->use(Lyn::Auth->csrf_middleware);   # 419 on mismatch for POST/PUT/PATCH/DELETE
+
+# Manual helpers
 my $csrf = Lyn::Auth->generate_csrf_token;
 Lyn::Auth->verify_csrf($session_csrf, $req->header('x-csrf-token')); # 1 or 0
 ```
+
+See the [Security Model & Production Checklist](security.md).
 
 ## OAuth 2.0 PKCE (Google / GitHub / Auth0)
 

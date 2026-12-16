@@ -1,6 +1,6 @@
 # Lyn Perl (`.lynp`)
 
-> **Zero-CPAN-dependency full-stack JSX-in-Perl framework (`v0.2.0`)** — part of the [LynJSX](https://lynjsx.com) family alongside **Lyn PHP** (`.lyn`), **Lyn Rails** (`.lynr`), and **Lyn Go** (`.lyng`).
+> **Zero-CPAN-dependency full-stack JSX-in-Perl framework (`v0.3.0`)** — part of the [LynJSX](https://lynjsx.com) family alongside **Lyn PHP** (`.lyn`), **Lyn Rails** (`.lynr`), and **Lyn Go** (`.lyng`).
 
 Write server-rendered HTML, reactive browser islands, HTML5 Drag-and-Drop, realtime `live()` subscriptions, durable job queues with live progress, SQLite/DBI queries, S3/R2 uploads, and component HTML emails **directly in modern Perl 5.34+ subroutines** — with **0 CPAN runtime dependencies** and **0 bytes of JS** on static pages.
 
@@ -67,6 +67,9 @@ sub Notes() {
 - [Realtime `live()` Subscriptions & LiveHub](docs/live.md)
 - [Durable Job Queue, Live `job_progress()` & Cron Scheduler](docs/queue-and-schedule.md)
 - [Microservices (`--split`), PSGI, Mojolicious & Dancer2](docs/microservices.md)
+
+### Security
+- [Security Model & Production Checklist](docs/security.md)
 
 ### Developer Experience
 - [Lyn Studio, LSP 3.17 & `AppTester`](docs/studio-lsp-testing.md)

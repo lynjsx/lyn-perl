@@ -21,7 +21,7 @@ Check your installation:
 
 ```bash
 lynp version
-# lyn-perl v0.2.0 (Perl v5.34.1)
+# lyn-perl v0.3.0 (Perl v5.34.1)
 ```
 
 ## Create & Run Your First App
@@ -57,6 +57,8 @@ Example `.env`:
 APP_ENV=development
 PORT=8083
 LYN_APP_SECRET=replace-with-64-char-random-hex
+LYN_ENV=production            # production: no dev errors, HMR or Studio
+LYN_APP_SECRET=change-me-to-48-random-bytes-from-openssl-rand   # required in production (>= 32 bytes)
 DB_PATH=storage/app.sqlite3
 REDIS_HOST=127.0.0.1
 REDIS_PORT=6379

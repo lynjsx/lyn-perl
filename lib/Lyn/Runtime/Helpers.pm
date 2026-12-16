@@ -31,7 +31,7 @@ our @EXPORT = qw(
     raw_html z_index z_index_next z_index_release live_notify navigate
     trim validate min max sum
     route auth rate_limit
-    _lyn_esc _lyn_attr _lyn_render_child _lyn_render_attr _lyn_bool
+    _lyn_esc _lyn_attr _lyn_render_child _lyn_render_attr _lyn_bool _lyn_safe_url
 );
 
 sub Page ()     { 'Lyn::Runtime::Page' }
@@ -193,6 +193,18 @@ sub _lyn_attr ($val) {
     return $s;
 }
 
+# URL-bearing attributes never render script-capable schemes (`javascript:`, `vbscript:`, non-image `data:`).
+my %URL_ATTRS = map { $_ => 1 } qw(href src action formaction xlink:href poster cite background data codebase manifest ping);
+
+sub _lyn_safe_url ($val) {
+    my $s = "$val";
+    (my $probe = lc $s) =~ s/[\x00-\x20\x7f-\xa0]+//g;
+    return 'about:blank#blocked' if $probe =~ /\A(?:javascript|vbscript|livescript):/;
+    return 'about:blank#blocked'
+        if $probe =~ /\Adata:/ && $probe !~ m{\Adata:image/(?:png|gif|jpe?g|webp|avif|bmp|x-icon);};
+    return $s;
+}
+
 my %BOOL_ATTRS = map { $_ => 1 } qw(
     disabled checked selected readonly required multiple hidden open autofocus novalidate
 );
@@ -216,7 +228,8 @@ sub _lyn_render_attr ($name, $val) {
         }
         return @css ? ' style="' . _lyn_attr(join('; ', @css)) . '"' : '';
     }
-    return qq{ $attr="} . _lyn_attr($val) . '"';
+    return '' unless $attr =~ /\A[A-Za-z_:][-A-Za-z0-9_:.]*\z/;
+    return qq{ $attr="} . _lyn_attr($URL_ATTRS{ lc($attr) } ? _lyn_safe_url($val) : $val) . '"';
 }
 
 sub _lyn_render_child (@vals) {

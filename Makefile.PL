@@ -38,8 +38,8 @@ WriteMakefile(
             homepage   => 'https://lynjsx.com/perl',
             repository => {
                 type => 'git',
-                url  => 'https://github.com/lyn-framework/lyn-perl.git',
-                web  => 'https://github.com/lyn-framework/lyn-perl',
+                url  => 'https://github.com/lynjsx/lyn-perl.git',
+                web  => 'https://github.com/lynjsx/lyn-perl',
             },
         },
     },

@@ -6,29 +6,58 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 
 use Digest::SHA qw(sha256 hmac_sha256 hmac_sha256_hex);
+require Lyn::Http::Response;
 use MIME::Base64 qw(encode_base64url decode_base64url);
 use JSON::PP ();
+use Lyn::Env;
 
 my $JSON = JSON::PP->new->utf8(1)->allow_nonref(1);
 our $SECRET;
+my $DEV_SECRET = 'lyn-dev-secret-change-in-production';
+my $WARNED_DEV_SECRET = 0;
 
+use constant {
+    DEFAULT_ITERATIONS => 600_000,  # OWASP 2023 recommendation for PBKDF2-HMAC-SHA256
+    MIN_ITERATIONS     => 1_000,
+    MAX_ITERATIONS     => 10_000_000,
+    MIN_SECRET_BYTES   => 32,
+};
+
+# The app secret signs sessions, live grants and CSRF state. Production refuses to run without a real one:
+# a guessable fallback would let anyone forge `{ id => 1, role => 'admin' }` sessions.
 sub secret ($class, $val = undef) {
     $SECRET = $val if defined $val;
-    return $SECRET // $ENV{LYN_APP_SECRET} // 'lyn-dev-secret-change-in-production';
+    my $s = $SECRET // $ENV{LYN_APP_SECRET};
+    $s = undef if defined($s) && !length($s);
+    if (Lyn::Env->is_production) {
+        die "Lyn::Auth: LYN_APP_SECRET (or Lyn::Auth->secret(...)) must be set in production\n" unless defined $s;
+        die "Lyn::Auth: the app secret must be at least " . MIN_SECRET_BYTES . " bytes in production\n"
+            if length($s) < MIN_SECRET_BYTES;
+        return $s;
+    }
+    return $s if defined $s;
+    warn "Lyn::Auth: no LYN_APP_SECRET set; using the insecure development secret\n" unless $WARNED_DEV_SECRET++;
+    return $DEV_SECRET;
 }
 
+# Cryptographically secure bytes only: never fall back to rand().
 sub _random_bytes ($n) {
-    if (open my $fh, '<:raw', '/dev/urandom') {
-        my $buf = '';
-        read($fh, $buf, $n);
-        close $fh;
-        return $buf if length($buf) == $n;
+    open my $fh, '<:raw', '/dev/urandom' or die "Lyn::Auth: cannot open /dev/urandom: $!";
+    my $buf = '';
+    while (length($buf) < $n) {
+        my $got = sysread($fh, my $chunk, $n - length($buf));
+        die "Lyn::Auth: reading /dev/urandom failed: " . ($! || 'EOF') unless $got;
+        $buf .= $chunk;
     }
-    return join('', map { chr(int(rand(256))) } (1 .. $n));
+    close $fh;
+    return $buf;
 }
+
+sub random_bytes ($class, $n = 32) { _random_bytes($n) }
+sub random_token ($class, $n = 32) { encode_base64url(_random_bytes($n)) }
 
 # Pure-Perl RFC 2898 PBKDF2-HMAC-SHA256 (zero CPAN deps!)
-sub _pbkdf2_sha256 ($password, $salt, $iterations = 20_000) {
+sub _pbkdf2_sha256 ($password, $salt, $iterations = DEFAULT_ITERATIONS) {
     my $u   = hmac_sha256($salt . pack('N', 1), $password);
     my $out = $u;
     for (my $i = 1; $i < $iterations; $i++) {
@@ -39,17 +68,35 @@ sub _pbkdf2_sha256 ($password, $salt, $iterations = 20_000) {
 }
 
 sub hash_password ($class, $password, %opts) {
-    my $iters = int($opts{iterations} // 20_000);
+    my $iters = int($opts{iterations} // DEFAULT_ITERATIONS);
+    die "Lyn::Auth: iterations must be between " . MIN_ITERATIONS . " and " . MAX_ITERATIONS . "\n"
+        if $iters < MIN_ITERATIONS || $iters > MAX_ITERATIONS;
     my $salt  = unpack('H*', _random_bytes(16));
     my $dk    = _pbkdf2_sha256("$password", $salt, $iters);
     return "pbkdf2\$$iters\$$salt\$$dk";
 }
 
+sub _parse_hash ($stored) {
+    my @parts = split(/\$/, $stored // '', -1);
+    return undef unless @parts == 4 && $parts[0] eq 'pbkdf2';
+    return undef unless $parts[1] =~ /\A[0-9]{1,8}\z/ && $parts[2] =~ /\A[0-9a-f]{16,128}\z/ && $parts[3] =~ /\A[0-9a-f]{64}\z/;
+    my $iters = int($parts[1]);
+    return undef if $iters < MIN_ITERATIONS || $iters > MAX_ITERATIONS;
+    return { iterations => $iters, salt => $parts[2], dk => $parts[3] };
+}
+
+# The iteration count stored in the hash is bounded, so a tampered or legacy row can neither skip the work
+# (0 iterations) nor pin a CPU (10^9 iterations).
 sub verify_password ($class, $password, $stored) {
-    my @parts = split(/\$/, $stored // '');
-    return 0 unless @parts == 4 && $parts[0] eq 'pbkdf2';
-    my $dk = _pbkdf2_sha256("$password", $parts[2], int($parts[1]));
-    return $class->secure_compare($dk, $parts[3]);
+    my $h = _parse_hash($stored) or return 0;
+    my $dk = _pbkdf2_sha256("$password", $h->{salt}, $h->{iterations});
+    return $class->secure_compare($dk, $h->{dk});
+}
+
+sub needs_rehash ($class, $stored, %opts) {
+    my $want = int($opts{iterations} // DEFAULT_ITERATIONS);
+    my $h = _parse_hash($stored) or return 1;
+    return $h->{iterations} < $want ? 1 : 0;
 }
 
 sub encode_session ($class, $payload, %opts) {
@@ -67,8 +114,29 @@ sub decode_session ($class, $token) {
     return undef unless $class->secure_compare($sig, $expected);
     my $parsed = eval { $JSON->decode(decode_base64url($b64)) };
     return undef unless ref($parsed) eq 'HASH';
-    return undef if defined($parsed->{_exp}) && time() > $parsed->{_exp};
+    # Every token Lyn issues carries `_exp`; a token without a numeric expiry is not one of ours
+    return undef unless defined($parsed->{_exp}) && $parsed->{_exp} =~ /\A\d+\z/;
+    return undef if time() > $parsed->{_exp};
     return $parsed;
+}
+
+# Signs an arbitrary value (used for live grants etc.) with a purpose label so tokens can't be swapped
+# between features. Returns "<b64>.<hex-hmac>".
+sub sign_value ($class, $purpose, $value, %opts) {
+    my $ttl = int($opts{ttl} // 86_400);
+    my $b64 = encode_base64url($JSON->encode({ p => "$purpose", v => $value, e => time() + $ttl }));
+    return "$b64." . hmac_sha256_hex("$purpose|$b64", $class->secret);
+}
+
+sub verify_value ($class, $purpose, $token) {
+    return undef unless defined($token) && length($token) <= 8192;
+    my ($b64, $sig) = split(/\./, $token, 2);
+    return undef unless defined($b64) && defined($sig) && length($b64) && length($sig);
+    return undef unless $class->secure_compare($sig, hmac_sha256_hex("$purpose|$b64", $class->secret));
+    my $d = eval { $JSON->decode(decode_base64url($b64)) };
+    return undef unless ref($d) eq 'HASH' && ($d->{p} // '') eq $purpose;
+    return undef unless defined($d->{e}) && $d->{e} =~ /\A\d+\z/ && time() <= $d->{e};
+    return $d->{v};
 }
 
 sub generate_csrf_token ($class) {
@@ -115,6 +183,58 @@ sub oauth_authorize_url ($class, %opts) {
     };
     my $qs = join('&', map { $enc->($_) . '=' . $enc->($params{$_}) } sort keys %params);
     return "$ep?$qs";
+}
+
+# Builds a Set-Cookie header value with safe defaults: HttpOnly, SameSite=Lax, Path=/, and Secure outside dev.
+sub session_cookie ($class, $token, %opts) {
+    my $name = $opts{cookie_name} // 'lyn_session';
+    die "Lyn::Auth: invalid cookie name\n" unless $name =~ /\A[!#\$%&'*+.^_`|~0-9A-Za-z-]+\z/;
+    my $val = defined($token) ? "$token" : '';
+    die "Lyn::Auth: invalid cookie value\n" if $val =~ /[\s;,"\\\x00-\x1f\x7f]/;
+    my @parts = ("$name=$val", 'Path=' . ($opts{path} // '/'));
+    push @parts, 'Max-Age=' . int($opts{max_age}) if defined $opts{max_age};
+    push @parts, "Domain=$opts{domain}" if defined($opts{domain}) && $opts{domain} =~ /\A[A-Za-z0-9.-]+\z/;
+    push @parts, 'HttpOnly' unless defined($opts{http_only}) && !$opts{http_only};
+    my $secure = defined($opts{secure}) ? $opts{secure} : Lyn::Env->is_production;
+    push @parts, 'Secure' if $secure;
+    my $ss = ucfirst(lc($opts{same_site} // 'Lax'));
+    $ss = 'Lax' unless $ss =~ /\A(?:Lax|Strict|None)\z/;
+    push @parts, "SameSite=$ss";
+    return join('; ', @parts);
+}
+
+sub clear_session_cookie ($class, %opts) {
+    return $class->session_cookie('', %opts, max_age => 0);
+}
+
+# Double-submit CSRF protection for unsafe methods. Issues an `XSRF-TOKEN` cookie (readable by the Lyn
+# browser runtime, which echoes it in `X-XSRF-TOKEN`) and rejects POST/PUT/PATCH/DELETE requests whose
+# header (or `_token` form field) does not match it. Requests carrying `X-Lyn-Rpc` are already protected by
+# the RPC header check and are verified too when a token cookie exists.
+sub csrf_middleware ($class, %opts) {
+    my $cookie = $opts{cookie_name} // 'XSRF-TOKEN';
+    my %skip   = map { $_ => 1 } @{ $opts{except} // [] };
+    return sub ($req, $next) {
+        my $hdr = $req->header('cookie') // '';
+        my ($have) = $hdr =~ /(?:^|;\s*)\Q$cookie\E=([^;]+)/;
+        my $m = $req->method;
+        if ($m !~ /\A(?:GET|HEAD|OPTIONS)\z/ && !$skip{ $req->path }) {
+            my $sent = $req->header('x-xsrf-token') // $req->header('x-csrf-token');
+            if (!defined($sent) && $req->content_type =~ m{\A(?:application/x-www-form-urlencoded|multipart/form-data)}i) {
+                $sent = $req->form->{_token};
+            }
+            unless (defined($have) && $class->verify_csrf($have, $sent)) {
+                return Lyn::Http::Response->json({ error => 'CSRF token mismatch' }, status => 419);
+            }
+        }
+        my $res = $next->($req);
+        if (!defined($have) && ref($res) && $res->can('set_header') && !defined($res->header('Set-Cookie'))) {
+            my $tok = $class->generate_csrf_token;
+            my $secure = Lyn::Env->is_production ? '; Secure' : '';
+            $res->set_header('Set-Cookie', "$cookie=$tok; Path=/; SameSite=Lax$secure");
+        }
+        return $res;
+    };
 }
 
 sub session_middleware ($class, %opts) {

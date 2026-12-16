@@ -97,7 +97,7 @@ my $taskboard_dir = "$root_dir/examples/taskboard";
     my $rpc_body = encode_json({ fn => 'list_tasks', args => [] });
     my $sock2 = IO::Socket::INET->new(PeerHost => '127.0.0.1', PeerPort => $port, Proto => 'tcp', Timeout => 5)
         or BAIL_OUT("Cannot connect to DevServer: $!");
-    print $sock2 "POST /_lyn/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " . length($rpc_body) . "\r\n\r\n$rpc_body";
+    print $sock2 "POST /_lyn/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-Lyn-Rpc: 1\r\nContent-Length: " . length($rpc_body) . "\r\n\r\n$rpc_body";
     my $resp2 = <$sock2>;
     close $sock2;
     like($resp2, qr{\AHTTP/1\.1 200 OK}, 'DevServer POST /_lyn/rpc -> HTTP 200');

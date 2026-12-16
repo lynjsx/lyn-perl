@@ -185,7 +185,9 @@ sub rebuild ($self) {
                     line       => $fn->{line},
                 };
             }
-            # Register all lowercase functions for RPC (called from handlers or live)
+            # Lowercase subs are server functions callable over RPC. `route()` endpoints are reachable only via
+            # their HTTP route (method + guards), and `_private` helpers are never exposed (see ServerRegistry).
+            next if defined $fn->{route};
             $self->{server_reg}->register(
                 $fname,
                 $subref,

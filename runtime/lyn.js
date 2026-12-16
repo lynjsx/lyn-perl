@@ -94,6 +94,16 @@
   // ---------------------------------------------------------------------------------------------
   // Attributes
 
+  // URL-bearing attributes never receive script-capable schemes (javascript:, vbscript:, non-image data:)
+  const URL_ATTRS = new Set(['href', 'src', 'action', 'formaction', 'xlink:href', 'poster', 'cite', 'background', 'data', 'codebase', 'manifest', 'ping']);
+  function safeUrl(value) {
+    const s = String(value);
+    const probe = s.replace(/[\u0000-\u0020\u007f-\u00a0]+/g, '').toLowerCase();
+    if (/^(?:javascript|vbscript|livescript):/.test(probe)) return 'about:blank#blocked';
+    if (/^data:/.test(probe) && !/^data:image\/(?:png|gif|jpe?g|webp|avif|bmp|x-icon);/.test(probe)) return 'about:blank#blocked';
+    return s;
+  }
+
   function applyAttr(el, name, val) {
     const attrName = name === 'className' ? 'class' : (name === 'htmlFor' ? 'for' : name);
     const lower = attrName.toLowerCase();
@@ -170,6 +180,8 @@
       el.removeAttribute(attrName);
     } else if (val === true) {
       el.setAttribute(attrName, '');
+    } else if (URL_ATTRS.has(lower)) {
+      el.setAttribute(attrName, safeUrl(php.strval(val)));
     } else {
       el.setAttribute(attrName, php.strval(val));
     }

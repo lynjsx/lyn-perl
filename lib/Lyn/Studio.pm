@@ -26,8 +26,17 @@ sub handle ($self, $req) {
     $sub = '/' unless length($sub);
     my $m = $req->method;
 
+    # Mutating Studio calls must carry X-Lyn-Studio (sent by the Studio UI): a custom header cannot be set by
+    # cross-site forms or no-cors fetches, so a page on another origin can't drive Studio.
+    if ($m ne 'GET' && $m ne 'HEAD' && ($req->header('x-lyn-studio') // '') ne '1') {
+        return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Missing X-Lyn-Studio header' }, status => 403);
+    }
+
     if ($m eq 'GET' && $sub eq '/') {
-        return Lyn::Http::Response->html($self->_render_html($base), headers => { 'Cache-Control' => 'no-store' });
+        return Lyn::Http::Response->html($self->_render_html($base), headers => {
+            'Cache-Control'   => 'no-store',
+            'X-Frame-Options' => 'DENY',
+        });
     }
     if ($m eq 'GET' && $sub eq '/api/overview') {
         return Lyn::Http::Response->json($self->_overview_payload);
@@ -576,7 +585,7 @@ async function renderQueue(sub) {
           <td><code>${esc(j.id)}</code></td>
           <td><code>${esc(j.name)}</code></td>
           <td><span class="badge ${j.status === 'completed' ? 'b-get' : j.status === 'failed' ? 'b-err' : 'b-post'}">${esc(j.status)}</span></td>
-          <td><code>${j.percent || 0}%</code></td>
+          <td><code>${Number(j.percent) || 0}%</code></td>
           <td>${esc(j.message || j.error || '—')}</td>
         </tr>`).join('') || '<tr><td colspan="5" class="muted">No background jobs dispatched yet.</td></tr>'}</tbody>
       </table>

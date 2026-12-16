@@ -9,8 +9,23 @@ use JSON::PP ();
 
 my $JSON = JSON::PP->new->utf8(0)->allow_nonref(1)->convert_blessed(1);
 
+# Header names must be RFC 7230 tokens; values lose CR/LF/NUL so user-derived values (redirect targets,
+# `Page->header`) can never split the response or inject extra headers.
+sub _clean_headers ($in) {
+    my %out;
+    for my $k (keys %{ $in // {} }) {
+        next unless defined($k) && $k =~ /\A[!#\$%&'*+.^_`|~0-9A-Za-z-]+\z/;
+        my $v = $in->{$k};
+        $v = '' unless defined $v;
+        $v = "$v";
+        $v =~ tr/\r\n\0//d;
+        $out{$k} = $v;
+    }
+    return \%out;
+}
+
 sub new ($class, %opts) {
-    my $headers = { %{ $opts{headers} // {} } };
+    my $headers = _clean_headers($opts{headers});
     return bless {
         status  => int($opts{status} // 200),
         headers => $headers,
@@ -62,7 +77,14 @@ sub header ($self, $name) {
     return undef;
 }
 
+sub set_header ($self, $name, $value) {
+    my $clean = _clean_headers({ $name => $value });
+    $self->{headers}{$_} = $clean->{$_} for keys %$clean;
+    return $self;
+}
+
 sub to_psgi ($self) {
+    $self->{headers} = _clean_headers($self->{headers});
     my @hdr_list;
     my $has_cl = 0;
     for my $k (sort keys %{ $self->{headers} }) {

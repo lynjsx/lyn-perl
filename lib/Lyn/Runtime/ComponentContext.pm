@@ -72,6 +72,18 @@ sub used_modules ($self)    { [ sort keys %{ $self->{used_modules} } ] }
 sub used_pl ($self)         { [ sort keys %{ $self->{used_pl} } ] }
 sub islands ($self)         { $self->{islands} }
 
+# JSON for an inline `<script type="application/json">`: escape every character that could end the script
+# element or switch the HTML tokenizer state (`</script>`, `<!--`), plus U+2028/2029 for older JS parsers.
+sub safe_json_for_script ($class_or_self, $data) {
+    my $json = $JSON->encode($data);
+    $json =~ s/</\\u003c/g;
+    $json =~ s/>/\\u003e/g;
+    $json =~ s/&/\\u0026/g;
+    $json =~ s/\x{2028}/\\u2028/g;
+    $json =~ s/\x{2029}/\\u2029/g;
+    return $json;
+}
+
 sub render_state_scripts ($self) {
     my $out = '';
     for my $isl (@{ $self->{islands} }) {
@@ -79,10 +91,27 @@ sub render_state_scripts ($self) {
             state => $isl->{state},
             props => $isl->{props},
         );
-        $payload{live} = $isl->{live} if $isl->{live} && %{ $isl->{live} };
-        my $json = $JSON->encode(\%payload);
-        $json =~ s{</}{<\\/}g;
-        $out .= qq{<script type="application/json" data-pe-state="$isl->{id}">$json</script>\n};
+        if (ref($isl->{live}) eq 'HASH' && %{ $isl->{live} }) {
+            # Each live() binding carries a signed grant for exactly the channels this render subscribed to,
+            # so /_lyn/live can serve them without making the channel public.
+            my %live;
+            for my $var (keys %{ $isl->{live} }) {
+                my $spec = $isl->{live}{$var};
+                if (ref($spec) eq 'HASH') {
+                    my %copy = %$spec;
+                    my $grant = Lyn::Runtime::LiveHub->sign_grant($spec->{channels});
+                    $copy{grant} = $grant if defined $grant;
+                    $live{$var} = \%copy;
+                } else {
+                    $live{$var} = $spec;
+                }
+            }
+            $payload{live} = \%live;
+        }
+        my $json = $self->safe_json_for_script(\%payload);
+        my $id = "$isl->{id}";
+        $id =~ s/[^A-Za-z0-9_:.-]//g;
+        $out .= qq{<script type="application/json" data-pe-state="$id">$json</script>\n};
     }
     return $out;
 }

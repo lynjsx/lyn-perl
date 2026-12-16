@@ -44,9 +44,16 @@ __lyn.extend('live', ({ lyn, report }) => {
     if (typeof lyn.callServer === 'function') {
       return lyn.callServer(fn, args || []);
     }
+    const headers = { 'Content-Type': 'application/json', 'X-Lyn-Rpc': '1' };
+    const xsrf = typeof document !== 'undefined' && typeof document.cookie === 'string'
+      ? document.cookie.match(/(?:^|;\s*)XSRF-TOKEN=([^;]*)/) : null;
+    if (xsrf) {
+      try { headers['X-XSRF-TOKEN'] = decodeURIComponent(xsrf[1]); } catch (_) {}
+    }
     const res = await fetch('/_lyn/rpc', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Lyn-Rpc': '1' },
+      credentials: 'same-origin',
+      headers,
       body: JSON.stringify({ fn, args: args || [] }),
     });
     const data = await res.json();
@@ -153,7 +160,11 @@ __lyn.extend('live', ({ lyn, report }) => {
     polling = true;
     try {
       const channels = Array.from(new Set(subs.map((s) => s.channel)));
-      const url = '/_lyn/live?channels=' + encodeURIComponent(channels.join(',')) + '&since=' + encodeURIComponent(String(cursor));
+      // Signed grants (minted during SSR) authorize exactly the channels each island subscribed to
+      const grants = Array.from(new Set(subs.map((s) => s.grant).filter(Boolean)));
+      const url = '/_lyn/live?channels=' + encodeURIComponent(channels.join(','))
+        + (grants.length ? '&grants=' + encodeURIComponent(grants.join(',')) : '')
+        + '&since=' + encodeURIComponent(String(cursor));
       const headers = { Accept: 'application/json' };
       if (etag) headers['If-None-Match'] = etag;
       const res = await fetch(url, { headers, cache: 'no-store' });
@@ -219,6 +230,7 @@ __lyn.extend('live', ({ lyn, report }) => {
           channel: String(ch),
           rpc: cfg.rpc ? String(cfg.rpc) : null,
           args: Array.isArray(cfg.args) ? cfg.args : [],
+          grant: cfg.grant ? String(cfg.grant) : '',
           el,
           inflight: false,
         });

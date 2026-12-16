@@ -22,6 +22,7 @@ sub new ($class, %opts) {
         remote_addr  => $opts{remote_addr} // '127.0.0.1',
         user         => $opts{user},
         route_params => $opts{route_params} // {},
+        body_too_large => $opts{body_too_large} ? 1 : 0,
         _parsed_q    => undef,
         _parsed_json => undef,
         _parsed_form => undef,
@@ -30,7 +31,10 @@ sub new ($class, %opts) {
     }, $class;
 }
 
-sub from_psgi ($class, $env) {
+# `max_body` (bytes): bodies above it are not read into memory; the request is flagged `body_too_large`
+# and Lyn::Http::App answers 413.
+sub from_psgi ($class, $env, %opts) {
+    my $max = $opts{max_body};
     my %headers;
     for my $k (keys %$env) {
         if ($k =~ /\AHTTP_(.+)\z/) {
@@ -43,23 +47,33 @@ sub from_psgi ($class, $env) {
     $headers{'content-length'} = $env->{CONTENT_LENGTH} if defined $env->{CONTENT_LENGTH};
 
     my $body = '';
+    my $too_large = 0;
     if (my $fh = $env->{'psgi.input'}) {
         my $cl = $env->{CONTENT_LENGTH};
-        if (defined $cl && $cl > 0) {
+        if (defined $cl && $cl =~ /\A\d+\z/ && $cl > 0) {
             my $rem = int($cl);
-            while ($rem > 0) {
-                my $buf = '';
-                my $n = $fh->read($buf, $rem);
-                last unless defined($n) && $n > 0;
-                $body .= $buf;
-                $rem -= $n;
+            if (defined($max) && $rem > $max) {
+                $too_large = 1;
+            } else {
+                while ($rem > 0) {
+                    my $buf = '';
+                    my $n = $fh->read($buf, $rem > 65536 ? 65536 : $rem);
+                    last unless defined($n) && $n > 0;
+                    $body .= $buf;
+                    $rem -= $n;
+                }
             }
-        } else {
+        } elsif (!defined($cl) || $cl eq '') {
             while (1) {
                 my $buf = '';
                 my $n = $fh->read($buf, 8192);
                 last unless defined($n) && $n > 0;
                 $body .= $buf;
+                if (defined($max) && length($body) > $max) {
+                    $too_large = 1;
+                    $body = '';
+                    last;
+                }
             }
         }
     }
@@ -70,8 +84,9 @@ sub from_psgi ($class, $env) {
         query_string => $env->{QUERY_STRING}   // '',
         headers      => \%headers,
         body         => $body,
-        remote_addr  => $env->{REMOTE_ADDR}    // '127.0.0.1',
+        remote_addr  => $env->{REMOTE_ADDR}    // '',
         user         => $env->{'lyn.user'},
+        body_too_large => $too_large,
     );
 }
 
@@ -81,6 +96,7 @@ sub query_string ($self) { $self->{query_string} }
 sub raw_body ($self)     { $self->{raw_body} }
 sub remote_addr ($self)  { $self->{remote_addr} }
 sub headers ($self)      { $self->{headers} }
+sub body_too_large ($self) { $self->{body_too_large} }
 
 sub header ($self, $name) {
     return $self->{headers}{ lc($name) };

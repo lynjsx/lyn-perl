@@ -172,6 +172,20 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, whenReady }) => {
 
     document.title = next.title;
     setMeta('lyn-layouts', after.join(','));
+    const nextPerms = metaContent(next, 'lyn-permissions');
+    if (nextPerms !== null) {
+      let curPerms = document.querySelector('meta[name="lyn-permissions"]');
+      if (!curPerms && document.head) {
+        curPerms = document.createElement('meta');
+        curPerms.setAttribute('name', 'lyn-permissions');
+        document.head.appendChild(curPerms);
+      }
+      if (curPerms) curPerms.setAttribute('content', nextPerms);
+      try {
+        const parsed = JSON.parse(nextPerms);
+        if (Array.isArray(parsed)) global.__lyn_permissions = parsed;
+      } catch (_) {}
+    }
     mergeHead(next);
 
     // onMount cleanups (intervals, listeners) of what leaves the page

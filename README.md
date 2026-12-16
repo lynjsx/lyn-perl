@@ -40,11 +40,26 @@ sub Notes() {
 | **Cron Scheduler** | `Lyn::Schedule` | 5-field cron matcher (`every_minute`, `hourly`, `daily_at`, `weekly`, `lynp schedule:run`) |
 | **Storage & S3/R2** | `Lyn::Storage` | `LocalDisk` + pure-Perl `Digest::SHA` / `HTTP::Tiny` AWS Signature V4 `S3Disk` (`put`, `get`, `delete_key`, `signed_url`) |
 | **Mailer** | `Lyn::Mail` | Component HTML emails (`deliver_component`), `ArrayDriver`, `LogDriver`, pure-Perl `SmtpDriver` |
-| **Auth & Security** | `Lyn::Auth` | Pure-Perl PBKDF2-HMAC-SHA256 passwords, HMAC-SHA256 signed sessions, CSRF, OAuth 2.0 PKCE, `$app->use` middleware |
+| **Auth & Security** | `Lyn::Auth`, `Lyn::Permissions` | Pure-Perl PBKDF2-HMAC-SHA256 passwords, HMAC-SHA256 signed sessions, CSRF, OAuth 2.0 PKCE, `$app->use` middleware, granular RBAC (`Lyn::Auth->can` delegation) |
+| **Admin Console & RBAC** | `Lyn::Admin`, `Lyn::Permissions` | Built-in `/_lyn/admin` (9 typed renderers, CSV Import/Export, Login + Localhost Admin Picker, SVG-only icons, fixed 9-guide Docs dock, Access Control tab) & Permission Objects (`<div permission="key">`, `isAllowed`/`is_allowed`, Roles & User Groups) |
 | **Realtime & Mesh** | `LiveHub`, `Events`, `Service` | Multiplexed ETag 304 + SSE `live()`, Domain Events, HMAC-signed microservice RPCs & `--split` |
-| **DX & Frameworks** | `Studio`, `Lsp`, `AppTester`, PSGI | Unified Lyn Studio (`/_lyn/studio`), LSP 3.17, `AppTester`, native PSGI 1.1, Mojolicious & Dancer2 helpers |
+| **DX & Frameworks** | `Studio`, `Lsp`, `AppTester`, PSGI | Unified Lyn Studio (`/_lyn/studio`) with topbar `Admin` link, LSP 3.17, `AppTester`, native PSGI 1.1, Mojolicious & Dancer2 helpers |
+
+## Application Admin Console (`/_lyn/admin`) & Granular RBAC
+
+Lyn Perl ships a zero-dependency **Application Admin Console** at `/_lyn/admin` that runs in both development and production alongside a **Granular RBAC** engine:
+
+- **9 typed renderers**: `stats`, `table`, `chart`, `log`, `detail`, `form`, `import`, `action`, and `custom` — auto-discovered by convention or configured with `admin(...)` and `Lyn::Admin->register(...)`.
+- **CSV Import & Export**: drag-and-drop CSV upload, Paste CSV preview, Download Template CSV, and paired Export/Import toolbars.
+- **Built-in Login & Localhost Admin Picker**: rate-limited login (`/_lyn/admin/login`), HMAC-signed `HttpOnly` sessions, fail-closed production enforcement, and one-click localhost dev sign-in for admin-role accounts.
+- **SVG-only UI & Built-in Docs**: 23 crisp SVG icons (zero emojis), a fixed bottom 9-guide `Documentation` dock on every tab, and contextual `Tab Docs` panels.
+- **Access Control tab & Permission Objects**: declare permissions directly in `.lynp` JSX (`<div permission="tasks.delete">`, `<BillingPanel permission="billing.view" />`), on components/endpoints (`permission('analytics.view')`), or in code (`isAllowed('tasks.create')` / `is_allowed('tasks.create')`), then assign them to **Roles** and **User Groups** in `/_lyn/admin#rbac`.
+
+See the full [Admin Console (`/_lyn/admin`) & Granular RBAC](docs/admin.md) guide.
 
 ## Documentation
+
+> Online docs: [lynjsx.com/perl/docs](https://lynjsx.com/perl/docs) · AI / LLM reference: [llms.txt](llms.txt)
 
 ### Getting Started
 - [Getting Started, Config & `.env`](docs/getting-started.md)
@@ -66,6 +81,7 @@ sub Notes() {
 - [File Uploads, Local Disk & S3/R2 Storage](docs/uploads-and-storage.md)
 - [Mailer & Component HTML Emails](docs/mail.md)
 - [Auth, Signed Sessions, CSRF & OAuth 2.0](docs/auth-and-middleware.md)
+- [Admin Console (/_lyn/admin) & Granular RBAC](docs/admin.md)
 
 ### Realtime & Scale
 - [Realtime `live()` Subscriptions & LiveHub](docs/live.md)

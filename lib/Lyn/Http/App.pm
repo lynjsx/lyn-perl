@@ -14,7 +14,9 @@ use JSON::PP qw(encode_json);
 use Lyn::Config;
 use Lyn::Project;
 use Lyn::Errors;
+use Lyn::Env;
 use Lyn::Studio;
+use Lyn::AdminPanel;
 use Lyn::Service;
 use Lyn::Http::Request;
 use Lyn::Http::Response;
@@ -52,14 +54,66 @@ sub new ($class, %opts) {
     my $project = $opts{project} // Lyn::Project->new($config)->load;
     my $profiler = Lyn::RequestProfiler->new;
     my $studio   = Lyn::Studio->new($project, $profiler);
+    my $admin;
+    if ($config->dev && $config->admin && !Lyn::Env->is_production) {
+        $admin = Lyn::AdminPanel->new(
+            project            => $project,
+            allow_loopback_dev => 1,
+            studio_url         => ($config->studio ? '/_lyn/studio' : undef),
+            rpc_path           => $config->rpc_path,
+        );
+    }
     return bless {
         config      => $config,
         project     => $project,
         profiler    => $profiler,
         studio      => $studio,
+        admin       => $admin,
         middlewares => [],
     }, $class;
 }
+
+sub admin ($self, %opts) {
+    my $has_sec = (
+        defined($opts{guard})
+        || defined($opts{ability})
+        || defined($opts{authenticate})
+        || Lyn::AdminPanel->has_env_credentials
+    ) ? 1 : 0;
+    if (Lyn::Env->is_production && !$has_sec) {
+        die "Lyn::Http::App->admin() requires guard => ..., ability => ..., authenticate => ..., or LYN_ADMIN_PASSWORD/LYN_ADMIN_PASSWORD_HASH in production\n";
+    }
+    my $allow_dev = (!Lyn::Env->is_production && $self->{config}->dev) ? 1 : 0;
+    my $studio_url = (!Lyn::Env->is_production && $self->{config}->dev && $self->{config}->studio)
+        ? '/_lyn/studio'
+        : undef;
+    $self->{admin} = Lyn::AdminPanel->new(
+        project            => $self->{project},
+        allow_loopback_dev => $allow_dev,
+        studio_url         => $studio_url,
+        rpc_path           => $self->{config}->rpc_path,
+        %opts,
+    );
+    return $self;
+}
+
+sub hot ($self, %opts) {
+    $self->{config}{dev}    = 1;
+    $self->{config}{studio} = 1;
+    $self->{config}{admin}  = 1;
+    if (!$self->{admin}) {
+        $self->{admin} = Lyn::AdminPanel->new(
+            project            => $self->{project},
+            allow_loopback_dev => (Lyn::Env->is_production ? 0 : 1),
+            studio_url         => '/_lyn/studio',
+            rpc_path           => $self->{config}->rpc_path,
+            %opts,
+        );
+    }
+    return $self;
+}
+
+sub admin_panel ($self) { $self->{admin} }
 
 sub use ($self, $mw) {
     push @{ $self->{middlewares} }, $mw;
@@ -132,6 +186,12 @@ sub _dispatch ($self, $req) {
     my $path   = $req->path;
     my $method = $req->method;
 
+    # Populate request user from signed lyn_admin_session cookie when admin panel is active
+    if ($self->{admin} && !defined($req->user)) {
+        my $admin_u = $self->{admin}->decode_admin_cookie($req);
+        $req->user($admin_u) if defined $admin_u;
+    }
+
     # 1. Health endpoint (version details only in dev)
     if ($path eq '/_lyn/health') {
         return Lyn::Http::Response->json({ ok => JSON::PP::true, framework => 'lyn-perl' }, headers => { 'Cache-Control' => 'no-store' })
@@ -150,6 +210,11 @@ sub _dispatch ($self, $req) {
         return Lyn::Http::Response->json({ error => 'Lyn Studio is only available from localhost' }, status => 403)
             unless $self->_studio_client_allowed($req);
         return $self->{studio}->handle($req);
+    }
+
+    # 2b. Built-in Application Admin Console (`/_lyn/admin*` or custom prefix)
+    if ($self->{admin} && $self->{admin}->handles($path)) {
+        return $self->{admin}->handle($req);
     }
 
     # 3. Runtime JS assets (`/_lyn/assets/*.js`)
@@ -294,15 +359,15 @@ sub _rpc_guard ($self, $req) {
     return undef;
 }
 
-# Enforces `auth(...)` on the page component and every layout wrapping it.
+# Enforces `auth(...)` and `permission(...)` on the page component and every layout wrapping it.
 sub _page_guard ($self, $route, $req) {
     my $comps = $self->{project}->components;
-    my @auths = grep { defined } map { ($comps->{$_} // {})->{auth} } ($route->{comp}, @{ $route->{layouts} // [] });
-    return undef unless @auths;
+    my @names = ($route->{comp}, @{ $route->{layouts} // [] });
+    my @auths = grep { defined } map { ($comps->{$_} // {})->{auth} } @names;
+    my @perms = map { @{ ($comps->{$_} // {})->{permissions} // [] } } @names;
+    return undef unless @auths || @perms;
     my $reg = $self->{project}->server_registry;
-    for my $auth (@auths) {
-        eval { $reg->authorize($auth, $req->user, $req); 1 } and next;
-        my $err = $@;
+    my $fail = sub ($err) {
         my $status = (blessed($err) && $err->can('status')) ? $err->status : 403;
         my $login = $self->{config}->login_path;
         if ($status == 401 && defined($login) && length($login)) {
@@ -313,6 +378,13 @@ sub _page_guard ($self, $route, $req) {
         }
         my $msg = $status == 401 ? 'Authentication required' : 'Forbidden';
         return Lyn::Http::Response->html("<!doctype html><title>$status</title><h1>$status $msg</h1>", status => $status);
+    };
+    for my $auth (@auths) {
+        eval { $reg->authorize($auth, $req->user, $req); 1 } and next;
+        return $fail->($@);
+    }
+    if (@perms) {
+        eval { $reg->authorize_permissions(\@perms, $req->user); 1 } or return $fail->($@);
     }
     return undef;
 }
@@ -438,6 +510,7 @@ sub _handle_live ($self, $req) {
 sub _handle_endpoint ($self, $ep, $params, $req) {
     my $reg = $self->{project}->server_registry;
     $reg->authorize($ep->{auth}, $req->user, $req);
+    $reg->authorize_permissions($ep->{permissions}, $req->user);
     $reg->throttle("route:$ep->{name}", $ep->{rate_limit}, $req->remote_addr);
 
     my $ctx = Lyn::Runtime::ComponentContext->new(
@@ -448,15 +521,54 @@ sub _handle_endpoint ($self, $ep, $params, $req) {
 
     local $Lyn::Project::ACTIVE_PROJECT = $self->{project};
     my $res = Lyn::Runtime::ComponentContext->with_context($ctx, sub {
-        my @call_args;
+        my (@call_args, @present);
+        my $q     = $req->query;
+        my $j     = ($req->content_type =~ /json/i) ? $req->json : undef;
+        my $files = $req->files;
+        my $form  = $req->form;
         for my $p (@{ $ep->{fn_params} // [] }) {
-            if ($p->{name} eq 'req' || $p->{name} eq 'request') {
+            my $n = $p->{name};
+            if ($n eq 'req' || $n eq 'request') {
                 push @call_args, $req;
-            } elsif (exists $params->{ $p->{name} }) {
-                push @call_args, $params->{ $p->{name} };
+                push @present, 1;
+            } elsif (exists $params->{$n}) {
+                push @call_args, $params->{$n};
+                push @present, 1;
+            } elsif (exists $q->{$n}) {
+                my $v = $q->{$n};
+                if (ref($ep->{admin}) eq 'HASH' && ref($ep->{admin}{fields}) eq 'HASH'
+                    && ref($ep->{admin}{fields}{$n}) eq 'HASH'
+                    && ($ep->{admin}{fields}{$n}{type} // '') eq 'checkbox') {
+                    $v = (defined($v) && lc("$v") !~ /\A(?:0|false|no|off|)\z/) ? 1 : 0;
+                }
+                push @call_args, $v;
+                push @present, 1;
+            } elsif (ref($j) eq 'HASH' && exists $j->{$n}) {
+                push @call_args, $j->{$n};
+                push @present, 1;
+            } elsif (exists $files->{$n}) {
+                push @call_args, $files->{$n};
+                push @present, 1;
+            } elsif (exists $form->{$n}) {
+                my $v = $form->{$n};
+                if (ref($ep->{admin}) eq 'HASH' && ref($ep->{admin}{fields}) eq 'HASH'
+                    && ref($ep->{admin}{fields}{$n}) eq 'HASH'
+                    && ($ep->{admin}{fields}{$n}{type} // '') eq 'checkbox') {
+                    $v = (defined($v) && lc("$v") !~ /\A(?:0|false|no|off|)\z/) ? 1 : 0;
+                }
+                push @call_args, $v;
+                push @present, 1;
+            } elsif ($p->{optional}) {
+                push @call_args, Lyn::AdminPanel::_eval_default_literal($p->{default});
+                push @present, 0;
             } else {
-                push @call_args, $req->param($p->{name});
+                push @call_args, undef;
+                push @present, 1;
             }
+        }
+        while (@call_args && !$present[-1]) {
+            pop @call_args;
+            pop @present;
         }
         return $ep->{sub}->(@call_args);
     });

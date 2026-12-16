@@ -31,29 +31,53 @@ sub analyze ($self) {
     $self->{jsx}      = $jsx;
 
     my (@components, @functions, @top_level);
-    my ($pending_route, $pending_auth, $pending_rate);
+    my ($pending_route, $pending_auth, $pending_rate, $pending_admin, $pending_doc);
+    my @pending_perms;
 
     my $pos = 0;
     my $len = length($src);
 
     while ($pos < $len) {
-        # Skip whitespace and comments
-        if (substr($src, $pos) =~ /\A([ \t\r\n]+|#[^\n]*)/) {
-            $pos += length($1);
+        # Skip whitespace and capture doc comments / `# @[Admin(...)]` / `# @[Permission(...)]`
+        if (substr($src, $pos) =~ /\A([ \t\r\n]+)/) {
+            my $ws = $1;
+            $pos += length($ws);
+            # A blank line clears any uncommitted doc comment above
+            if ($ws =~ /\n[ \t]*\n/ && !defined($pending_route) && !defined($pending_auth) && !defined($pending_rate) && !defined($pending_admin) && !@pending_perms) {
+                $pending_doc = undef;
+            }
+            next;
+        }
+        if (substr($src, $pos) =~ /\A(#[^\n]*)/) {
+            my $cmt = $1;
+            $pos += length($cmt);
+            if ($cmt =~ /\A#\s*\@\[Permission\((.*)\)\]\s*\z/i) {
+                my $p = _parse_annotation('permission', "permission($1);");
+                push @pending_perms, $p if defined $p;
+            } elsif ($cmt =~ /\A#\s*\@\[Admin\((.*)\)\]\s*\z/i) {
+                $pending_admin = _parse_annotation('admin', "admin($1);");
+            } elsif (!defined($pending_doc)) {
+                my $txt = $cmt;
+                $txt =~ s/\A#+\s*//;
+                $txt =~ s/\s+\z//;
+                $pending_doc = $txt if length($txt) && $txt !~ /\A[-=*_]{3,}\z/;
+            }
             next;
         }
 
         my $line = 1 + (() = substr($src, 0, $pos) =~ /\n/g);
         my $rest = substr($src, $pos);
 
-        # Top-level annotations right above `sub`: route(...); auth(...); rate_limit(...);
-        if ($rest =~ /\A(route|auth|rate_limit)\s*\(/) {
+        # Top-level annotations right above `sub`: route(...); auth(...); rate_limit(...); admin(...); permission(...);
+        if ($rest =~ /\A(route|auth|rate_limit|admin|permission)\s*\(/) {
             my $kw = $1;
             my ($stmt, $end_pos) = _read_statement($src, $pos);
             my $ann = _parse_annotation($kw, $stmt);
-            if ($kw eq 'route')         { $pending_route = $ann; }
-            elsif ($kw eq 'auth')       { $pending_auth  = $ann; }
-            elsif ($kw eq 'rate_limit') { $pending_rate  = $ann; }
+            if ($kw eq 'route')           { $pending_route = $ann; }
+            elsif ($kw eq 'auth')         { $pending_auth  = $ann; }
+            elsif ($kw eq 'rate_limit')   { $pending_rate  = $ann; }
+            elsif ($kw eq 'admin')        { $pending_admin = $ann; }
+            elsif ($kw eq 'permission')   { push @pending_perms, $ann if defined $ann; }
             $pos = $end_pos;
             next;
         }
@@ -74,14 +98,17 @@ sub analyze ($self) {
 
             if ($name =~ /\A[A-Z]/) {
                 my $comp = $self->_analyze_component(
-                    name       => $name,
-                    params     => $params,
-                    body       => $body,
-                    line       => $line,
-                    body_line  => $body_line,
-                    route      => $pending_route,
-                    auth       => $pending_auth,
-                    rate_limit => $pending_rate,
+                    name        => $name,
+                    params      => $params,
+                    body        => $body,
+                    line        => $line,
+                    body_line   => $body_line,
+                    route       => $pending_route,
+                    auth        => $pending_auth,
+                    rate_limit  => $pending_rate,
+                    admin       => $pending_admin,
+                    permissions => [@pending_perms],
+                    doc         => $pending_doc // '',
                 );
                 push @components, $comp;
             } else {
@@ -94,18 +121,23 @@ sub analyze ($self) {
                     route                => $pending_route,
                     auth                 => $pending_auth,
                     rate_limit           => $pending_rate,
+                    admin                => $pending_admin,
+                    permissions          => [@pending_perms],
+                    doc                  => $pending_doc // '',
                     called_from_handlers => 0,
                     can_run_in_browser   => 0,
                 };
             }
 
-            ($pending_route, $pending_auth, $pending_rate) = (undef, undef, undef);
+            ($pending_route, $pending_auth, $pending_rate, $pending_admin, $pending_doc) = (undef, undef, undef, undef, undef);
+            @pending_perms = ();
             $pos = $brace_end + 1;
             next;
         }
 
         # Other top-level statement (`use ...;`, `our ...;`, etc.)
-        ($pending_route, $pending_auth, $pending_rate) = (undef, undef, undef);
+        ($pending_route, $pending_auth, $pending_rate, $pending_admin, $pending_doc) = (undef, undef, undef, undef, undef);
+        @pending_perms = ();
         my ($stmt, $end_pos) = _read_statement($src, $pos);
         push @top_level, { code => $stmt, line => $line } if $stmt =~ /\S/;
         $pos = $end_pos > $pos ? $end_pos : $pos + 1;
@@ -113,7 +145,13 @@ sub analyze ($self) {
 
     my %fn_by_name = map { $_->{name} => $_ } @functions;
     for my $fn (@functions) {
-        $fn->{can_run_in_browser} = (!defined($fn->{route}) && !defined($fn->{auth}) && _pure_browser_fn($fn->{body})) ? 1 : 0;
+        $fn->{can_run_in_browser} = (
+            !defined($fn->{route})
+            && !defined($fn->{auth})
+            && !defined($fn->{admin})
+            && !@{ $fn->{permissions} // [] }
+            && _pure_browser_fn($fn->{body})
+        ) ? 1 : 0;
     }
 
     # Prop-derived locals are only browser-computable when they call no server-side function
@@ -272,6 +310,9 @@ sub _analyze_component ($self, %args) {
         route          => $args{route},
         auth           => $args{auth},
         rate_limit     => $args{rate_limit},
+        admin          => $args{admin},
+        permissions    => $args{permissions} // [],
+        doc            => $args{doc}         // '',
     };
 }
 
@@ -418,7 +459,118 @@ sub _parse_annotation ($kw, $stmt) {
         }
         return { max => $max, per => $per };
     }
+    if ($kw eq 'admin') {
+        my %opts;
+        for (my $i = 0; $i < @parts; $i++) {
+            if ($parts[$i] =~ /\A['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?\s*=>\s*(.+)\z/s) {
+                $opts{$1} = _parse_perl_literal($2);
+            } elsif ($parts[$i] =~ /\A([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)\z/s) {
+                $opts{$1} = _parse_perl_literal($2);
+            } elsif ($i + 1 < @parts && $parts[$i] =~ /\A['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?\z/) {
+                $opts{$1} = _parse_perl_literal($parts[++$i]);
+            }
+        }
+        return \%opts;
+    }
+    if ($kw eq 'permission') {
+        return undef unless @parts;
+        my %opts = (
+            key         => '',
+            label       => '',
+            group       => '',
+            category    => '',
+            description => '',
+            fallback    => '',
+            enforce     => 1,
+        );
+        my $first = $parts[0];
+        my $start = 0;
+        if ($first !~ /\A['"]?[A-Za-z_][A-Za-z0-9_]*['"]?\s*(?:=>|:)/) {
+            $opts{key} = _unquote($first);
+            $start = 1;
+        }
+        for (my $i = $start; $i < @parts; $i++) {
+            if ($parts[$i] =~ /\A['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?\s*=>\s*(.+)\z/s) {
+                $opts{$1} = _parse_perl_literal($2);
+            } elsif ($parts[$i] =~ /\A([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)\z/s) {
+                $opts{$1} = _parse_perl_literal($2);
+            } elsif ($i + 1 < @parts && $parts[$i] =~ /\A['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?\z/) {
+                $opts{$1} = _parse_perl_literal($parts[++$i]);
+            }
+        }
+        $opts{key} =~ s/^\s+|\s+$//g if defined $opts{key};
+        return undef unless defined($opts{key}) && length($opts{key});
+        $opts{category} = $opts{group} if !length($opts{category} // '') && length($opts{group} // '');
+        return \%opts;
+    }
     return undef;
+}
+
+my %ADMIN_TYPE_CONST = (
+    TABLE  => 'table',
+    STATS  => 'stats',
+    FORM   => 'form',
+    ACTION => 'action',
+    LOG    => 'log',
+    DETAIL => 'detail',
+    CHART  => 'chart',
+    IMPORT => 'import',
+    CUSTOM => 'custom',
+);
+
+sub _parse_perl_literal ($raw) {
+    return undef unless defined $raw;
+    my $s = "$raw";
+    $s =~ s/^\s+|\s+$//g;
+    return undef if $s eq '' || $s eq 'undef' || $s eq 'null';
+    return 1 if $s eq 'true' || $s eq 'JSON::PP::true';
+    return 0 if $s eq 'false' || $s eq 'JSON::PP::false';
+    if ($s =~ /\A(?:Lyn::)?Admin(?:::|->)([A-Z]+)\z/ && exists $ADMIN_TYPE_CONST{$1}) {
+        return $ADMIN_TYPE_CONST{$1};
+    }
+    if ($s =~ /\A-?\d+\z/) {
+        return int($s);
+    }
+    if ($s =~ /\A-?\d+\.\d+\z/) {
+        return $s + 0;
+    }
+    if ($s =~ /\A'(.*)'\z/s) {
+        my $inner = $1;
+        $inner =~ s/\\'/'/g;
+        $inner =~ s/\\\\/\\/g;
+        return $inner;
+    }
+    if ($s =~ /\A"(.*)"\z/s) {
+        my $inner = $1;
+        $inner =~ s/\\n/\n/g;
+        $inner =~ s/\\t/\t/g;
+        $inner =~ s/\\r/\r/g;
+        $inner =~ s/\\"/"/g;
+        $inner =~ s/\\\\/\\/g;
+        return $inner;
+    }
+    if ($s =~ /\A\[(.*)\]\z/s) {
+        my $inner = $1;
+        return [ map { _parse_perl_literal($_) } _split_args($inner) ];
+    }
+    if ($s =~ /\A\{(.*)\}\z/s) {
+        my $inner = $1;
+        my %h;
+        my @items = _split_args($inner);
+        for (my $i = 0; $i < @items; $i++) {
+            if ($items[$i] =~ /\A(.+?)\s*=>\s*(.+)\z/s) {
+                my ($k, $v) = ($1, $2);
+                $k =~ s/^\s+|\s+$//g;
+                $k = _unquote($k);
+                $h{$k} = _parse_perl_literal($v);
+            } elsif ($i + 1 < @items) {
+                my $k = _unquote($items[$i]);
+                $h{$k} = _parse_perl_literal($items[++$i]);
+            }
+        }
+        return \%h;
+    }
+    return _unquote($s);
 }
 
 sub _parse_params ($raw) {

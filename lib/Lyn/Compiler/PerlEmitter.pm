@@ -197,6 +197,15 @@ sub _emit_component ($self, $comp) {
         push @header, "    my \$$pn = exists \$__lyn_props->{'$pn'} ? \$__lyn_props->{'$pn'} : ($def);";
     }
 
+    # Component-level `permission(...)` enforcement
+    for my $perm (@{ $comp->{permissions} // [] }) {
+        next unless ref($perm) eq 'HASH';
+        next if exists($perm->{enforce}) && !$perm->{enforce};
+        my $pkey = _perl_sq($perm->{key} // '');
+        my $fb   = _perl_sq($perm->{fallback} // '');
+        push @header, "    return raw_html($fb) unless Lyn::Permissions::allowed($pkey);";
+    }
+
     if ($is_interactive) {
         push @header, "    my \$__lyn_ctx = Lyn::Runtime::ComponentContext->current;";
         push @header, "    my \$__lyn_id  = \$__lyn_ctx ? \$__lyn_ctx->next_island_id : 'i1';";
@@ -364,10 +373,11 @@ sub _emit_static_jsx ($self, $node) {
     }
     if ($t eq 'element') {
         my $tag = $node->{tag};
+        my ($perm_attr, @rest_attrs) = _extract_permission_attr($node->{attrs});
         my @parts = (_perl_sq("<$tag"));
         my $html_attr_expr;
 
-        for my $a (@{ $node->{attrs} }) {
+        for my $a (@rest_attrs) {
             next if $a->{name} =~ /\Aon[A-Z]/;
             if ($a->{name} eq 'html') {
                 $html_attr_expr = $a->{kind} eq 'string'
@@ -398,7 +408,8 @@ sub _emit_static_jsx ($self, $node) {
             }
             push @parts, _perl_sq("</$tag>");
         }
-        return "raw_html(" . join(' . ', @parts) . ")";
+        my $el_expr = "raw_html(" . join(' . ', @parts) . ")";
+        return $self->_wrap_permission_guard($perm_attr, $el_expr);
     }
     if ($t eq 'component') {
         return $self->_emit_component_call($node, undef, undef, 0);
@@ -448,6 +459,7 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
     }
     if ($t eq 'element') {
         my $tag = $node->{tag};
+        my ($perm_attr, @rest_attrs) = _extract_permission_attr($node->{attrs});
         my @parts = (_perl_sq("<$tag"));
 
         # Tag root element with island data attributes
@@ -458,7 +470,7 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
 
         # Check if this element needs a data-pe-e ID (has events or reactive attributes)
         my (@ev_attrs, @react_attrs);
-        for my $a (@{ $node->{attrs} }) {
+        for my $a (@rest_attrs) {
             if ($a->{name} =~ /\Aon([A-Z]\w*)\z/) {
                 push @ev_attrs, [ lc($1), $a ];
             } elsif ($a->{kind} eq 'expr' && $self->_expr_reactive($a->{value}, $reactive)) {
@@ -480,7 +492,7 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
         }
 
         my $html_attr_expr;
-        for my $a (@{ $node->{attrs} }) {
+        for my $a (@rest_attrs) {
             next if $a->{name} =~ /\Aon[A-Z]/;
             if ($a->{name} eq 'html') {
                 $html_attr_expr = $a->{kind} eq 'string'
@@ -511,7 +523,8 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
             }
             push @parts, _perl_sq("</$tag>");
         }
-        return "raw_html(" . join(' . ', @parts) . ")";
+        my $el_expr = "raw_html(" . join(' . ', @parts) . ")";
+        return $self->_wrap_permission_guard($perm_attr, $el_expr);
     }
     if ($t eq 'component') {
         return $self->_emit_component_call($node, $plan, $reactive, 1);
@@ -521,8 +534,9 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
 
 sub _emit_component_call ($self, $node, $plan, $reactive, $is_interactive) {
     my $cname = $node->{name};
+    my ($perm_attr, @rest_attrs) = _extract_permission_attr($node->{attrs});
     my @pairs;
-    for my $a (@{ $node->{attrs} }) {
+    for my $a (@rest_attrs) {
         my $k = _perl_sq($a->{name});
         my $v;
         if ($a->{kind} eq 'bool') {
@@ -543,7 +557,34 @@ sub _emit_component_call ($self, $node, $plan, $reactive, $is_interactive) {
         } @{ $node->{children} };
         push @pairs, "'children' => raw_html(" . join(' . ', @kids) . ")";
     }
-    return "Lyn::Project::render_component(" . _perl_sq($cname) . ", { " . join(', ', @pairs) . " })";
+    my $call = "Lyn::Project::render_component(" . _perl_sq($cname) . ", { " . join(', ', @pairs) . " })";
+    return $self->_wrap_permission_guard($perm_attr, $call);
+}
+
+sub _extract_permission_attr ($attrs) {
+    my ($perm, @rest);
+    for my $a (@{ $attrs // [] }) {
+        if ($a->{name} eq 'permission' && !defined($perm)) {
+            $perm = $a;
+        } else {
+            push @rest, $a;
+        }
+    }
+    return ($perm, @rest);
+}
+
+sub _wrap_permission_guard ($self, $perm_attr, $expr) {
+    return $expr unless defined $perm_attr;
+    my $key_expr;
+    if ($perm_attr->{kind} eq 'string') {
+        $key_expr = _perl_sq($perm_attr->{value});
+    } elsif ($perm_attr->{kind} eq 'expr') {
+        my $vc = $self->_static_jsx_in($perm_attr->{value});
+        $key_expr = "scalar(" . $self->_do_block($vc, $perm_attr->{code_line} // $perm_attr->{line}) . ")";
+    } else {
+        return $expr;
+    }
+    return "(Lyn::Permissions::allowed($key_expr) ? ($expr) : raw_html(''))";
 }
 
 sub _expr_reactive ($self, $code, $reactive) {

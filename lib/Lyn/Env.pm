@@ -63,6 +63,8 @@ sub bool ($class, $key, $default = 0) {
 sub is_production ($class = __PACKAGE__) {
     my $lyn = $ENV{LYN_ENV};
     return lc($lyn) eq 'production' ? 1 : 0 if defined($lyn) && length($lyn);
+    my $app = $ENV{APP_ENV};
+    return lc($app) eq 'production' ? 1 : 0 if defined($app) && length($app);
     my $plack = lc($ENV{PLACK_ENV} // '');
     return 1 if $plack eq 'deployment' || $plack eq 'production';
     return 1 if lc($ENV{MOJO_MODE} // '') eq 'production';

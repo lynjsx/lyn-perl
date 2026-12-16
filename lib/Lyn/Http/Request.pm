@@ -155,6 +155,8 @@ sub param ($self, $key) {
         my $j = $self->json;
         return $j->{$key} if ref($j) eq 'HASH' && exists $j->{$key};
     }
+    my $files = $self->files;
+    return $files->{$key} if exists $files->{$key};
     my $f = $self->form;
     return $f->{$key} if exists $f->{$key};
     return undef;

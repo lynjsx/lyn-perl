@@ -13,6 +13,7 @@ use Digest::SHA qw(sha1_hex);
 use JSON::PP qw(encode_json decode_json);
 
 use Lyn::Errors;
+use Lyn::Permissions;
 use Lyn::Compiler::FileCompiler;
 use Lyn::Runtime::ServerRegistry;
 use Lyn::Runtime::BrowserRuntime;
@@ -29,11 +30,12 @@ our $PKG_SEQ = 0;
 sub new ($class, $config) {
     return bless {
         config       => $config,
-        files        => {},    # path => { mtime, compiled }
-        components   => {},    # Name => { package, sub, js, meta, file, line, route, auth }
-        page_routes  => [],    # [ { pattern, regex, params, comp, layouts, file } ]
-        endpoints    => [],    # [ { pattern, regex, params, methods, name, sub, auth, rate_limit, file } ]
-        not_found    => undef,
+        files           => {},    # path => { mtime, compiled }
+        components      => {},    # Name => { package, sub, js, meta, file, line, route, auth, permissions, admin, doc }
+        page_routes     => [],    # [ { pattern, regex, params, comp, layouts, file } ]
+        endpoints       => [],    # [ { pattern, regex, params, methods, name, sub, auth, permissions, admin, doc, rate_limit, file } ]
+        admin_functions => {},    # name => { name, sub, params, auth, permissions, admin, doc, rate_limit, file, line }
+        not_found       => undef,
         server_reg   => Lyn::Runtime::ServerRegistry->new,
         live_hub     => Lyn::Runtime::LiveHub->global,
         bootstrapped => 0,
@@ -47,6 +49,7 @@ sub live_hub ($self)        { $self->{live_hub} }
 sub components ($self)      { $self->{components} }
 sub page_routes ($self)     { $self->{page_routes} }
 sub endpoints ($self)       { $self->{endpoints} }
+sub admin_functions ($self) { $self->{admin_functions} }
 sub files ($self)           { $self->{files} }
 sub version_hash ($self)    { $self->{last_version} }
 
@@ -109,10 +112,11 @@ sub _discover_files ($self) {
 sub rebuild ($self) {
     my $paths = $self->_discover_files;
 
-    $self->{components}  = {};
-    $self->{page_routes} = [];
-    $self->{endpoints}   = [];
-    $self->{not_found}   = undef;
+    $self->{components}      = {};
+    $self->{page_routes}     = [];
+    $self->{endpoints}       = [];
+    $self->{admin_functions} = {};
+    $self->{not_found}       = undef;
     $self->{server_reg}  = Lyn::Runtime::ServerRegistry->new;
     my %new_files;
     my @hashes;
@@ -136,17 +140,20 @@ sub rebuild ($self) {
             my $cname = $comp->{name};
             my $subref = do { no strict 'refs'; \&{"${pkg}::${cname}"} };
             $self->{components}{$cname} = {
-                name       => $cname,
-                package    => $pkg,
-                sub        => $subref,
-                js         => $compiled->{js_components}{$cname} // '',
-                browser_fn => $compiled->{js_browser_fn}         // '',
-                meta       => $compiled->{meta}{$cname}          // { interactive => 0, modules => [], pl => [] },
-                file       => $path,
-                line       => $comp->{line},
-                route      => $comp->{route},
-                auth       => $comp->{auth},
-                params     => $comp->{params},
+                name        => $cname,
+                package     => $pkg,
+                sub         => $subref,
+                js          => $compiled->{js_components}{$cname} // '',
+                browser_fn  => $compiled->{js_browser_fn}         // '',
+                meta        => $compiled->{meta}{$cname}          // { interactive => 0, modules => [], pl => [] },
+                file        => $path,
+                line        => $comp->{line},
+                route       => $comp->{route},
+                auth        => $comp->{auth},
+                permissions => $comp->{permissions} // [],
+                admin       => $comp->{admin},
+                doc         => $comp->{doc} // '',
+                params      => $comp->{params},
             };
 
             # Explicit `route('/path');` annotation on a component
@@ -172,35 +179,81 @@ sub rebuild ($self) {
                 my $pat = $fn->{route}{path};
                 my ($rx, $pnames) = _compile_route_pattern($pat);
                 push @{ $self->{endpoints} }, {
-                    pattern    => $pat,
-                    regex      => $rx,
-                    params     => $pnames,
-                    fn_params  => $fn->{params},
-                    methods    => $fn->{route}{methods},
-                    name       => $fname,
-                    sub        => $subref,
-                    auth       => $fn->{auth},
-                    rate_limit => $fn->{rate_limit},
-                    file       => $path,
-                    line       => $fn->{line},
+                    pattern     => $pat,
+                    regex       => $rx,
+                    params      => $pnames,
+                    fn_params   => $fn->{params},
+                    methods     => $fn->{route}{methods},
+                    name        => $fname,
+                    sub         => $subref,
+                    auth        => $fn->{auth},
+                    permissions => $fn->{permissions} // [],
+                    admin       => $fn->{admin},
+                    doc         => $fn->{doc} // '',
+                    rate_limit  => $fn->{rate_limit},
+                    file        => $path,
+                    line        => $fn->{line},
                 };
             }
             # Lowercase subs are server functions callable over RPC. `route()` endpoints are reachable only via
             # their HTTP route (method + guards), and `_private` helpers are never exposed (see ServerRegistry).
             next if defined $fn->{route};
+            # Admin-only functions annotated with `admin(...)` and NOT called from browser JSX stay private to `/_lyn/admin`!
+            if (defined($fn->{admin}) && !$fn->{called_from_handlers}) {
+                $self->{admin_functions}{$fname} = {
+                    name        => $fname,
+                    sub         => $subref,
+                    file        => $path,
+                    line        => $fn->{line},
+                    params      => $fn->{params},
+                    auth        => $fn->{auth},
+                    permissions => $fn->{permissions} // [],
+                    admin       => $fn->{admin},
+                    doc         => $fn->{doc} // '',
+                    rate_limit  => $fn->{rate_limit},
+                };
+                next;
+            }
             $self->{server_reg}->register(
                 $fname,
                 $subref,
-                file       => $path,
-                line       => $fn->{line},
-                params     => $fn->{params},
-                auth       => $fn->{auth},
-                rate_limit => $fn->{rate_limit},
+                file        => $path,
+                line        => $fn->{line},
+                params      => $fn->{params},
+                auth        => $fn->{auth},
+                permissions => $fn->{permissions} // [],
+                admin       => $fn->{admin},
+                doc         => $fn->{doc} // '',
+                rate_limit  => $fn->{rate_limit},
             );
         }
     }
 
     $self->{files} = \%new_files;
+
+    # Promote any `admin(...)` function referenced from a component's browser JS (even in another file)
+    # from private `admin_functions` into the public `server_reg` RPC registry.
+    if (%{ $self->{admin_functions} }) {
+        my $all_js = join("\n", map { $_->{js} // '' } values %{ $self->{components} });
+        for my $fname (keys %{ $self->{admin_functions} }) {
+            if ($all_js =~ /\b\Q$fname\E\s*\(/) {
+                my $af = delete $self->{admin_functions}{$fname};
+                $self->{server_reg}->register(
+                    $fname,
+                    $af->{sub},
+                    file        => $af->{file},
+                    line        => $af->{line},
+                    params      => $af->{params},
+                    auth        => $af->{auth},
+                    permissions => $af->{permissions} // [],
+                    admin       => $af->{admin},
+                    doc         => $af->{doc} // '',
+                    rate_limit  => $af->{rate_limit},
+                );
+            }
+        }
+    }
+
     $self->{last_version} = substr(sha1_hex(join(':', @hashes) . ':' . Lyn::Runtime::BrowserRuntime->version), 0, 12);
 
     # File-based page routing under `ui/pages/`
@@ -430,6 +483,11 @@ sub _inject_document_head_and_scripts ($self, $html, $ctx, $page_snap, $layouts)
     push @metas, qq{<meta name="lyn-rpc" content="} . $self->{config}->rpc_path . qq{">};
     if (@$layouts) {
         push @metas, qq{<meta name="lyn-layouts" content="} . join(',', @$layouts) . qq{">};
+    }
+    if (Lyn::Permissions->is_active || grep { $_ eq 'is_allowed' } @{ $ctx->used_pl }) {
+        my $eff = Lyn::Permissions::effective_permissions($ctx->user);
+        my $pjson = Lyn::Runtime::Helpers::_lyn_attr(encode_json($eff));
+        push @metas, qq{<meta name="lyn-permissions" content="$pjson">};
     }
     if (@{ $page_snap->{head} }) {
         push @metas, @{ $page_snap->{head} };

@@ -67,6 +67,53 @@ Customize authorization logic with `$app->project->server_registry->set_auth_che
 
 Subs whose names start with `_` are private helpers: they are never callable over RPC. `route()` endpoints are reachable only through their HTTP route.
 
+## Granular RBAC: Permission Objects, Roles & User Groups
+
+Beyond simple `auth('admin')` role checks, Lyn Perl ships `Lyn::Permissions` for fine-grained **Permission Objects**, **Roles**, and **User Groups**, managed visually in the **Access Control** tab at `/_lyn/admin#rbac`.
+
+### Declaring & Checking Permissions in `.lynp`
+
+Permission keys used anywhere in your `.lynp` files are auto-discovered for the `/_lyn/admin` role matrix:
+
+- **JSX tags**: `<div permission="tasks.delete">...</div>` and `<BillingPanel permission="billing.view" />`
+- **Component, page, endpoint, or RPC declarations**: `permission('analytics.view', label => 'View Sprint Analytics', category => 'Analytics');` (plus optional `fallback => '...'` on components)
+- **Programmatic helpers**: `isAllowed('key')` and `is_allowed('key')` in component bodies, inline JSX, and server subroutines
+
+### `Lyn::Auth` Gate & RBAC Delegation
+
+Register custom gates with `Lyn::Auth->define_gate($ability, sub ($user) { ... })`. When `Lyn::Auth->can($ability)` (or `Lyn::Auth->allows($ability)`) runs — including for `auth(...)` and `admin(ability => ...)` checks:
+
+1. An explicit gate registered via `Lyn::Auth->define_gate` is evaluated first.
+2. Otherwise, `Lyn::Auth` delegates to `Lyn::Permissions::allowed($ability, $user)` (evaluating Roles, User Groups, wildcards like `*` / `tasks.*`, and OR keys like `tasks.edit|tasks.manage`).
+3. If no RBAC override is active, it falls back to checking `$user->{role}`, `roles`, `abilities`, or `permissions`.
+
+### Programmatic Roles & User Groups (`Lyn::Permissions`)
+
+```perl
+use Lyn::Permissions;
+
+Lyn::Permissions->ensure_tables;  # Auto-creates 7 tables in Lyn::Db (in-memory fallback if no DB)
+Lyn::Permissions->define('reports.export', label => 'Export Reports', category => 'Reports');
+
+my $role = Lyn::Permissions->create_role(
+    name        => 'Sprint Lead',
+    permissions => ['tasks.*', 'analytics.view', 'reports.export'],
+);
+
+my $group = Lyn::Permissions->create_user_group(
+    name       => 'Sprint Leads',
+    role_ids   => [$role->{id}],
+    member_ids => [2],
+);
+
+Lyn::Permissions->allowed('tasks.delete', $user);              # matches 'tasks.*'
+Lyn::Permissions->allowed('tasks.edit|tasks.manage', $user);   # OR expression
+Lyn::Permissions->allowed_all(['tasks.view', 'analytics.view'], $user);
+my $info = Lyn::Permissions->inspect_user(2);
+```
+
+See [Admin Console (/_lyn/admin) & Granular RBAC](admin.md) for the full RBAC reference, built-in login, and production admin configuration.
+
 ## CSRF Protection
 
 `POST /_lyn/rpc` is protected out of the box: it requires the `X-Lyn-Rpc` header and rejects cross-site `Origin`s. For classic `<form>` posts to `route()` endpoints, add the double-submit middleware. It issues an `XSRF-TOKEN` cookie, the Lyn runtime echoes it as `X-XSRF-TOKEN`, and forms send it as a `_token` field:

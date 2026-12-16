@@ -6,6 +6,7 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 
 use Digest::SHA qw(sha256 hmac_sha256 hmac_sha256_hex);
+use Scalar::Util qw(blessed reftype);
 require Lyn::Http::Response;
 use MIME::Base64 qw(encode_base64url decode_base64url);
 use JSON::PP ();
@@ -15,6 +16,17 @@ my $JSON = JSON::PP->new->utf8(1)->allow_nonref(1);
 our $SECRET;
 my $DEV_SECRET = 'lyn-dev-secret-change-in-production';
 my $WARNED_DEV_SECRET = 0;
+
+my %CONFIG = (
+    table           => 'users',
+    id_column       => 'id',
+    password_column => 'password',
+    login_redirect  => '/login',
+);
+my %GATES;
+my $USER_RESOLVER;
+my $CURRENT_USER;
+my $HAS_CURRENT_USER = 0;
 
 use constant {
     DEFAULT_ITERATIONS => 600_000,  # OWASP 2023 recommendation for PBKDF2-HMAC-SHA256
@@ -100,14 +112,159 @@ sub needs_rehash ($class, $stored, %opts) {
 }
 
 # The signed-in user of the request being handled (a page render, an RPC call or a route), or undef.
-# `$req->user` as set by session_middleware or your own middleware.
-sub user ($class) {
+# `$req->user` as set by session_middleware or your own middleware, or explicit login()/user_resolver.
+sub user ($class = __PACKAGE__) {
     my $ctx = $INC{'Lyn/Runtime/ComponentContext.pm'} ? Lyn::Runtime::ComponentContext->current : undef;
-    return undef unless $ctx;
-    my $user = $ctx->user;
-    return $user if defined $user;
-    my $req = $ctx->request;
-    return $req && ref($req) && $req->can('user') ? $req->user : undef;
+    if ($ctx) {
+        my $u = $ctx->user;
+        return $u if defined $u;
+        my $req = $ctx->request;
+        my $ru  = ($req && ref($req) && $req->can('user')) ? $req->user : undef;
+        return $ru if defined $ru;
+    }
+    return $CURRENT_USER if $HAS_CURRENT_USER;
+    if (ref($USER_RESOLVER) eq 'CODE') {
+        return $USER_RESOLVER->();
+    }
+    return undef;
+}
+
+sub check ($class = __PACKAGE__) {
+    return defined($class->user) ? 1 : 0;
+}
+
+sub configure ($class, %opts) {
+    $CONFIG{table}           = $opts{table}           if defined $opts{table};
+    $CONFIG{id_column}       = $opts{id_column}       if defined $opts{id_column};
+    $CONFIG{password_column} = $opts{password_column} if defined $opts{password_column};
+    $CONFIG{login_redirect}  = $opts{login_redirect}  if defined $opts{login_redirect};
+    if (exists $opts{user_resolver}) {
+        $USER_RESOLVER = $opts{user_resolver};
+    } elsif (exists $opts{current_user_resolver}) {
+        $USER_RESOLVER = $opts{current_user_resolver};
+    }
+    $class->clear_cache;
+    return 1;
+}
+
+sub table_name ($class = __PACKAGE__)      { $CONFIG{table} }
+sub id_column ($class = __PACKAGE__)       { $CONFIG{id_column} }
+sub password_column ($class = __PACKAGE__) { $CONFIG{password_column} }
+sub login_redirect ($class = __PACKAGE__)  { $CONFIG{login_redirect} }
+
+sub define_gate ($class, $ability, $cb) {
+    $GATES{"$ability"} = $cb;
+    return 1;
+}
+
+sub gates ($class = __PACKAGE__) { return { %GATES } }
+
+sub login ($class, $user) {
+    $CURRENT_USER     = $user;
+    $HAS_CURRENT_USER = 1;
+    $class->clear_cache;
+    return $user;
+}
+
+sub logout ($class = __PACKAGE__) {
+    $CURRENT_USER     = undef;
+    $HAS_CURRENT_USER = 0;
+    $class->clear_cache;
+    return 1;
+}
+
+sub clear_cache ($class = __PACKAGE__) {
+    if ($INC{'Lyn/Permissions.pm'}) {
+        Lyn::Permissions->clear_cache;
+    }
+    return 1;
+}
+
+sub reset ($class = __PACKAGE__) {
+    %CONFIG = (
+        table           => 'users',
+        id_column       => 'id',
+        password_column => 'password',
+        login_redirect  => '/login',
+    );
+    %GATES            = ();
+    $USER_RESOLVER    = undef;
+    $CURRENT_USER     = undef;
+    $HAS_CURRENT_USER = 0;
+    $class->clear_cache;
+    return 1;
+}
+
+sub _legacy_has_ability ($user, $ability) {
+    return 0 unless defined $user;
+    if (blessed($user) && $user->can('has_ability')) {
+        return $user->has_ability($ability) ? 1 : 0;
+    }
+    return 0 unless (reftype($user) // '') eq 'HASH';
+    return 1 if defined($user->{role}) && !ref($user->{role}) && $user->{role} eq $ability;
+    for my $k (qw(roles abilities permissions)) {
+        my $list = $user->{$k};
+        next unless ref($list) eq 'ARRAY';
+        return 1 if grep { defined($_) && !ref($_) && $_ eq $ability } @$list;
+    }
+    return 0;
+}
+
+sub allows {
+    my ($first, @rest) = @_;
+    my ($ability, $has_user, $user);
+    if (defined($first) && !ref($first) && $first eq __PACKAGE__) {
+        $ability  = shift @rest;
+        $has_user = @rest > 0;
+        $user     = $rest[0];
+    } else {
+        $ability  = $first;
+        $has_user = @rest > 0;
+        $user     = $rest[0];
+    }
+    return 0 unless defined($ability) && length("$ability");
+    my $u = $has_user ? $user : __PACKAGE__->user;
+
+    if (exists $GATES{"$ability"}) {
+        return $GATES{"$ability"}->($u) ? 1 : 0;
+    }
+
+    if ($INC{'Lyn/Permissions.pm'} || eval { require Lyn::Permissions; 1 }) {
+        return 1 if Lyn::Permissions::allowed("$ability", $u);
+        return 0 if Lyn::Permissions->has_override;
+    }
+
+    return _legacy_has_ability($u, "$ability");
+}
+
+sub can {
+    my ($first, @rest) = @_;
+    if (defined($first) && !ref($first) && $first eq __PACKAGE__ && @rest == 1
+        && defined($rest[0]) && !exists($GATES{ "$rest[0]" })) {
+        my $method = UNIVERSAL::can($first, $rest[0]);
+        return $method if $method && $rest[0] ne 'can';
+    }
+    return allows(@_);
+}
+
+sub impersonatable_accounts ($class, $limit = 50) {
+    require Lyn::Db;
+    my $table = $class->table_name;
+    return [] unless Lyn::Db->has_connection && Lyn::Db->has_table($table);
+    my $id_col = $class->id_column;
+    my $pw_col = $class->password_column;
+    my $rows = eval {
+        Lyn::Db->table($table)->order_by($id_col, 'ASC')->limit(int($limit))->get;
+    };
+    return [] unless ref($rows) eq 'ARRAY';
+    my @out;
+    for my $r (@$rows) {
+        next unless ref($r) eq 'HASH';
+        my %copy = %$r;
+        delete @copy{ $pw_col, 'password', 'password_hash' };
+        push @out, \%copy;
+    }
+    return \@out;
 }
 
 sub encode_session ($class, $payload, %opts) {

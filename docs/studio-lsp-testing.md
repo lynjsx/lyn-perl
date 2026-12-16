@@ -13,6 +13,18 @@ Auto-enabled during development, **Lyn Studio** delivers the exact same dark/lig
 - **Request Profiler**: Live HTTP/RPC timing log with 4xx/5xx error filtering
 - **Diagnostics**: Static `.lynp` check + per-file emitted JS bytes, runtime modules, and tree-shaken `__pe.pl` helpers
 - **UI Kit**: Add the built-in [DataTable, Pagination, VirtualList & CrudPanel](ui-kit.md) components, export any project `.lynp` file as a `.lyn-ui.json` bundle, and install a pasted bundle
+- **Topbar `Admin` Link**: Click **Admin** in the Studio topbar to jump straight to `/_lyn/admin` (the Application Admin Console)
+
+## Application Admin Console (`/_lyn/admin`)
+
+While Lyn Studio (`/_lyn/studio`) is a development-only diagnostics dashboard, **Lyn Admin (`/_lyn/admin`)** is a built-in application admin portal designed for **both development and production** (fail-closed in production unless `ability`, `guard`, `authenticate`, or `LYN_ADMIN_PASSWORD` / `LYN_ADMIN_PASSWORD_HASH` is configured).
+
+- **Discovery & 9 Typed Renderers**: Auto-discovers admin routes/RPCs by convention or explicit `admin(...)` / `Lyn::Admin->register(...)` declarations and renders `stats`, `table`, `chart`, `log`, `detail`, `form`, `import`, `action`, and `custom` panels.
+- **CSV Import & Export**: Paired table exports with drag-and-drop CSV uploads, Paste CSV previews, and downloadable CSV templates.
+- **Auth & Localhost Dev Picker**: Built-in rate-limited login (`/_lyn/admin/login`), signed session cookies, and a development-only localhost quick sign-in picker for admin-role accounts.
+- **Access Control & Built-in Docs**: Manage Granular RBAC Roles, User Groups, and discovered `.lynp` Permission Objects in the **Access Control** tab (`/_lyn/admin#rbac`), with SVG-only icons, a fixed bottom 9-guide `Documentation` dock on every tab, and contextual `Tab Docs` panels.
+
+See [Admin Console (/_lyn/admin) & Granular RBAC](admin.md) for the complete setup and API guide.
 
 ## Built-In Language Server (`lynp lsp`)
 

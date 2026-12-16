@@ -39,6 +39,10 @@ sub connect ($class, $path = ':memory:', %opts) {
     return $CONNECTIONS{$name};
 }
 
+sub has_connection ($class, $name = 'default') {
+    return (exists($CONNECTIONS{$name}) || exists($FACTORIES{$name})) ? 1 : 0;
+}
+
 sub connection ($class, $name = 'default') {
     return $CONNECTIONS{$name} if exists $CONNECTIONS{$name};
     if (exists $FACTORIES{$name}) {
@@ -49,6 +53,20 @@ sub connection ($class, $name = 'default') {
 
 sub table ($class, $table_name, $conn_name = 'default') {
     return $class->connection($conn_name)->table($table_name);
+}
+
+sub has_table ($class, $table_name, $conn_name = 'default') {
+    return 0 unless $class->has_connection($conn_name);
+    my $conn = eval { $class->connection($conn_name) };
+    return 0 unless $conn;
+    return $conn->has_table($table_name);
+}
+
+sub columns ($class, $table_name, $conn_name = 'default') {
+    return [] unless $class->has_connection($conn_name);
+    my $conn = eval { $class->connection($conn_name) };
+    return [] unless $conn;
+    return $conn->columns($table_name);
 }
 
 sub reset ($class) {
@@ -217,6 +235,28 @@ sub table ($self, $name) {
     return Lyn::Db::Query->new($self, $name);
 }
 
+sub has_table ($self, $name) {
+    return 0 unless defined($name) && length($name);
+    my $clean = "$name";
+    $clean =~ s/[^A-Za-z0-9_]//g;
+    return 0 unless length($clean);
+    my $rows = eval {
+        $self->query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?;",
+            [$clean],
+        );
+    };
+    return (ref($rows) eq 'ARRAY' && @$rows > 0) ? 1 : 0;
+}
+
+sub columns ($self, $name) {
+    return [] unless defined($name) && length($name);
+    my $q = $self->quote_ident($name);
+    my $rows = eval { $self->query("PRAGMA table_info($q);") };
+    return [] unless ref($rows) eq 'ARRAY';
+    return [ map { $_->{name} } grep { ref($_) eq 'HASH' && defined $_->{name} } @$rows ];
+}
+
 package Lyn::Db::Query;
 use v5.34;
 use strict;
@@ -253,15 +293,23 @@ sub where ($self, $col, $op_or_val, @rest) {
         $op     = '=' unless $ALLOWED_OPS{$op};
         my $val = $rest[0];
         if ($op eq 'IN' && ref($val) eq 'ARRAY') {
-            my $qs = join(', ', map { '?' } @$val);
-            push @{ $self->{wheres} }, $self->{conn}->quote_ident($col) . " IN ($qs)";
-            push @{ $self->{params} }, @$val;
+            if (!@$val) {
+                push @{ $self->{wheres} }, '1 = 0';
+            } else {
+                my $qs = join(', ', map { '?' } @$val);
+                push @{ $self->{wheres} }, $self->{conn}->quote_ident($col) . " IN ($qs)";
+                push @{ $self->{params} }, @$val;
+            }
         } else {
             push @{ $self->{wheres} }, $self->{conn}->quote_ident($col) . " $op ?";
             push @{ $self->{params} }, $val;
         }
     }
     return $self;
+}
+
+sub where_in ($self, $col, $vals) {
+    return $self->where($col, 'IN', ref($vals) eq 'ARRAY' ? $vals : []);
 }
 
 sub order_by ($self, $col, $dir = 'ASC') {
@@ -322,6 +370,18 @@ sub delete_rows ($self) {
     my $sql = 'DELETE FROM ' . $self->{conn}->quote_ident($self->{table});
     $sql .= ' WHERE ' . join(' AND ', @{ $self->{wheres} }) if @{ $self->{wheres} };
     return $self->{conn}->execute($sql, $self->{params});
+}
+
+sub delete_count ($self) {
+    my $sql = 'DELETE FROM ' . $self->{conn}->quote_ident($self->{table});
+    $sql .= ' WHERE ' . join(' AND ', @{ $self->{wheres} }) if @{ $self->{wheres} };
+    if ($self->{conn}->driver eq 'sqlite_cli') {
+        my $row = $self->{conn}->query_one("$sql; SELECT changes() AS cnt;", $self->{params});
+        return $row ? int($row->{cnt} // 0) : 0;
+    }
+    my $before = $self->count;
+    $self->{conn}->execute($sql, $self->{params});
+    return $before;
 }
 
 package Lyn::Db::Model;

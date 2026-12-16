@@ -68,6 +68,7 @@ sub run ($self, %opts) {
     if (!$self->{quiet}) {
         print "Lyn Perl dev server listening on http://$self->{host}:$self->{port}\n";
         print "Lyn Studio available at        http://$self->{host}:$self->{port}/_lyn/studio\n";
+        print "Lyn Admin UI:                  http://$self->{host}:$self->{port}/_lyn/admin\n";
     }
 
     my $max_reqs = $opts{max_requests} // 0;

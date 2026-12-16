@@ -57,7 +57,7 @@ lynp — Lyn Perl (.lynp) CLI
 
 Usage:
   lynp new <dir>                         Scaffold a new zero-dep Lyn Perl app
-  lynp serve [dir] [--port N] [--host H] [--split=api|ui]  Start DevServer + Lyn Studio
+  lynp serve [dir] [--port N] [--host H] [--split=api|ui]  Start DevServer + Lyn Studio + Lyn Admin
   lynp check [dir] [--format text|json|github]             Compile & check all .lynp files
   lynp list  [dir] [--json]                                List pages, JSON endpoints, and RPCs
   lynp compile <file.lynp> [--js]                          Inspect compiled Perl or JS output

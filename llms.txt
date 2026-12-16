@@ -1,0 +1,105 @@
+# Lyn Perl (.lynp · v0.5.0)
+
+> Version: v0.5.0 · Canonical: https://lynjsx.com/perl/llms.txt · Pinned: https://lynjsx.com/perl/v0.5.0/llms.txt
+> Zero-CPAN-dependency full-stack JSX-in-Perl framework (`v0.5.0`, Perl 5.34+, core modules only, no Node.js). Components are PascalCase Perl subroutines returning inline JSX in `.lynp` files; static components ship 0 bytes of JavaScript, reactive islands compile to tree-shaken JS (`__pe.pl`), and lowercase subroutines called from event handlers become CSRF-protected server RPCs at `POST /_lyn/rpc`. Runs standalone via built-in server or PSGI (`Starman`/`Gazelle`), embeds in Mojolicious & Dancer2, and ships a production-ready Application Admin Console (`/_lyn/admin`) with Granular RBAC.
+
+## Install & Verification Loop
+
+```bash
+perl Makefile.PL && make && make test && make install   # or run from repo: perl -Ilib bin/lynp ...
+lynp new my-app && cd my-app                            # scaffold lyn.json, app.psgi, ui/pages/
+lynp check . --format json                              # compile & check every .lynp file (text|json|github; exit 0/1)
+lynp list . --json                                      # inspect pages, endpoints, server RPCs
+lynp serve --port 8083                                  # dev server + Studio (/_lyn/studio) + Admin (/_lyn/admin)
+lynp cache .                                            # pre-compile .lynp files into .lyn-cache/
+prove -Ilib t/                                          # run Test::More / Lyn::Testing::AppTester suite
+# Production PSGI: starman --listen :8083 --workers 4 app.psgi
+```
+
+Project config (`lyn.json`): `{"title": "My App", "navigation": "spa", "dev": true, "studio": true, "port": 8083}` (optional security keys: `login_path`, `max_body_size`, `max_rpc_batch`, `max_live_channels`, `security_headers`, `studio_remote`, `require_service_signature`). Add `bootstrap.pl` at the project root for one-time startup wiring (`Lyn::Env->load`, `Lyn::Db->register`, queues, schedules, live channel auth, `Lyn::Admin`).
+
+## Writing `.lynp` Files
+
+```perl
+# ui/pages/index.lynp  ->  GET /
+sub save_name($name) {                     # lowercase + called from handler = server RPC (POST /_lyn/rpc)
+    my $clean = validate({ name => $name }, { name => 'required|min:2|max:80' });
+    return 'Saved ' . uc($clean->{name});
+}
+
+sub Index() {                              # PascalCase in ui/pages/ = page component
+    my $name   = state('');                # reactive state
+    my $status = state('');
+    Page->title(length($name) ? "Hello, $name" : 'Hello');
+
+    return (
+        <main class="card">
+            <h1>Hello, {length($name) ? $name : 'stranger'}!</h1>
+            <input value={$name} onInput={sub ($e) { $name = $e->target->value; }} />
+            <button onClick={sub { $status = save_name($name); }}>Save</button>
+            {length($status) ? <p>{$status}</p> : ''}
+        </main>
+    );
+}
+```
+
+## Core Rules
+
+- **Components vs Functions**: PascalCase `sub Name($prop = 'x')` is a JSX component rendered as `<Name prop={$v} />`. Lowercase `sub fn(...)` called from an event handler becomes a `POST /_lyn/rpc` server function; subs starting with `_` (`sub _helper`) are strictly private and never RPC-callable. Subs touching `DBI`, `Package::*`, `ENV`, `open`, `File::*`, `IO::*`, or Lyn server facades (`Db`, `Auth`, `Cache`, `Queue`, `Storage`, `Mail`, `LiveHub`, `Service`, `Env`) always stay on the server.
+- **State, Derived Locals, Context, Live & Call**: Declare `my $x = state($init)`, `my $c = context('key', $init)`, `my $rows = live('ch', list_rows())` (or 1-arg `live(list_rows())`; notify via `live_notify('ch', $payload)`), and `my ($data, $status, $err, $loading, $run, $progress) = call($url, method => 'POST', lazy => 1)` in components. Derived `my $y = ...;` referencing state updates reactively. Binding the 6th `progress` slot streams 0-100% XHR upload progress.
+- **Handlers, Lists, DnD & HTML**: Use `sub { ... }` / `sub ($e) { ... }` (auto-awaits server RPCs; no `async`/`await`; catch RPC/validation errors via `eval { ... }; if ($@) { ... }`). Use Perl `map { ... } grep { ... } @{$items}`, `sort_by($rows, $key, $dir)`, `slice($arr, $off, $len)`, HTML5 Drag-and-Drop (`$e->dataTransfer`), and `z_index` / `z_index_next` / `z_index_release`. `{...}` is always HTML-escaped; for trusted HTML use `raw_html($trusted)` or `html={$trusted}`.
+- **Pages, Layouts & SPA Nav**: Under `ui/pages/`, `index.lynp` -> `/`, `pricing.lynp` -> `/pricing`, `users/[id].lynp` -> `/users/:id`, `docs/[...slug].lynp` -> `/docs/*slug`, `not_found.lynp` -> 404, or add `route('/articles/:slug');` above `sub`. `layout.lynp` (`sub Layout($children = '')`) wraps `{$children}` in `<lyn-slot>` for persistent SPA navigation (`data-reload` forces full reload). Use `Page->title`, `Page->head`, `Page->redirect`, and `navigate($url, shallow => 1, replace => 1)`.
+- **Endpoints, Validation & Uploads**: Annotate lowercase subs with `route('/api/...', methods => ['POST'])`, `auth()`, `auth('ability')`, `permission('...')`, `rate_limit(max => 30, per => 60)`. Return hashref/arrayref (auto-JSON) or `Lyn::Http::Response->json(...)`. `validate($data, \%rules)` returns only validated keys and dies with `Lyn::ValidationError` (HTTP 422). Multipart uploads use `$req->file('file')` (`Lyn::Http::UploadedFile`: `$file->filename`, `$file->size`, `$file->bytes`, `$file->save_to`).
+- **Full-Stack Batteries, UI Kit & Frameworks (0 CPAN Deps)**: `Lyn::Env`, `Lyn::Db` (lazy `Db->register`, WAL SQLite3 + pluggable `DBI` `$dbh`, fluent `Query`, `Model` with `live_channel`, `Migrator`), `Lyn::Cache` (`MemoryStore`, `FileStore`, pure-Perl RESP2 `RedisStore`), `Lyn::Queue` (`define`, `dispatch_job`, `$job->progress`, `job_progress`, `lynp queue:work`), `Lyn::Schedule` (`lynp schedule:run`), `Lyn::Storage` (`LocalDisk`, pure-Perl SigV4 `S3Disk`), `Lyn::Mail` (`deliver`, `deliver_component`, `SmtpDriver`), `Lyn::Auth` (PBKDF2 600k, signed sessions, `Auth->user`, CSRF, OAuth 2.0 PKCE), `Lyn::Events`, `Lyn::Service` (`--split=api`, `X-Lyn-Service-Sig`). Built-in UI Kit (`lynp ui:add DataTable|Pagination|VirtualList|CrudPanel`, `ui:export`/`ui:install`), CRUD generator (`lynp make:crud Model`), PSGI (`$app->to_psgi`), Mojolicious (`Lyn::Integration::Mojolicious->attach`), Dancer2 (`lyn_psgi_middleware`).
+- **Studio, LSP & Testing**: Dev mode enables **Lyn Studio** at `/_lyn/studio` (loopback-only UI: Overview, Routes & RPC Playground, Live Hub, Queue, Profiler, Diagnostics, UI Kit, plus topbar `Admin` link). `lynp lsp` runs the built-in stdio LSP 3.17 server; `Lyn::Testing::AppTester` tests SSR, RPCs, uploads, live, Studio, and Admin in `Test::More`.
+
+## Application Admin Console (`/_lyn/admin`) & Granular RBAC
+
+- **Enable & Fail-Closed Production Guard**: Served at `/_lyn/admin` in dev and production via `$app->admin(ability => 'admin', title => 'Acme Admin', allowed_hosts => [...], prefix => '/_lyn/admin')` — also accepts `guard`, `authenticate`, `built_in_login`, `require_login`, `auto_discover`, `include_all`. In production (`LYN_ENV`/`APP_ENV`/`PLACK_ENV`/`MOJO_MODE=production`), `$app->admin()` fails closed (`die`) unless `ability`, `guard`, `authenticate`, or `LYN_ADMIN_PASSWORD` / `LYN_ADMIN_PASSWORD_HASH` is configured.
+- **Built-in Login & Localhost Dev Quick Admin Picker**: Serves rate-limited login (`/_lyn/admin/login`, 10 attempts / 60s), signed `HttpOnly` `lyn_admin_session` cookies, `X-Lyn-Admin: 1` + same-origin API checks, and a development-only localhost Quick Admin Sign-In picker (`POST /_lyn/admin/api/dev-login`, admin roles only, disabled in production).
+- **Discovery, 9 Typed Renderers, CSV & Docs**: Annotate endpoints, public RPCs, or admin-only `.lynp` subs with `admin(group => 'Users', type => 'table', title => '...', columns => [...], fields => { ... }, confirm => '...', danger => 1, ability => '...')` or `# @[Admin(...)]` (plus convention auto-discovery for `/api/admin/*`, `admin_*`, `auth('...admin...')`; exclude with `admin(hidden => 1)`). Configure tabs/callables in `bootstrap.pl` with `Lyn::Admin->group('Users', icon => 'users', order => 2)` and `Lyn::Admin->register('id', sub (...) { ... }, ...)`. Supports 9 renderers (`stats`, `table`, `chart`, `log`, `detail`, `form`, `import`, `action`, `custom`), paired CSV Export + drag-and-drop/Paste CSV Import with downloadable templates, 23 SVG-only icons (zero emojis), a fixed bottom 9-guide `Documentation` dock on every tab, and contextual `Tab Docs`.
+- **Granular RBAC & Permission Objects (`/_lyn/admin#rbac`)**:
+  - **4 ways to declare/check in `.lynp`** (auto-discovered into `/_lyn/admin#rbac/permissions`):
+    1. JSX tag or component: `<div permission="tasks.delete">...</div>`, `<BillingPanel permission="billing.view" />` (omitted on SSR + client when denied; `permission` attribute stripped from DOM HTML).
+    2. Component/page/endpoint/RPC declaration: `permission('analytics.view', label => 'View Analytics', category => 'Analytics', fallback => '');` (or `# @[Permission(...)]`) above `sub`.
+    3. Component body: `my $can = isAllowed('board.manage');` or `return '' unless is_allowed('tasks.view');`.
+    4. Inline JSX: `{isAllowed('tasks.create') ? <button ...>New</button> : ''}` or `{is_allowed('tasks.edit|tasks.manage') ? ... : ''}`.
+  - **Hydration & Auth Delegation**: Effective permissions hydrate into `<meta name="lyn-permissions" content='[...]'>` (synced across SPA nav). `Lyn::Auth->can($ability)` / `Lyn::Auth->allows($ability)` check explicit `Lyn::Auth->define_gate` callbacks first, then delegate to `Lyn::Permissions::allowed($ability, $user)`, then fallback to user role/abilities.
+  - **Programmatic `Lyn::Permissions` API** (`Lyn::Permissions->ensure_tables` auto-creates 7 tables in `Lyn::Db`, or in-memory fallback without DB): `Lyn::Permissions->define($key, label => ..., category => ...)`, `create_role(name => ..., permissions => ['tasks.*', 'analytics.view'])`, `create_user_group(name => ..., role_ids => [...], member_ids => [...])`, `allowed('tasks.edit|tasks.manage', $user)` (supports `*`, `prefix.*`, `a|b`), `allowed_all(\@keys, $user)`, `inspect_user($id)`.
+
+## Security Defaults & Common Mistakes (Don'ts)
+
+- **Security defaults**: `POST /_lyn/rpc` requires `X-Lyn-Rpc: 1`, rejects cross-site `Origin`/`Sec-Fetch-Site: cross-site`, and caps batches at `max_rpc_batch` (25). `LYN_APP_SECRET` (>= 32 bytes) is required in production. Live channels are deny-by-default (authorized via `authorize()`, SSR signed grants, or `allow()`). `href`/`src`/`action` with `javascript:`/`vbscript:`/non-image `data:` render as `about:blank#blocked`. Bodies over `max_body_size` (10 MiB) return 413. Classic `<form>` posts to `route()` endpoints should mount `$app->use(Lyn::Auth->csrf_middleware)`.
+- **Don't expose helper subs by mistake**: Lowercase subs are RPC-callable if invoked by handlers; prefix server-only helpers with `_` (`sub _load_row`). Always validate RPC arguments with `validate(...)` and enforce `auth(...)` / `permission(...)` on the RPC itself.
+- **Don't read `Auth->user` in browser code or use plain `die` for user errors**: `Auth->user` is server-only. For user-facing errors, throw `Lyn::ValidationError->new('...')` (422) or `Lyn::RpcError`; plain `die` becomes `Internal server error` in production.
+- **Don't use Perl `sort { ... }` blocks or array slices in browser code**: Use the built-in isomorphic helpers `sort_by($rows, $key, $dir)` and `slice($arr, $offset, $len)`, and copy arrays/hashes (`[ @{$arr}, $x ]`, `{ %{$h}, k => $v }`) when updating reactive state.
+- **Don't trust `$file->client_filename` or pass user input to `html=`/`raw_html()`**: Use `$file->filename` (sanitized basename) for storage keys and never pass untrusted strings to `html=` / `raw_html()`.
+
+## Docs
+
+Online docs: https://lynjsx.com/perl/docs
+
+- [Getting Started, Config & .env](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/getting-started.md): install, `lynp new`, `lyn.json`, `Lyn::Env`
+- [Common Snippets & Cookbook](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/snippets.md): copy-paste recipes for counters, forms, shallow nav, jobs, uploads, modals
+- [CLI Commands & Scaffolding](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/cli.md): full `lynp` CLI reference (`new`, `serve`, `check`, `list`, `cache`, `make:crud`, `ui:*`, `lsp`)
+- [Components, State & JSX](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/components.md): `state()`, `context()`, `map`/`grep`, HTML5 DnD, `Page->*`, `z_index`, `permission`
+- [Pages, Layouts & SPA Navigation](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/pages.md): file-based routes (`[id]`, `[...slug]`), `route()`, `layout.lynp`, `<lyn-slot>`, shallow `navigate()`
+- [Shared Context, Page & z_index](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/context.md): cross-island `context()`, reactive `Page->*`, stacking layers
+- [Perl Functions in the Browser](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/browser-stdlib.md): supported `__pe.pl` builtins, `sort_by`/`slice`, server-only boundaries
+- [Shareable UI Kit](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/ui-kit.md): `DataTable`, `Pagination`, `VirtualList`, `CrudPanel`, `.lyn-ui.json` bundles (`lynp ui:*`)
+- [Generate a CRUD Page](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/crud-generator.md): `lynp make:crud` SQL search/sort/paging, typed validation, `--virtual`, `--auth`
+- [JSON Endpoints, Validation & Middleware](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/endpoints.md): `route()`, `validate()`, `Lyn::Http::Response`, `$app->use`
+- [Database, Query Builder, Models & Migrations](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/database.md): `Lyn::Db`, lazy `register`, WAL SQLite3 + `DBI`, `Model`, `Migrator`
+- [Cache & Zero-Dep Redis Driver](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/cache.md): `MemoryStore`, `FileStore`, pure-Perl RESP2 `RedisStore`
+- [File Uploads, Local Disk & S3/R2 Storage](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/uploads-and-storage.md): 6-slot `call()` upload progress, `UploadedFile`, `LocalDisk`, pure-Perl SigV4 `S3Disk`
+- [Mailer & Component HTML Emails](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/mail.md): `Lyn::Mail`, `deliver_component`, `LogDriver`, `ArrayDriver`, `SmtpDriver`
+- [Auth, Signed Sessions, CSRF & OAuth 2.0](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/auth-and-middleware.md): PBKDF2 600k, sessions, `auth()`, `Auth->user`, `Lyn::Permissions`, CSRF, OAuth PKCE
+- [Admin Console (/_lyn/admin) & Granular RBAC](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/admin.md): `admin(...)`, `$app->admin(...)`, 9 renderers, CSV import/export, login + localhost picker, Roles & User Groups
+- [Realtime live() Subscriptions & LiveHub](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/live.md): `live()`, `live_notify()`, ETag 304 polling, SSE, deny-by-default channel authorization
+- [Live Updates, Server RPCs & Uploads](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/live-and-uploads.md): RPC `eval`/`$@`, auth/rate-limit guards, `live()`, and multipart `call()` uploads
+- [Durable Job Queue & Cron Scheduler](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/queue-and-schedule.md): `Lyn::Queue`, `$job->progress`, `job_progress()`, `Lyn::Schedule`
+- [Microservices (--split), PSGI, Mojolicious & Dancer2](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/microservices.md): `lynp serve --split`, `Lyn::Service`, `X-Lyn-Service-Sig`, framework adapters
+- [PSGI, Mojolicious & Dancer2 Integration](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/psgi-and-frameworks.md): `app.psgi`, `Mojolicious->attach`, `Dancer2` `lyn_psgi_middleware`
+- [Security Model & Production Checklist](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/security.md): production defaults, `lyn.json` security keys, deployment checklist
+- [Lyn Studio, LSP 3.17 & AppTester](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/studio-lsp-testing.md): `/_lyn/studio`, `lynp lsp`, error locations, `Lyn::Testing::AppTester`
+- [CLI, LSP Server, Studio & Testing](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/cli-lsp-testing.md): quick CLI, LSP, Studio, and testing overview

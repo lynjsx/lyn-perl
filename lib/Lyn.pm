@@ -19,6 +19,8 @@ use Lyn::Mail;
 use Lyn::Auth;
 use Lyn::Events;
 use Lyn::Service;
+use Lyn::Permissions;
+use Lyn::Admin;
 
 sub version ($class = 'Lyn') { $VERSION }
 

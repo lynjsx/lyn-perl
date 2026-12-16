@@ -11,7 +11,7 @@ use Lyn::Env;
 
 # Keys copied verbatim from lyn.json (directory keys are resolved separately below)
 my @SCALAR_KEYS = qw(
-    navigation dev studio studio_remote rpc_path live_path title port host
+    navigation dev studio studio_remote admin rpc_path live_path title port host
     max_body_size max_rpc_batch max_live_channels security_headers login_path
     service_secret require_service_signature
 );
@@ -32,6 +32,7 @@ sub new ($class, %opts) {
         # Studio exposes app internals: on by default only in dev, and only to loopback clients unless studio_remote
         studio        => defined($opts{studio}) ? ($opts{studio} ? 1 : 0) : $dev,
         studio_remote => $opts{studio_remote} ? 1 : 0,
+        admin         => defined($opts{admin})  ? ($opts{admin}  ? 1 : 0) : $dev,
         rpc_path   => $opts{rpc_path}   // '/_lyn/rpc',
         live_path  => $opts{live_path}  // '/_lyn/live',
         title      => $opts{title}      // 'Lyn Perl App',
@@ -92,6 +93,7 @@ sub bootstrap ($self)  { $self->{bootstrap} }
 sub navigation ($self) { $self->{navigation} }
 sub dev ($self)        { $self->{dev} }
 sub studio ($self)     { $self->{studio} }
+sub admin ($self)      { $self->{admin} }
 sub rpc_path ($self)   { $self->{rpc_path} }
 sub live_path ($self)  { $self->{live_path} }
 sub title ($self)      { $self->{title} }

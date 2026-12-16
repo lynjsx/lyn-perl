@@ -192,6 +192,34 @@
       const key = toStr(layer || 'modal');
       if (store[key] === val) store[key] = Math.max(pl.z_index(key, 0), val - 1);
       return null;
+    },
+    is_allowed(key) {
+      const raw = toStr(key);
+      const wanted = raw.split(/[|,]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+      if (wanted.length === 0) return false;
+      let grants = Array.isArray(global.__lyn_permissions) ? global.__lyn_permissions : null;
+      if (!grants && typeof document !== 'undefined' && document && document.querySelector) {
+        const meta = document.querySelector('meta[name="lyn-permissions"]');
+        if (meta) {
+          try {
+            const parsed = JSON.parse(meta.getAttribute('content') || '[]');
+            if (Array.isArray(parsed)) grants = parsed;
+          } catch (_) {}
+        }
+      }
+      if (!grants || grants.length === 0) return false;
+      for (const needle of wanted) {
+        for (const rawGrant of grants) {
+          const g = toStr(rawGrant).trim().toLowerCase();
+          if (!g) continue;
+          if (g === '*' || g === needle) return true;
+          if ((g.endsWith('.*') || g.endsWith(':*')) && needle.startsWith(g.slice(0, -1))) return true;
+        }
+      }
+      return false;
+    },
+    isAllowed(key) {
+      return pl.is_allowed(key);
     }
   };
 

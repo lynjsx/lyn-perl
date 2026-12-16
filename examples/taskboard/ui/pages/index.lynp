@@ -22,6 +22,19 @@ sub delete_task($id) {
     return $all;
 }
 
+permission('analytics.view', label => 'View Sprint Analytics', category => 'Analytics');
+sub SprintAnalyticsChip($total = 0) {
+    return (
+        <div class="panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+            <div>
+                <strong>Sprint Analytics</strong>
+                <span style="color:var(--muted);margin-left:8px">{$total} active sprint items tracked</span>
+            </div>
+            <a class="btn sec sm" href="/_lyn/admin#rbac/roles" data-reload>Manage Roles</a>
+        </div>
+    );
+}
+
 sub TaskBoard() {
     my $tasks      = live('tasks', list_tasks());
     my $filter     = state('all');
@@ -32,6 +45,7 @@ sub TaskBoard() {
     my $new_title  = state('');
     my $new_prio   = state('medium');
     my $err_msg    = state('');
+    my $can_manage = isAllowed('board.manage');
 
     my ($up_data, $up_status, $up_err, $up_loading, $upload_file, $up_progress) =
         call('/api/upload', method => 'POST', lazy => 1);
@@ -118,6 +132,19 @@ sub TaskBoard() {
                     Status: <strong>{$up_status}</strong> ({$up_progress}%)
                     {defined($up_data) ? (" — Uploaded " . $up_data->{filename} . " (" . $up_data->{size} . " bytes)") : ''}
                 </p>
+            </div>
+
+            <SprintAnalyticsChip permission="analytics.view" total={scalar(@{$tasks})} />
+
+            <div permission="tasks.delete" class="panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+                <div>
+                    <strong>Board Administration</strong>
+                    {$can_manage ? <span class="badge-perl" style="margin-left:8px">Board Manager</span> : ''}
+                </div>
+                <div style="display:flex;gap:8px;align-items:center">
+                    {is_allowed('tasks.export') ? <a class="btn sec sm" href="/api/admin/tasks" data-reload>Export Tasks JSON</a> : ''}
+                    <a class="btn sm" href="/_lyn/admin" data-reload>Open Admin Console</a>
+                </div>
             </div>
 
             {$modal_open ? (

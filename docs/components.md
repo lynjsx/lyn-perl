@@ -122,6 +122,44 @@ Every DOM event handler receives `$e` (even inside dynamically rendered `map`/`g
   # On close: z_index_release('modal', $z);
   ```
 
+## Granular Permission Rendering (`permission="..."`, `permission()`, `isAllowed`)
+
+Guard JSX elements, child components, or whole components with **Permission Objects** managed through the built-in RBAC engine. Unauthorized elements are omitted cleanly during both server-side rendering and reactive browser updates, and the `permission` attribute is stripped so it never leaks into DOM HTML:
+
+```perl
+# 1. Component-level permission declaration (with optional unauthorized fallback)
+permission('billing.view', label => 'View Billing', category => 'Billing', fallback => '<p>Upgrade required</p>');
+sub BillingPanel() {
+    return (<section>Invoices</section>);
+}
+
+# 2. JSX element tag, component tag, top body & inline JSX checks
+sub TaskCard($task) {
+    my $can_manage = isAllowed('board.manage');
+    return '' unless is_allowed('tasks.view');
+
+    return (
+        <article class="card">
+            <h3>{$task->{title}}</h3>
+
+            <div permission="tasks.delete" class="danger-zone">
+                <button onClick={sub { delete_task($task->{id}); }}>Delete</button>
+            </div>
+
+            <BillingPanel permission="billing.view" />
+
+            {isAllowed('tasks.create') ? <button onClick={sub { open_modal(); }}>New Task</button> : ''}
+            {$can_manage ? <span class="badge">Manager</span> : ''}
+        </article>
+    );
+}
+```
+
+- Both `isAllowed('key')` and `is_allowed('key')` work in top component bodies and inline JSX expressions, and support OR expressions (`'tasks.edit|tasks.manage'`) and role wildcards (`'*'`, `'tasks.*'`).
+- Effective permissions for the active user are evaluated during SSR and hydrated into `<meta name="lyn-permissions" content='[...]'>` (and kept in sync on SPA navigation) so client islands match server-side checks.
+
+See [Admin Console (/_lyn/admin) & Granular RBAC](admin.md) for Roles, User Groups, and the `/_lyn/admin#rbac` Access Control console.
+
 ## Pre-Built Components
 
 Need a data table, pagination, a virtualized list or a CRUD panel? `lynp ui:add DataTable` copies a ready-made component into `ui/components/`. See [Shareable UI Kit](ui-kit.md).

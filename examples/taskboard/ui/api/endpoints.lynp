@@ -1,3 +1,5 @@
+# Live task board KPIs and upload counters
+admin(group => 'Dashboard', type => 'stats', title => 'Board KPIs', order => 1);
 route('/api/stats', methods => ['GET']);
 sub api_stats() {
     return TaskBoard::Store->stats;
@@ -16,4 +18,105 @@ sub api_upload($req) {
     };
     TaskBoard::Store->record_upload($meta);
     return $meta;
+}
+
+# Column distribution bar chart for Admin Dashboard
+admin(group => 'Dashboard', type => 'chart', title => 'Tasks by Column', order => 2);
+route('/api/admin/breakdown', methods => ['GET']);
+sub api_admin_breakdown() {
+    my $s = TaskBoard::Store->stats;
+    return [
+        { label => 'To Do',       value => $s->{by_col}{todo}  // 0, color => '#6366f1' },
+        { label => 'In Progress', value => $s->{by_col}{doing} // 0, color => '#f59e0b' },
+        { label => 'Done',        value => $s->{by_col}{done}  // 0, color => '#10b981' },
+    ];
+}
+
+# Searchable, filterable sprint tasks table
+admin(
+    group   => 'Tasks & Audit',
+    type    => 'table',
+    title   => 'All Sprint Tasks',
+    order   => 1,
+    columns => ['id', 'title', 'col', 'priority', 'assignee'],
+    fields  => {
+        priority => { type => 'select', label => 'Filter Priority', options => ['', 'high', 'medium', 'low'] },
+        col      => { type => 'select', label => 'Filter Column',   options => ['', 'todo', 'doing', 'done'] },
+    },
+);
+route('/api/admin/tasks', methods => ['GET']);
+sub api_admin_tasks($priority = '', $col = '') {
+    my $items = TaskBoard::Store->list;
+    if (length($priority // '')) {
+        $items = [ grep { $_->{priority} eq $priority } @$items ];
+    }
+    if (length($col // '')) {
+        $items = [ grep { $_->{col} eq $col } @$items ];
+    }
+    return { items => $items };
+}
+
+# Bulk CSV task import (file dropzone, Paste CSV, live preview, Download Template CSV, Dry Run)
+admin(
+    group        => 'Tasks & Audit',
+    type         => 'import',
+    title        => 'Import Tasks CSV',
+    icon         => 'upload',
+    order        => 2,
+    columns      => ['title', 'priority', 'assignee', 'col'],
+    submit_label => 'Import Tasks',
+    fields       => {
+        file    => { type => 'file', label => 'Tasks CSV File' },
+        dry_run => { type => 'checkbox', label => 'Dry run (validate without saving)' },
+    },
+);
+route('/api/admin/tasks/import', methods => ['POST']);
+sub api_admin_import_tasks($file, $dry_run = 0) {
+    return Lyn::Http::Response->json({ error => 'CSV file is required' }, status => 422)
+        unless $file;
+    my $csv = ref($file) && $file->can('bytes') ? $file->bytes : "$file";
+    my $is_dry = ($dry_run && lc("$dry_run") ne 'false' && "$dry_run" ne '0') ? 1 : 0;
+    return TaskBoard::Store->import_csv($csv, $is_dry);
+}
+
+# Admin-only form (never exposed on public /_lyn/rpc)
+admin(
+    group        => 'Tasks & Audit',
+    type         => 'form',
+    title        => 'Create Sprint Task',
+    order        => 3,
+    submit_label => 'Add Task',
+    fields       => {
+        title    => { type => 'text',   placeholder => 'Ship RBAC permissions' },
+        priority => { type => 'select', options => ['high', 'medium', 'low'] },
+        assignee => { type => 'text',   placeholder => 'Maya' },
+        col      => { type => 'select', options => ['todo', 'doing', 'done'] },
+    },
+);
+sub admin_create_task($title, $priority = 'medium', $assignee = 'Team', $col = 'todo') {
+    validate({ title => $title }, { title => 'required|min:2|max:120' });
+    TaskBoard::Store->create($title, $priority, $assignee, $col);
+    return { ok => JSON::PP::true, total => TaskBoard::Store->stats->{total} };
+}
+
+# Recent audit log stream
+admin(group => 'Tasks & Audit', type => 'log', title => 'Audit Activity', order => 4);
+route('/api/admin/audit', methods => ['GET']);
+sub api_admin_audit($limit = 25) {
+    return { items => TaskBoard::Store->audit_log($limit) };
+}
+
+# Workspace users table
+admin(
+    group   => 'Users & Team',
+    type    => 'table',
+    title   => 'Workspace Accounts',
+    order   => 1,
+    columns => ['id', 'name', 'email', 'role', 'created_at'],
+);
+route('/api/admin/users', methods => ['GET']);
+sub api_admin_users() {
+    return { items => [] } unless Lyn::Db->has_connection && Lyn::Db->has_table('users');
+    my $rows = Lyn::Db->table('users')->select('id', 'name', 'email', 'role', 'created_at')->order_by('id', 'asc')->get;
+    return { items => $rows };
 }

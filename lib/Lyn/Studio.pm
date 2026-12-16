@@ -376,6 +376,7 @@ sub _render_html ($self, $base) {
     <button class="pill" id="tb-live" onclick="switchTab('live','channels')" title="Live Hub cursor">Live: —</button>
     <button class="icon-btn" id="toggle-theme" title="Switch theme" aria-label="Switch theme">☀</button>
     <button class="icon-btn" onclick="loadTab(activeTab, activeSub)" title="Refresh active view" aria-label="Refresh">↻</button>
+    <a class="pill" href="/_lyn/admin">Admin &#8599;</a>
     <a class="pill" href="/">App ↗</a>
   </div>
 </header>

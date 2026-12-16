@@ -13,6 +13,7 @@ sub Layout($children = '') {
                 <nav class="nav-links">
                     <a href="/">Board</a>
                     <a href="/about">About (0 B JS)</a>
+                    <a href="/_lyn/admin" data-reload>Admin &#8599;</a>
                     <a href="/_lyn/studio" data-reload>Lyn Studio &#8599;</a>
                 </nav>
             </header>

@@ -19,6 +19,8 @@ use Lyn::Mail;
 use Lyn::Auth;
 use Lyn::Events;
 use Lyn::Service;
+use Lyn::Permissions;
+use Lyn::Admin;
 use Lyn::Runtime::RawHtml;
 use Lyn::Runtime::Page;
 use Lyn::Runtime::ZIndex;
@@ -26,25 +28,36 @@ use Lyn::Runtime::LiveHub;
 use Lyn::Runtime::ComponentContext;
 
 our @EXPORT = qw(
-    Page Env Db Cache Queue Schedule Storage Mail Auth Events Service
+    Page Env Db Cache Queue Schedule Storage Mail Auth Events Service Permissions Admin
     env dispatch_job job_progress emit_event
     raw_html z_index z_index_next z_index_release live_notify navigate
+    is_allowed isAllowed
     trim validate min max sum sort_by slice
-    route auth rate_limit
+    route auth rate_limit admin permission
     _lyn_esc _lyn_attr _lyn_render_child _lyn_render_attr _lyn_bool _lyn_safe_url
 );
 
-sub Page ()     { 'Lyn::Runtime::Page' }
-sub Env ()      { 'Lyn::Env' }
-sub Db ()       { 'Lyn::Db' }
-sub Cache ()    { 'Lyn::Cache' }
-sub Queue ()    { 'Lyn::Queue' }
-sub Schedule () { 'Lyn::Schedule' }
-sub Storage ()  { 'Lyn::Storage' }
-sub Mail ()     { 'Lyn::Mail' }
-sub Auth ()     { 'Lyn::Auth' }
-sub Events ()   { 'Lyn::Events' }
-sub Service ()  { 'Lyn::Service' }
+sub Page ()        { 'Lyn::Runtime::Page' }
+sub Env ()         { 'Lyn::Env' }
+sub Db ()          { 'Lyn::Db' }
+sub Cache ()       { 'Lyn::Cache' }
+sub Queue ()       { 'Lyn::Queue' }
+sub Schedule ()    { 'Lyn::Schedule' }
+sub Storage ()     { 'Lyn::Storage' }
+sub Mail ()        { 'Lyn::Mail' }
+sub Auth ()        { 'Lyn::Auth' }
+sub Events ()      { 'Lyn::Events' }
+sub Service ()     { 'Lyn::Service' }
+sub Permissions () { 'Lyn::Permissions' }
+sub Admin ()       { 'Lyn::Admin' }
+
+sub is_allowed ($key, @rest) {
+    return Lyn::Permissions::allowed($key, @rest);
+}
+
+sub isAllowed ($key, @rest) {
+    return Lyn::Permissions::allowed($key, @rest);
+}
 
 sub env ($key, $default = undef)            { Lyn::Env->get($key, $default) }
 sub dispatch_job ($name, $p = {}, %opts)    { Lyn::Queue->dispatch($name, $p, %opts) }
@@ -205,6 +218,8 @@ sub validate ($data, $rules) {
 sub route      (@) { return; }
 sub auth       (@) { return; }
 sub rate_limit (@) { return; }
+sub admin      (@) { return; }
+sub permission (@) { return; }
 
 sub _lyn_bool ($v) {
     return 0 unless defined $v;
@@ -257,7 +272,7 @@ my %BOOL_ATTRS = map { $_ => 1 } qw(
 );
 
 sub _lyn_render_attr ($name, $val) {
-    return '' if !defined($val) || $name eq 'html';
+    return '' if !defined($val) || $name eq 'html' || $name eq 'permission';
     my $attr = $name eq 'className' ? 'class' : ($name eq 'htmlFor' ? 'for' : $name);
     if ($BOOL_ATTRS{ lc($attr) }) {
         return _lyn_bool($val) ? " $attr" : '';

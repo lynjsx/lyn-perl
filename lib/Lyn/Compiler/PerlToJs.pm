@@ -24,10 +24,13 @@ sub _decode_entities ($s) {
     return $s;
 }
 
-my %PL_FUNCS = map { $_ => $_ } qw(
-    uc lc ucfirst lcfirst trim chomp length substr index rindex join split sprintf
-    int abs scalar keys values exists reverse sort sort_by slice min max sum defined ref
-    z_index z_index_next z_index_release
+my %PL_FUNCS = (
+    (map { $_ => $_ } qw(
+        uc lc ucfirst lcfirst trim chomp length substr index rindex join split sprintf
+        int abs scalar keys values exists reverse sort sort_by slice min max sum defined ref
+        z_index z_index_next z_index_release is_allowed
+    )),
+    isAllowed => 'is_allowed',
 );
 
 # Assignable target: `$name` plus any `->{...}`, `->[...]`, `->prop` chain
@@ -539,6 +542,16 @@ sub _transpile_tokens ($self, $code) {
             }
         }
 
+        # `Lyn::Permissions->allowed(...)` / `Lyn::Permissions::allowed(...)` / `Permissions->allowed(...)`
+        if ($rest =~ /\A(?:Lyn::)?Permissions(?:->|::)allowed\s*\(/) {
+            my ($args_str, $end_p) = _read_parens($code, $i + length($&) - 1);
+            my @a_js = map { $self->emit_expr($_) } Lyn::Compiler::Analyzer::_split_args($args_str);
+            $self->{used_pl}{is_allowed} = 1;
+            $out .= '__pe.pl.is_allowed(' . ($a_js[0] // '""') . ')';
+            $i = $end_p;
+            next;
+        }
+
         # Function call `name(...)`
         if ($rest =~ /\A([A-Za-z_][A-Za-z0-9_]*)\s*\(/) {
             my $fn = $1;
@@ -551,9 +564,9 @@ sub _transpile_tokens ($self, $code) {
                 $out .= 'await __lyn.callServer(' . _j($fn) . ', [' . join(', ', @a_js) . '])';
             } elsif ($self->{browser_fns}{$fn}) {
                 $out .= "__pe.fn.$fn(" . join(', ', @a_js) . ')';
-            } elsif ($PL_FUNCS{$fn}) {
-                $self->{used_pl}{$fn} = 1;
-                $out .= "__pe.pl.$fn(" . join(', ', @a_js) . ')';
+            } elsif (my $pl_name = $PL_FUNCS{$fn}) {
+                $self->{used_pl}{$pl_name} = 1;
+                $out .= "__pe.pl.$pl_name(" . join(', ', @a_js) . ')';
             } else {
                 $out .= "$fn(" . join(', ', @a_js) . ')';
             }
@@ -622,8 +635,16 @@ sub emit_jsx_vnode ($self, $node) {
         return '__pe.frag(' . join(', ', @kids) . ')';
     }
     if ($t eq 'element') {
-        my @pairs;
+        my ($perm_attr, @rest_attrs);
         for my $a (@{ $node->{attrs} }) {
+            if ($a->{name} eq 'permission' && !defined($perm_attr)) {
+                $perm_attr = $a;
+            } else {
+                push @rest_attrs, $a;
+            }
+        }
+        my @pairs;
+        for my $a (@rest_attrs) {
             my $k = _j($a->{name});
             my $v;
             if ($a->{name} =~ /\Aon[A-Z]/) {
@@ -644,12 +665,26 @@ sub emit_jsx_vnode ($self, $node) {
         }
         my $attrs_js = @pairs ? '{ ' . join(', ', @pairs) . ' }' : 'null';
         my @kids = map { $self->emit_jsx_vnode($_) } @{ $node->{children} };
-        return '__pe.h(' . join(', ', _j($node->{tag}), $attrs_js, @kids) . ')';
+        my $vnode = '__pe.h(' . join(', ', _j($node->{tag}), $attrs_js, @kids) . ')';
+        if (defined $perm_attr) {
+            $self->{used_pl}{is_allowed} = 1;
+            my $pjs = $perm_attr->{kind} eq 'string' ? _j($perm_attr->{value}) : $self->emit_expr($perm_attr->{value});
+            return "(__pe.pl.is_allowed($pjs) ? ($vnode) : null)";
+        }
+        return $vnode;
     }
     if ($t eq 'component') {
         $self->{used_modules}{components} = 1;
-        my @pairs;
+        my ($perm_attr, @rest_attrs);
         for my $a (@{ $node->{attrs} }) {
+            if ($a->{name} eq 'permission' && !defined($perm_attr)) {
+                $perm_attr = $a;
+            } else {
+                push @rest_attrs, $a;
+            }
+        }
+        my @pairs;
+        for my $a (@rest_attrs) {
             my $k = _j($a->{name});
             my $v = $a->{kind} eq 'string' ? _j($a->{value})
                   : $a->{kind} eq 'bool'   ? 'true'
@@ -660,7 +695,13 @@ sub emit_jsx_vnode ($self, $node) {
             my @kids = map { $self->emit_jsx_vnode($_) } @{ $node->{children} };
             push @pairs, '"children": __pe.frag(' . join(', ', @kids) . ')';
         }
-        return '__pe.comp(' . _j($node->{name}) . ', { ' . join(', ', @pairs) . ' })';
+        my $vnode = '__pe.comp(' . _j($node->{name}) . ', { ' . join(', ', @pairs) . ' })';
+        if (defined $perm_attr) {
+            $self->{used_pl}{is_allowed} = 1;
+            my $pjs = $perm_attr->{kind} eq 'string' ? _j($perm_attr->{value}) : $self->emit_expr($perm_attr->{value});
+            return "(__pe.pl.is_allowed($pjs) ? ($vnode) : null)";
+        }
+        return $vnode;
     }
     return 'null';
 }

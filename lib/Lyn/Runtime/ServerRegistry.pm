@@ -7,6 +7,7 @@ no warnings 'experimental::signatures';
 
 use Scalar::Util qw(blessed reftype);
 use Lyn::Errors;
+require Lyn::Auth;
 
 use constant {
     MAX_RATE_KEYS  => 50_000,   # hard cap on tracked (fn, ip) buckets
@@ -35,13 +36,16 @@ sub is_private_name ($class_or_self, $name) {
 sub register ($self, $name, $code, %meta) {
     return $self if $self->is_private_name($name);
     $self->{fns}{$name} = {
-        name       => $name,
-        code       => $code,
-        file       => $meta{file}       // '<unknown>',
-        line       => $meta{line}       // 1,
-        params     => $meta{params}     // [],
-        auth       => $meta{auth},
-        rate_limit => $meta{rate_limit},
+        name        => $name,
+        code        => $code,
+        file        => $meta{file}        // '<unknown>',
+        line        => $meta{line}        // 1,
+        params      => $meta{params}      // [],
+        auth        => $meta{auth},
+        permissions => $meta{permissions} // [],
+        admin       => $meta{admin},
+        doc         => $meta{doc}         // '',
+        rate_limit  => $meta{rate_limit},
     };
     return $self;
 }
@@ -82,7 +86,24 @@ sub authorize ($self, $auth, $user, $req = undef) {
     }
     die Lyn::HttpError->new('Authentication required', status => 401) unless defined $user;
     if (defined $ability) {
-        die Lyn::HttpError->new('Forbidden', status => 403) unless _user_has_ability($user, $ability);
+        die Lyn::HttpError->new('Forbidden', status => 403) unless Lyn::Auth->allows($ability, $user);
+    }
+    return 1;
+}
+
+sub authorize_permissions ($self, $perms, $user) {
+    return 1 unless ref($perms) eq 'ARRAY' && @$perms;
+    require Lyn::Permissions;
+    for my $p (@$perms) {
+        next unless ref($p) eq 'HASH';
+        next if exists($p->{enforce}) && !$p->{enforce};
+        my $key = $p->{key} // '';
+        next unless length($key);
+        my $effective_user = defined($user) ? $user : Lyn::Auth->user;
+        die Lyn::HttpError->new('Authentication required', status => 401)
+            unless defined($effective_user) || Lyn::Permissions->has_override;
+        die Lyn::HttpError->new('Forbidden', status => 403)
+            unless Lyn::Permissions::allowed($key, $effective_user);
     }
     return 1;
 }
@@ -128,6 +149,7 @@ sub invoke ($self, $name, $args = [], %ctx) {
         unless $fn;
 
     $self->authorize($fn->{auth}, $ctx{user}, $ctx{request});
+    $self->authorize_permissions($fn->{permissions}, $ctx{user});
     $self->throttle("$name", $fn->{rate_limit}, $ctx{client_ip});
 
     my @call_args = ref($args) eq 'ARRAY' ? @$args : ();

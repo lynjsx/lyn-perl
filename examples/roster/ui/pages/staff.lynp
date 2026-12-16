@@ -1,0 +1,169 @@
+sub roster_add_staff($name, $email, $dept_code, $role, $title, $skills = '') {
+    return Roster::Store->add_staff($name, $email, $dept_code, $role, $title, $skills);
+}
+
+sub StaffDirectory() {
+    my $data        = state(Roster::Store->staff_snapshot);
+    my $active_user = context('roster_user', Roster::Store->active_user);
+
+    my $dept_filter = state('ALL');
+    my $search      = state('');
+    my $show_add    = state(0);
+    my $name        = state('');
+    my $email       = state('');
+    my $dept        = state('ER');
+    my $role        = state('staff');
+    my $title       = state('Registered Nurse');
+    my $skills      = state('');
+    my $notice      = state('');
+    my $err         = state('');
+
+    my $needle = lc(trim($search));
+    my $filtered = [ grep {
+        ($dept_filter eq 'ALL' || $_->{dept_code} eq $dept_filter)
+        && (!length($needle)
+            || index(lc($_->{name} . ' ' . $_->{title} . ' ' . $_->{dept_code} . ' ' . $_->{skills}), $needle) >= 0)
+    } @{$data->{staff}} ];
+
+    Page->title('Staff Directory (' . scalar(@{$data->{staff}}) . ') — ShiftGrid');
+
+    return (
+        <section>
+            <div class="page-head">
+                <div>
+                    <h1>Clinical Staff Directory &amp; Compliance</h1>
+                    <div class="muted">
+                        {scalar(@{$data->{staff}})} active clinicians ·
+                        {$data->{summary}->{overtime_staff}} overtime compliance alert(s) (&gt;40h/week)
+                    </div>
+                </div>
+                <button type="button" class="btn" onClick={sub { $show_add = $show_add ? 0 : 1; $err = ''; }}>
+                    {$show_add ? 'Close Form' : '+ Add Clinician'}
+                </button>
+            </div>
+
+            {length($notice) ? <div class="alert alert-ok">{$notice}</div> : ''}
+            {length($err) ? <div class="alert alert-err">{$err}</div> : ''}
+
+            {$show_add ? (
+                <form class="panel" onSubmit={sub ($e) {
+                    $e->preventDefault();
+                    $err = '';
+                    $notice = '';
+                    eval {
+                        $data = roster_add_staff($name, $email, $dept, $role, $title, $skills);
+                        $notice = "Added $name to $dept.";
+                        $name   = '';
+                        $email  = '';
+                        $skills = '';
+                        $show_add = 0;
+                    };
+                    if ($@) { $err = $@; }
+                }}>
+                    <h2>Onboard Clinician</h2>
+                    <div class="form-grid">
+                        <div class="field">
+                            <label>Full Name</label>
+                            <input class="input" type="text" placeholder="Dr. Maya Patel" value={$name} onInput={sub ($e) { $name = $e->target->value; }} />
+                        </div>
+                        <div class="field">
+                            <label>Email</label>
+                            <input class="input" type="email" placeholder="maya.patel@shiftgrid.med" value={$email} onInput={sub ($e) { $email = $e->target->value; }} />
+                        </div>
+                        <div class="field">
+                            <label>Unit</label>
+                            <select class="select" value={$dept} onChange={sub ($e) { $dept = $e->target->value; }}>
+                                <option value="ER">ER</option>
+                                <option value="ICU">ICU</option>
+                                <option value="PEDS">Pediatrics</option>
+                                <option value="SURG">Surgery</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label>Role</label>
+                            <select class="select" value={$role} onChange={sub ($e) { $role = $e->target->value; }}>
+                                <option value="staff">Staff RN</option>
+                                <option value="lead">Charge Nurse</option>
+                                <option value="manager">Manager</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label>Job Title</label>
+                            <input class="input" type="text" value={$title} onInput={sub ($e) { $title = $e->target->value; }} />
+                        </div>
+                        <div class="field">
+                            <label>Certifications</label>
+                            <input class="input" type="text" placeholder="ACLS, PALS" value={$skills} onInput={sub ($e) { $skills = $e->target->value; }} />
+                        </div>
+                        <div class="field">
+                            <button type="submit" class="btn">Add Staff</button>
+                        </div>
+                    </div>
+                </form>
+            ) : ''}
+
+            <div class="toolbar">
+                <div class="pill-group">
+                    <button type="button" class={$dept_filter eq 'ALL' ? 'pill active' : 'pill'} onClick={sub { $dept_filter = 'ALL'; }}>All ({scalar(@{$data->{staff}})})</button>
+                    <button type="button" class={$dept_filter eq 'ER' ? 'pill active' : 'pill'} onClick={sub { $dept_filter = 'ER'; }}>ER</button>
+                    <button type="button" class={$dept_filter eq 'ICU' ? 'pill active' : 'pill'} onClick={sub { $dept_filter = 'ICU'; }}>ICU</button>
+                    <button type="button" class={$dept_filter eq 'PEDS' ? 'pill active' : 'pill'} onClick={sub { $dept_filter = 'PEDS'; }}>Pediatrics</button>
+                    <button type="button" class={$dept_filter eq 'SURG' ? 'pill active' : 'pill'} onClick={sub { $dept_filter = 'SURG'; }}>Surgery</button>
+                </div>
+                <input
+                    class="input"
+                    style="min-width:240px"
+                    type="search"
+                    placeholder="Filter by name, title, or certification..."
+                    value={$search}
+                    onInput={sub ($e) { $search = $e->target->value; }}
+                />
+            </div>
+
+            <div class="staff-grid">
+                {map {
+                    my $emp = $_;
+                    my $pct = min(100, int(($emp->{weekly_hours} * 100) / max(1, $emp->{max_hours})));
+                    <article class={$emp->{overtime} ? 'staff-card overtime-card' : 'staff-card'}>
+                        <div class="staff-top">
+                            <div>
+                                <h3 class="staff-name">{$emp->{name}}</h3>
+                                <div class="muted" style="font-size:13px">{$emp->{title}}</div>
+                            </div>
+                            <span class={"dept-pill dept-" . $emp->{dept_code}}>{$emp->{dept_code}}</span>
+                        </div>
+
+                        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+                            <span class="badge badge-role">{ucfirst($emp->{role})}</span>
+                            {$emp->{overtime} ? (
+                                <span class="badge badge-ot">
+                                    <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" /><line x1="12" y1="9" x2="12" y2="13" /><line x1="12" y1="17" x2="12.01" y2="17" /></svg>
+                                    <span>Overtime &gt;40h</span>
+                                </span>
+                            ) : (
+                                <span class="badge badge-ok">
+                                    <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12" /></svg>
+                                    <span>Compliant</span>
+                                </span>
+                            )}
+                        </div>
+
+                        <div>
+                            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:5px">
+                                <span class="muted">Weekly Hours ({$emp->{shift_count}} shifts)</span>
+                                <strong>{$emp->{weekly_hours}}h / {$emp->{max_hours}}h</strong>
+                            </div>
+                            <div class="util-track">
+                                <div class={$emp->{overtime} ? 'util-fill over' : 'util-fill'} style={"width: " . $pct . "%"}></div>
+                            </div>
+                        </div>
+
+                        <div class="muted" style="font-size:12px">
+                            <strong>Credentials:</strong> {length($emp->{skills}) ? $emp->{skills} : 'General RN'}
+                        </div>
+                    </article>
+                } @{$filtered}}
+            </div>
+        </section>
+    );
+}

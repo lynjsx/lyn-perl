@@ -1,0 +1,10 @@
+sub NotFound($path = '') {
+    Page->title('Not Found — ShiftGrid');
+    return (
+        <section class="panel" style="text-align:center;padding:44px 20px">
+            <h1>Route Not Found</h1>
+            <p class="muted">No roster screen matches <code>{$path}</code>.</p>
+            <a class="btn" href="/">Back to Weekly Schedule</a>
+        </section>
+    );
+}

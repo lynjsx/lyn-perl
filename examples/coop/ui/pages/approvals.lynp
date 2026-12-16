@@ -1,0 +1,115 @@
+sub coop_decide_loan($loan_id, $decision) {
+    return Coop::Store->decide_loan($loan_id, $decision);
+}
+
+sub Approvals() {
+    my $data          = state(Coop::Store->approvals_data);
+    my $active_member = context('coop_member', Coop::Store->active_member);
+    my $pending_badge = context('coop_pending', Coop::Store->pending_approvals_count);
+
+    my $tab    = state('pending');
+    my $notice = state('');
+    my $err    = state('');
+
+    my $is_officer = $active_member->{is_officer} ? 1 : 0;
+    my $visible = [ grep {
+        $tab eq 'all'
+        || ($tab eq 'pending'  && $_->{status} eq 'pending')
+        || ($tab eq 'active'   && ($_->{status} eq 'active' || $_->{status} eq 'paid'))
+        || ($tab eq 'declined' && $_->{status} eq 'declined')
+    } @{$data->{items}} ];
+
+    Page->title(($data->{pending_approvals} > 0 ? '(' . $data->{pending_approvals} . ') ' : '') . 'Officer Approvals — BayaniCoop');
+
+    return (
+        <section>
+            <div class="page-head">
+                <div>
+                    <h1>Officer Approvals Queue</h1>
+                    <div class="muted">
+                        {$data->{pending_approvals}} pending loan application(s) ·
+                        Reviewing as <strong>{$active_member->{name}}</strong> ({$active_member->{role_label}})
+                    </div>
+                </div>
+                <div class="pill-group">
+                    <button type="button" class={$tab eq 'pending' ? 'pill active' : 'pill'} onClick={sub { $tab = 'pending'; }}>Pending ({$data->{pending_approvals}})</button>
+                    <button type="button" class={$tab eq 'active' ? 'pill active' : 'pill'} onClick={sub { $tab = 'active'; }}>Approved</button>
+                    <button type="button" class={$tab eq 'declined' ? 'pill active' : 'pill'} onClick={sub { $tab = 'declined'; }}>Declined</button>
+                    <button type="button" class={$tab eq 'all' ? 'pill active' : 'pill'} onClick={sub { $tab = 'all'; }}>All ({scalar(@{$data->{items}})})</button>
+                </div>
+            </div>
+
+            {!$is_officer ? (
+                <div class="alert alert-warn">
+                    You are currently viewing as Regular Member <strong>{$active_member->{name}}</strong>.
+                    <a href="/login" style="margin-left:6px;font-weight:700">Switch to Elena, Marco, or David</a> to approve or decline applications.
+                </div>
+            ) : ''}
+
+            {length($notice) ? <div class="alert alert-ok">{$notice}</div> : ''}
+            {length($err) ? <div class="alert alert-err">{$err}</div> : ''}
+
+            <div class="panel">
+                <div class="panel-head">
+                    <h2>Applications ({scalar(@{$visible})})</h2>
+                </div>
+                {scalar(@{$visible}) == 0 ? (
+                    <p class="muted">No loan applications in this view.</p>
+                ) : (
+                    <div class="approval-list">
+                        {map {
+                            my $ln = $_;
+                            <article class="approval-card">
+                                <div class="approval-top">
+                                    <div>
+                                        <span class="num muted" style="font-size:12px">{$ln->{loan_no}}</span>
+                                        <strong style="margin-left:8px">{$ln->{borrower_name}}</strong>
+                                        <span class="muted" style="margin-left:6px">· {$ln->{loan_type}}</span>
+                                    </div>
+                                    <span class={"badge badge-" . $ln->{status}}>{$ln->{status}}</span>
+                                </div>
+                                <div class="approval-meta">
+                                    <span>Amount: <strong class="num">{sprintf('PHP %.2f', $ln->{principal})}</strong></span>
+                                    <span>Term: <strong>{$ln->{term_months}} months</strong></span>
+                                    <span>Est. Monthly: <strong class="num">{sprintf('PHP %.2f', $ln->{monthly_payment})}</strong></span>
+                                    <span>Co-Maker: <strong>{$ln->{comaker_name}}</strong></span>
+                                    <span>Filed: {$ln->{created_at}}</span>
+                                </div>
+                                <div class="muted" style="font-size:13px">
+                                    Purpose: {$ln->{purpose}}
+                                    {length($ln->{reviewed_by}) ? (' · Reviewed by ' . $ln->{reviewed_by}) : ''}
+                                </div>
+                                {$ln->{status} eq 'pending' ? (
+                                    <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap">
+                                        <button type="button" class="btn btn-sm" disabled={!$is_officer} onClick={sub {
+                                            $err = '';
+                                            $notice = '';
+                                            eval {
+                                                my $res = coop_decide_loan($ln->{id}, 'approve');
+                                                $data          = $res;
+                                                $pending_badge = $res->{pending_approvals};
+                                                $notice        = "Approved " . $ln->{loan_no} . " and disbursed proceeds to " . $ln->{borrower_name} . ".";
+                                            };
+                                            if ($@) { $err = $@; }
+                                        }}>Approve &amp; Disburse</button>
+                                        <button type="button" class="btn btn-danger btn-sm" disabled={!$is_officer} onClick={sub {
+                                            $err = '';
+                                            $notice = '';
+                                            eval {
+                                                my $res = coop_decide_loan($ln->{id}, 'decline');
+                                                $data          = $res;
+                                                $pending_badge = $res->{pending_approvals};
+                                                $notice        = "Declined loan application " . $ln->{loan_no} . ".";
+                                            };
+                                            if ($@) { $err = $@; }
+                                        }}>Decline</button>
+                                    </div>
+                                ) : ''}
+                            </article>
+                        } @{$visible}}
+                    </div>
+                )}
+            </div>
+        </section>
+    );
+}

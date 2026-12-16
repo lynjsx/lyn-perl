@@ -1,0 +1,150 @@
+sub coop_apply_loan($loan_type, $principal, $term_months, $comaker_id, $purpose = '') {
+    return Coop::Store->apply_loan($loan_type, $principal, $term_months, $comaker_id, $purpose);
+}
+
+sub coop_pay_loan($loan_id) {
+    return Coop::Store->pay_loan($loan_id);
+}
+
+sub Loans() {
+    my $data          = state(Coop::Store->loans_data);
+    my $pending_badge = context('coop_pending', Coop::Store->pending_approvals_count);
+
+    my $first_cm   = scalar(@{$data->{comakers}}) > 0 ? $data->{comakers}->[0]->{id} : 0;
+    my $loan_type  = state('Salary Loan');
+    my $principal  = state('25000');
+    my $term       = state(12);
+    my $comaker_id = state($first_cm);
+    my $purpose    = state('');
+    my $notice     = state('');
+    my $err        = state('');
+    my $busy       = state(0);
+
+    my $member = $data->{member};
+    Page->title('Loans & Co-Maker Applications — BayaniCoop');
+
+    return (
+        <section>
+            <div class="page-head">
+                <div>
+                    <h1>Member Loans &amp; Applications</h1>
+                    <div class="muted">
+                        Active balance for <strong>{$member->{name}}</strong>:
+                        <strong class="num"> {sprintf('PHP %.2f', $data->{active_balance})}</strong>
+                    </div>
+                </div>
+                <a class="btn btn-secondary btn-sm" href="/approvals">Officer Approvals ({$data->{pending_approvals}})</a>
+            </div>
+
+            {length($notice) ? <div class="alert alert-ok">{$notice}</div> : ''}
+            {length($err) ? <div class="alert alert-err">{$err}</div> : ''}
+
+            <div class="two-col">
+                <div class="panel">
+                    <div class="panel-head">
+                        <h2>Your Loan Facilities ({scalar(@{$data->{loans}})})</h2>
+                    </div>
+                    {scalar(@{$data->{loans}}) == 0 ? (
+                        <p class="muted">You have no loan applications yet. Submit one using the form on the right.</p>
+                    ) : (
+                        <div class="approval-list">
+                            {map {
+                                my $ln = $_;
+                                <article class="approval-card">
+                                    <div class="approval-top">
+                                        <div>
+                                            <span class="num muted" style="font-size:12px">{$ln->{loan_no}}</span>
+                                            <strong style="margin-left:8px">{$ln->{loan_type}}</strong>
+                                        </div>
+                                        <span class={"badge badge-" . $ln->{status}}>{$ln->{status}}</span>
+                                    </div>
+                                    <div class="approval-meta">
+                                        <span>Principal: <strong class="num">{sprintf('PHP %.2f', $ln->{principal})}</strong></span>
+                                        <span>Balance: <strong class="num">{sprintf('PHP %.2f', $ln->{balance})}</strong></span>
+                                        <span>Term: <strong>{$ln->{term_months}} mos</strong></span>
+                                        <span>Monthly: <strong class="num">{sprintf('PHP %.2f', $ln->{monthly_payment})}</strong></span>
+                                    </div>
+                                    <div class="muted" style="font-size:13px">
+                                        Co-Maker: <strong>{$ln->{comaker_name}}</strong> · Purpose: {$ln->{purpose}}
+                                    </div>
+                                    {$ln->{status} eq 'active' ? (
+                                        <div style="margin-top:4px">
+                                            <button type="button" class="btn btn-sm" onClick={sub {
+                                                $err = '';
+                                                eval {
+                                                    $data = coop_pay_loan($ln->{id});
+                                                    $notice = "Recorded monthly amortization payment for " . $ln->{loan_no} . ".";
+                                                };
+                                                if ($@) { $err = $@; }
+                                            }}>Record Monthly Payment ({sprintf('PHP %.2f', $ln->{monthly_payment})})</button>
+                                        </div>
+                                    ) : ''}
+                                </article>
+                            } @{$data->{loans}}}
+                        </div>
+                    )}
+                </div>
+
+                <form class="panel" onSubmit={sub ($e) {
+                    $e->preventDefault();
+                    $busy   = 1;
+                    $err    = '';
+                    $notice = '';
+                    eval {
+                        my $res = coop_apply_loan($loan_type, $principal, int($term), int($comaker_id), $purpose);
+                        $data          = $res;
+                        $pending_badge = $res->{pending_approvals};
+                        $purpose       = '';
+                        $notice        = 'Loan application submitted to the Officer Approvals Queue.';
+                    };
+                    if ($@) { $err = $@; }
+                    $busy = 0;
+                }}>
+                    <div class="panel-head">
+                        <h2>Apply for a Cooperative Loan</h2>
+                    </div>
+                    <div class="form-stack">
+                        <div class="field">
+                            <label>Loan Product</label>
+                            <select class="select" value={$loan_type} onChange={sub ($e) { $loan_type = $e->target->value; }}>
+                                <option value="Salary Loan">Salary Loan (0.8%/mo)</option>
+                                <option value="Multi-Purpose Loan">Multi-Purpose Loan (0.8%/mo)</option>
+                                <option value="Emergency Loan">Emergency Loan (0.8%/mo)</option>
+                                <option value="Livelihood Loan">Livelihood Loan (0.8%/mo)</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label>Principal Amount (PHP 5000 - 300000)</label>
+                            <input class="input num" type="text" value={$principal} onInput={sub ($e) { $principal = $e->target->value; }} />
+                        </div>
+                        <div class="field">
+                            <label>Repayment Term</label>
+                            <select class="select" value={$term} onChange={sub ($e) { $term = int($e->target->value); }}>
+                                <option value="6">6 months</option>
+                                <option value="12">12 months</option>
+                                <option value="18">18 months</option>
+                                <option value="24">24 months</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label>Select Co-Maker (Guarantor)</label>
+                            <select class="select" value={$comaker_id} onChange={sub ($e) { $comaker_id = int($e->target->value); }}>
+                                {map {
+                                    my $cm = $_;
+                                    <option value={$cm->{id}}>{$cm->{name}} ({$cm->{role_label}} · CBU {sprintf('PHP %.0f', $cm->{share_capital})})</option>
+                                } @{$data->{comakers}}}
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label>Purpose</label>
+                            <input class="input" type="text" placeholder="e.g. Home repair, tuition, business inventory" value={$purpose} onInput={sub ($e) { $purpose = $e->target->value; }} />
+                        </div>
+                        <button type="submit" class="btn" disabled={$busy}>
+                            {$busy ? 'Submitting...' : 'Submit Loan Application'}
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </section>
+    );
+}

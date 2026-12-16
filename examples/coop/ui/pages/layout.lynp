@@ -1,0 +1,79 @@
+sub Layout($children = '') {
+    Page->head('<link rel="stylesheet" href="/style.css" />');
+
+    my $dark          = state(0);
+    my $active_member = context('coop_member', Coop::Store->active_member);
+    my $pending_badge = context('coop_pending', Coop::Store->pending_approvals_count);
+
+    my $on_savings   = index(Page->path, '/savings') >= 0;
+    my $on_loans     = index(Page->path, '/loans') >= 0;
+    my $on_approvals = index(Page->path, '/approvals') >= 0;
+    my $on_login     = index(Page->path, '/login') >= 0;
+    my $on_dash      = !$on_savings && !$on_loans && !$on_approvals && !$on_login;
+
+    my $initials = uc(substr($active_member->{name} // 'BC', 0, 2));
+
+    return (
+        <div class={$dark ? 'coop-shell theme-dark' : 'coop-shell theme-light'}>
+            <header class="topbar">
+                <div class="topbar-inner">
+                    <a class="brand" href="/">
+                        <span class="brand-mark">
+                            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+                                <path d="m9 12 2 2 4-4" />
+                            </svg>
+                        </span>
+                        <span>BayaniCoop</span>
+                        <span class="brand-tag">Member Portal</span>
+                    </a>
+
+                    <nav class="nav" aria-label="BayaniCoop navigation">
+                        <a class={$on_dash ? 'nav-link active' : 'nav-link'} href="/">
+                            <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" /><rect x="14" y="3" width="7" height="5" /><rect x="14" y="12" width="7" height="9" /><rect x="3" y="16" width="7" height="5" /></svg>
+                            <span>Dashboard</span>
+                        </a>
+                        <a class={$on_savings ? 'nav-link active' : 'nav-link'} href="/savings">
+                            <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1" /><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4" /></svg>
+                            <span>Savings</span>
+                        </a>
+                        <a class={$on_loans ? 'nav-link active' : 'nav-link'} href="/loans">
+                            <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="2" /><line x1="2" y1="10" x2="22" y2="10" /></svg>
+                            <span>Loans</span>
+                        </a>
+                        <a class={$on_approvals ? 'nav-link active' : 'nav-link'} href="/approvals">
+                            <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4" /><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" /></svg>
+                            <span>Approvals</span>
+                            {$pending_badge > 0 ? <span class="nav-badge">{$pending_badge}</span> : ''}
+                        </a>
+                        <a class={$on_login ? 'nav-link active' : 'nav-link'} href="/login">
+                            <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></svg>
+                            <span>Switch Persona</span>
+                        </a>
+                    </nav>
+
+                    <div class="topbar-right">
+                        <a class="member-chip" href="/login" title="Switch demo member persona">
+                            <span class="avatar">{$initials}</span>
+                            <span><strong>{$active_member->{name}}</strong> · {$active_member->{role_label}}</span>
+                        </a>
+                        <button type="button" class="btn btn-secondary btn-sm" onClick={sub { $dark = $dark ? 0 : 1; }}>
+                            {$dark ? (
+                                <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4" /><path d="M12 2v2" /><path d="M12 20v2" /><path d="M2 12h2" /><path d="M20 12h2" /></svg>
+                            ) : (
+                                <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" /></svg>
+                            )}
+                            <span>{$dark ? 'Light' : 'Dark'}</span>
+                        </button>
+                    </div>
+                </div>
+            </header>
+
+            <main class="page-wrap">{$children}</main>
+
+            <footer class="footer">
+                BayaniCoop Multi-Purpose Cooperative · SQLite-backed SPA built with Lyn Perl (.lynp) &amp; zero CPAN dependencies
+            </footer>
+        </div>
+    );
+}

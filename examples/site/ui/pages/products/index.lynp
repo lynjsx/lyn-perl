@@ -1,0 +1,117 @@
+sub ProductsIndex() {
+    my $all   = state(Site::Catalog->all);
+    my $q     = state(Page->query('q') // '');
+    my $cat   = state(Page->query('category') // 'all');
+    my $sort  = state(Page->query('sort') // 'featured');
+    my $cart  = context('cart', []);
+
+    my $needle = lc(trim($q));
+    my $filtered = [ grep {
+        ($cat eq 'all' || $_->{category} eq $cat)
+        && (!length($needle)
+            || index(lc($_->{name} . ' ' . $_->{origin} . ' ' . $_->{summary} . ' ' . $_->{category_label}), $needle) >= 0)
+    } @{$all} ];
+
+    my $items = $sort eq 'price_asc'  ? sort_by($filtered, 'price_cents', 'asc')
+              : $sort eq 'price_desc' ? sort_by($filtered, 'price_cents', 'desc')
+              : $sort eq 'name'       ? sort_by($filtered, 'name', 'asc')
+              : $filtered;
+
+    Page->title(length(trim($q)) ? "Catalog: $q — Tea & Craft" : 'Catalog — Tea & Craft');
+
+    return (
+        <section>
+            <div class="section-head">
+                <div>
+                    <h1>Tea &amp; Ceramics Catalog</h1>
+                    <div class="muted">Showing {scalar(@{$items})} of {scalar(@{$all})} handcrafted items</div>
+                </div>
+                {length(trim($q)) || $cat ne 'all' ? (
+                    <button type="button" class="btn btn-secondary btn-sm" onClick={sub {
+                        $q = '';
+                        $cat = 'all';
+                        $sort = 'featured';
+                        navigate('/products', shallow => 1);
+                    }}>Reset Filters</button>
+                ) : ''}
+            </div>
+
+            <div class="catalog-controls">
+                <div class="filter-tabs" role="tablist" aria-label="Filter by category">
+                    <button type="button" class={$cat eq 'all' ? 'tab-btn active' : 'tab-btn'} onClick={sub { $cat = 'all'; }}>All</button>
+                    <button type="button" class={$cat eq 'tea' ? 'tab-btn active' : 'tab-btn'} onClick={sub { $cat = 'tea'; }}>Loose Leaf Tea</button>
+                    <button type="button" class={$cat eq 'ceramics' ? 'tab-btn active' : 'tab-btn'} onClick={sub { $cat = 'ceramics'; }}>Ceramics</button>
+                    <button type="button" class={$cat eq 'teaware' ? 'tab-btn active' : 'tab-btn'} onClick={sub { $cat = 'teaware'; }}>Teaware</button>
+                </div>
+
+                <div class="search-sort">
+                    <input
+                        class="input"
+                        type="search"
+                        placeholder="Filter by name or origin..."
+                        value={$q}
+                        onInput={sub ($e) { $q = $e->target->value; }}
+                    />
+                    <select class="select" aria-label="Sort products" value={$sort} onChange={sub ($e) { $sort = $e->target->value; }}>
+                        <option value="featured">Sort: Featured</option>
+                        <option value="price_asc">Price: Low to High</option>
+                        <option value="price_desc">Price: High to Low</option>
+                        <option value="name">Name: A to Z</option>
+                    </select>
+                </div>
+            </div>
+
+            {scalar(@{$items}) == 0 ? (
+                <div class="empty-box">
+                    <p style="margin:0 0 12px">No products matched your current filter.</p>
+                    <button type="button" class="btn btn-sm" onClick={sub { $q = ''; $cat = 'all'; }}>Show All Products</button>
+                </div>
+            ) : (
+                <div class="product-grid">
+                    {map {
+                        my $p = $_;
+                        my $in_cart = sum([ map { $_->{sku} eq $p->{sku} ? $_->{qty} : 0 } @{$cart} ]);
+                        <article class="product-card">
+                            <a class={"product-art tone-" . $p->{tone}} href={"/products/" . $p->{sku}}>
+                                <span class="product-badge">{$p->{badge}}</span>
+                                {$p->{category} eq 'tea' ? (
+                                    <svg width="54" height="54" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                                        <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z" />
+                                        <path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12" />
+                                    </svg>
+                                ) : (
+                                    <svg width="54" height="54" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                                        <path d="M17 8h1a4 4 0 0 1 0 8h-1" />
+                                        <path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z" />
+                                        <line x1="6" y1="2" x2="6" y2="4" />
+                                        <line x1="10" y1="2" x2="10" y2="4" />
+                                    </svg>
+                                )}
+                            </a>
+                            <div class="product-body">
+                                <span class="product-cat">{$p->{category_label}} · {$p->{origin}}</span>
+                                <h3 class="product-title">
+                                    <a href={"/products/" . $p->{sku}}>{$p->{name}}</a>
+                                </h3>
+                                <p class="product-desc">{$p->{summary}}</p>
+                                <div class="product-foot">
+                                    <span class="price">{sprintf('$%.2f', $p->{price_cents} / 100)}</span>
+                                    <button type="button" class="btn btn-sm" onClick={sub {
+                                        my $has = scalar(grep { $_->{sku} eq $p->{sku} } @{$cart});
+                                        if ($has > 0) {
+                                            $cart = [ map { $_->{sku} eq $p->{sku} ? { %{$_}, qty => $_->{qty} + 1 } : $_ } @{$cart} ];
+                                        } else {
+                                            $cart = [ @{$cart}, { sku => $p->{sku}, name => $p->{name}, price_cents => $p->{price_cents}, spec => $p->{spec}, qty => 1 } ];
+                                        }
+                                    }}>
+                                        {$in_cart > 0 ? "Add ($in_cart)" : 'Add to Cart'}
+                                    </button>
+                                </div>
+                            </div>
+                        </article>
+                    } @{$items}}
+                </div>
+            )}
+        </section>
+    );
+}

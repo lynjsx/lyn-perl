@@ -1,0 +1,134 @@
+sub coop_post_savings($account_type, $txn_type, $amount, $note = '') {
+    return Coop::Store->post_savings_txn($account_type, $txn_type, $amount, $note);
+}
+
+sub Savings() {
+    my $data          = state(Coop::Store->savings_data);
+    my $active_member = context('coop_member', Coop::Store->active_member);
+
+    my $acct   = state('regular_savings');
+    my $kind   = state('deposit');
+    my $amount = state('2500');
+    my $note   = state('');
+    my $notice = state('');
+    my $err    = state('');
+    my $busy   = state(0);
+
+    my $member = $data->{member};
+    Page->title('Savings & Share Capital — BayaniCoop');
+
+    return (
+        <section>
+            <div class="page-head">
+                <div>
+                    <h1>Savings &amp; Share Capital (CBU)</h1>
+                    <div class="muted">Account holder: <strong>{$member->{name}}</strong> ({$member->{member_no}})</div>
+                </div>
+                <a class="btn btn-secondary btn-sm" href="/">Back to Dashboard</a>
+            </div>
+
+            <div class="kpi-grid">
+                <div class="kpi-card">
+                    <div class="kpi-label"><span>Regular Savings</span></div>
+                    <div class="kpi-val num">{sprintf('PHP %.2f', $member->{regular_savings})}</div>
+                    <div class="kpi-sub">Withdrawable liquid balance</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label"><span>Share Capital (CBU)</span></div>
+                    <div class="kpi-val num">{sprintf('PHP %.2f', $member->{share_capital})}</div>
+                    <div class="kpi-sub">Earns annual cooperative dividend</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label"><span>Time Deposit</span></div>
+                    <div class="kpi-val num">{sprintf('PHP %.2f', $member->{time_deposit})}</div>
+                    <div class="kpi-sub">Fixed 12-month term certificate</div>
+                </div>
+            </div>
+
+            {length($notice) ? <div class="alert alert-ok">{$notice}</div> : ''}
+            {length($err) ? <div class="alert alert-err">{$err}</div> : ''}
+
+            <div class="two-col">
+                <div class="panel">
+                    <div class="panel-head">
+                        <h2>Transaction Ledger ({scalar(@{$data->{ledger}})})</h2>
+                    </div>
+                    <div class="table-wrap">
+                        <table class="data-table">
+                            <thead>
+                                <tr>
+                                    <th>Date</th>
+                                    <th>Account</th>
+                                    <th>Note</th>
+                                    <th class="text-right">Amount</th>
+                                    <th class="text-right">Balance</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {map {
+                                    my $tx = $_;
+                                    <tr>
+                                        <td class="num muted">{$tx->{created_at}}</td>
+                                        <td>{$tx->{account_type} eq 'share_capital' ? 'Share Capital' : ($tx->{account_type} eq 'loan' ? 'Loan' : 'Regular Savings')}</td>
+                                        <td>{$tx->{note}}</td>
+                                        <td class={$tx->{amount} >= 0 ? 'text-right num amt-pos' : 'text-right num amt-neg'}>
+                                            {$tx->{amount} >= 0 ? sprintf('+PHP %.2f', $tx->{amount}) : sprintf('-PHP %.2f', abs($tx->{amount}))}
+                                        </td>
+                                        <td class="text-right num">{sprintf('PHP %.2f', $tx->{balance_after})}</td>
+                                    </tr>
+                                } @{$data->{ledger}}}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <form class="panel" onSubmit={sub ($e) {
+                    $e->preventDefault();
+                    $busy   = 1;
+                    $err    = '';
+                    $notice = '';
+                    eval {
+                        my $res = coop_post_savings($acct, $kind, $amount, $note);
+                        $data          = $res;
+                        $active_member = $res->{member};
+                        $note          = '';
+                        $notice        = ucfirst($kind) . " of PHP $amount posted to your ledger.";
+                    };
+                    if ($@) { $err = $@; }
+                    $busy = 0;
+                }}>
+                    <div class="panel-head">
+                        <h2>Deposit or Withdraw</h2>
+                    </div>
+                    <div class="form-stack">
+                        <div class="field">
+                            <label>Transaction Type</label>
+                            <select class="select" value={$kind} onChange={sub ($e) { $kind = $e->target->value; }}>
+                                <option value="deposit">Deposit / Contribution</option>
+                                <option value="withdrawal">Withdrawal</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label>Target Account</label>
+                            <select class="select" value={$acct} onChange={sub ($e) { $acct = $e->target->value; }}>
+                                <option value="regular_savings">Regular Savings</option>
+                                <option value="share_capital">Share Capital (CBU)</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label>Amount (PHP)</label>
+                            <input class="input num" type="text" placeholder="2500" value={$amount} onInput={sub ($e) { $amount = $e->target->value; }} />
+                        </div>
+                        <div class="field">
+                            <label>Reference / Memo</label>
+                            <input class="input" type="text" placeholder="e.g. Monthly savings top-up" value={$note} onInput={sub ($e) { $note = $e->target->value; }} />
+                        </div>
+                        <button type="submit" class="btn" disabled={$busy}>
+                            {$busy ? 'Posting...' : ($kind eq 'deposit' ? 'Post Deposit' : 'Post Withdrawal')}
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </section>
+    );
+}

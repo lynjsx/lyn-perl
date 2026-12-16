@@ -1,0 +1,138 @@
+sub ProductDetail($sku = '') {
+    my $found = Site::Catalog->find($sku);
+    if (!defined($found)) {
+        Page->status(404);
+        Page->title('Product Not Found — Tea & Craft');
+        return (
+            <section class="panel" style="text-align:center">
+                <h1>Product Not Found</h1>
+                <p class="muted">We could not find an item with SKU <code>{$sku}</code>.</p>
+                <a class="btn" href="/products">Return to Catalog</a>
+            </section>
+        );
+    }
+
+    my $product = state($found);
+    my $related = state(Site::Catalog->related($sku));
+    my $qty     = state(1);
+    my $added   = state(0);
+    my $cart    = context('cart', []);
+
+    my $in_cart = sum([ map { $_->{sku} eq $product->{sku} ? $_->{qty} : 0 } @{$cart} ]);
+
+    Page->title($product->{name} . ' — Tea & Craft');
+
+    return (
+        <section>
+            <nav class="breadcrumb" aria-label="Breadcrumb">
+                <a href="/">Home</a>
+                <span>/</span>
+                <a href="/products">Catalog</a>
+                <span>/</span>
+                <span>{$product->{name}}</span>
+            </nav>
+
+            <article class="detail-grid">
+                <div class={"detail-art tone-" . $product->{tone}}>
+                    <span class="product-badge">{$product->{badge}}</span>
+                    {$product->{category} eq 'tea' ? (
+                        <svg width="96" height="96" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z" />
+                            <path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12" />
+                        </svg>
+                    ) : (
+                        <svg width="96" height="96" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M17 8h1a4 4 0 0 1 0 8h-1" />
+                            <path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z" />
+                            <line x1="6" y1="2" x2="6" y2="4" />
+                            <line x1="10" y1="2" x2="10" y2="4" />
+                            <line x1="14" y1="2" x2="14" y2="4" />
+                        </svg>
+                    )}
+                </div>
+
+                <div class="detail-info">
+                    <span class="product-cat">{$product->{category_label}}</span>
+                    <h1>{$product->{name}}</h1>
+                    <div class="detail-price">{sprintf('$%.2f', $product->{price_cents} / 100)}</div>
+                    <p>{$product->{summary}}</p>
+                    <p class="muted" style="font-size:14px"><strong>Brewing / Care:</strong> {$product->{notes}}</p>
+
+                    <div class="detail-meta">
+                        <div>
+                            <strong>Origin</strong>
+                            <span>{$product->{origin}}</span>
+                        </div>
+                        <div>
+                            <strong>Format</strong>
+                            <span>{$product->{spec}}</span>
+                        </div>
+                    </div>
+
+                    <div class="qty-row">
+                        <div class="qty-picker">
+                            <button type="button" onClick={sub { $qty = max(1, $qty - 1); }}>-</button>
+                            <span>{$qty}</span>
+                            <button type="button" onClick={sub { $qty = min(20, $qty + 1); }}>+</button>
+                        </div>
+
+                        <button type="button" class="btn btn-lg" onClick={sub {
+                            my $has = scalar(grep { $_->{sku} eq $product->{sku} } @{$cart});
+                            if ($has > 0) {
+                                $cart = [ map { $_->{sku} eq $product->{sku} ? { %{$_}, qty => $_->{qty} + $qty } : $_ } @{$cart} ];
+                            } else {
+                                $cart = [ @{$cart}, {
+                                    sku         => $product->{sku},
+                                    name        => $product->{name},
+                                    price_cents => $product->{price_cents},
+                                    spec        => $product->{spec},
+                                    qty         => $qty,
+                                } ];
+                            }
+                            $added = $qty;
+                        }}>
+                            Add to Cart · {sprintf('$%.2f', ($product->{price_cents} * $qty) / 100)}
+                        </button>
+                    </div>
+
+                    {$in_cart > 0 ? (
+                        <div class="in-cart-pill">
+                            <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                                <polyline points="20 6 9 17 4 12" />
+                            </svg>
+                            <span>{$in_cart} in your cart{$added > 0 ? " (just added $added)" : ''}</span>
+                        </div>
+                    ) : ''}
+                </div>
+            </article>
+
+            <div class="section-head">
+                <h2>Pairs Well With</h2>
+                <a class="btn btn-secondary btn-sm" href="/products">All Products</a>
+            </div>
+
+            <div class="product-grid">
+                {map {
+                    my $r = $_;
+                    <article class="product-card">
+                        <a class={"product-art tone-" . $r->{tone}} href={"/products/" . $r->{sku}}>
+                            <span class="product-badge">{$r->{badge}}</span>
+                            <svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M17 8h1a4 4 0 0 1 0 8h-1" />
+                                <path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z" />
+                            </svg>
+                        </a>
+                        <div class="product-body">
+                            <span class="product-cat">{$r->{origin}}</span>
+                            <h3 class="product-title"><a href={"/products/" . $r->{sku}}>{$r->{name}}</a></h3>
+                            <div class="product-foot">
+                                <span class="price">{sprintf('$%.2f', $r->{price_cents} / 100)}</span>
+                                <a class="btn btn-secondary btn-sm" href={"/products/" . $r->{sku}}>View</a>
+                            </div>
+                        </div>
+                    </article>
+                } @{$related}}
+            </div>
+        </section>
+    );
+}

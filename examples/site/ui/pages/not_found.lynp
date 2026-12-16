@@ -1,0 +1,14 @@
+sub NotFound($path = '') {
+    Page->title('Page Not Found — Tea & Craft');
+    return (
+        <section class="panel" style="text-align:center;padding:48px 24px">
+            <span class="product-cat">404 Not Found</span>
+            <h1 style="font-family:var(--font-serif);margin:8px 0 12px">That tea room does not exist.</h1>
+            <p class="muted">No page matched <code>{$path}</code>.</p>
+            <div style="margin-top:20px;display:flex;justify-content:center;gap:10px">
+                <a class="btn" href="/">Back to Home</a>
+                <a class="btn btn-secondary" href="/products">Browse Catalog</a>
+            </div>
+        </section>
+    );
+}

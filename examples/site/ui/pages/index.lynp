@@ -1,0 +1,136 @@
+sub Home() {
+    Page->title('Tea & Craft — Single-Origin Tea & Kiln Ceramics');
+
+    my $featured = state(Site::Catalog->featured);
+    my $query    = state('');
+    my $cart     = context('cart', []);
+
+    return (
+        <section>
+            <div class="hero">
+                <div>
+                    <div class="hero-eyebrow">
+                        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z" />
+                            <path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12" />
+                        </svg>
+                        <span>Spring Harvest &amp; Small-Batch Kiln Firing</span>
+                    </div>
+                    <h1>Quiet rituals in single-origin tea and stoneware.</h1>
+                    <p>
+                        Direct-trade loose leaf harvests from Shizuoka, Uji, and Alishan paired with
+                        wheel-thrown teaware built to age alongside every pour.
+                    </p>
+                    <form class="hero-search" onSubmit={sub ($e) {
+                        $e->preventDefault();
+                        my $q = trim($query);
+                        navigate(length($q) ? '/products?q=' . $q : '/products');
+                    }}>
+                        <input
+                            type="text"
+                            placeholder="Search matcha, sencha, kyusu, stoneware..."
+                            value={$query}
+                            onInput={sub ($e) { $query = $e->target->value; }}
+                        />
+                        <button type="submit">
+                            <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <circle cx="11" cy="11" r="8" />
+                                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                            </svg>
+                            <span>Search</span>
+                        </button>
+                    </form>
+                </div>
+
+                <div class="hero-panel">
+                    <div class="hero-stat">
+                        <span class="hero-stat-icon">
+                            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+                            </svg>
+                        </span>
+                        <div>
+                            <strong>Harvest-Dated Lots</strong>
+                            <span>Nitrogen-flushed tins sealed within 48 hours of firing</span>
+                        </div>
+                    </div>
+                    <div class="hero-stat">
+                        <span class="hero-stat-icon">
+                            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
+                            </svg>
+                        </span>
+                        <div>
+                            <strong>Free Shipping Over $60</strong>
+                            <span>Packed in plastic-free molded pulp cradles</span>
+                        </div>
+                    </div>
+                    <div class="hero-stat">
+                        <span class="hero-stat-icon">
+                            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+                            </svg>
+                        </span>
+                        <div>
+                            <strong>Zero-JS Static + SPA Islands</strong>
+                            <span>Shared reactive cart &amp; theme across routes in pure Perl</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="section-head">
+                <div>
+                    <h2>Featured Teas &amp; Ceramics</h2>
+                    <div class="muted">Handpicked seasonal lots and freshly unloaded kiln vessels</div>
+                </div>
+                <a class="btn btn-secondary" href="/products">View Full Catalog &rarr;</a>
+            </div>
+
+            <div class="product-grid">
+                {map {
+                    my $p = $_;
+                    my $in_cart = sum([ map { $_->{sku} eq $p->{sku} ? $_->{qty} : 0 } @{$cart} ]);
+                    <article class="product-card">
+                        <a class={"product-art tone-" . $p->{tone}} href={"/products/" . $p->{sku}}>
+                            <span class="product-badge">{$p->{badge}}</span>
+                            {$p->{category} eq 'tea' ? (
+                                <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z" />
+                                    <path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12" />
+                                </svg>
+                            ) : (
+                                <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M17 8h1a4 4 0 0 1 0 8h-1" />
+                                    <path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z" />
+                                    <line x1="6" y1="2" x2="6" y2="4" />
+                                    <line x1="10" y1="2" x2="10" y2="4" />
+                                </svg>
+                            )}
+                        </a>
+                        <div class="product-body">
+                            <span class="product-cat">{$p->{origin}}</span>
+                            <h3 class="product-title">
+                                <a href={"/products/" . $p->{sku}}>{$p->{name}}</a>
+                            </h3>
+                            <p class="product-desc">{$p->{summary}}</p>
+                            <div class="product-foot">
+                                <span class="price">{sprintf('$%.2f', $p->{price_cents} / 100)}</span>
+                                <button type="button" class="btn btn-sm" onClick={sub {
+                                    my $has = scalar(grep { $_->{sku} eq $p->{sku} } @{$cart});
+                                    if ($has > 0) {
+                                        $cart = [ map { $_->{sku} eq $p->{sku} ? { %{$_}, qty => $_->{qty} + 1 } : $_ } @{$cart} ];
+                                    } else {
+                                        $cart = [ @{$cart}, { sku => $p->{sku}, name => $p->{name}, price_cents => $p->{price_cents}, spec => $p->{spec}, qty => 1 } ];
+                                    }
+                                }}>
+                                    {$in_cart > 0 ? "Add ($in_cart)" : 'Add to Cart'}
+                                </button>
+                            </div>
+                        </div>
+                    </article>
+                } @{$featured}}
+            </div>
+        </section>
+    );
+}

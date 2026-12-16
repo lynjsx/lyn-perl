@@ -1,0 +1,52 @@
+sub About() {
+    Page->title('About — Tea & Craft (Static 0 B JS Page)');
+    Page->head('<meta name="description" content="Single-origin loose leaf tea and small-batch ceramics crafted for daily rituals." />');
+
+    return (
+        <article class="panel">
+            <span class="product-cat">Static Zero-JS Component</span>
+            <h1 style="font-family:var(--font-serif);margin:6px 0 14px;font-size:32px">Our Roastery &amp; Kiln Philosophy</h1>
+            <p>
+                Tea &amp; Craft began as a shared table between two tea buyers and a stoneware potter.
+                We source single-harvest lots directly from family gardens in Shizuoka, Uji, Upper Assam,
+                and Alishan, and fire small runs of unglazed clay teapots and speckled mugs built for daily use.
+            </p>
+            <p class="muted">
+                This <code>/about</code> page component contains no reactive state and no event handlers,
+                so Lyn Perl compiles it to pure server-rendered HTML with <strong>0 bytes of page component JavaScript</strong>.
+                Meanwhile, the persistent layout header keeps your shopping cart and theme preference intact across SPA routes.
+            </p>
+
+            <div class="feature-row">
+                <div class="feature-card">
+                    <svg class="icon icon-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z" />
+                        <path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12" />
+                    </svg>
+                    <h3>Direct Farm Sourcing</h3>
+                    <p>Every tea lot is traced to a single garden and harvest week with zero artificial flavorings.</p>
+                </div>
+                <div class="feature-card">
+                    <svg class="icon icon-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M17 8h1a4 4 0 0 1 0 8h-1" />
+                        <path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z" />
+                    </svg>
+                    <h3>Mineral-Rich Clay</h3>
+                    <p>Wheel-thrown stoneware and Tokoname red clay vessels shaped for clean pouring and heat balance.</p>
+                </div>
+                <div class="feature-card">
+                    <svg class="icon icon-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+                    </svg>
+                    <h3>Built in Pure Perl</h3>
+                    <p>Zero CPAN dependencies, zero custom JS files, and zero build tooling required.</p>
+                </div>
+            </div>
+
+            <div style="margin-top:24px;display:flex;gap:12px;flex-wrap:wrap">
+                <a class="btn" href="/products">Explore the Catalog</a>
+                <a class="btn btn-secondary" href="/nowhere">Test 404 Page</a>
+            </div>
+        </article>
+    );
+}

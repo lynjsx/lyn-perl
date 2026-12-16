@@ -1,4 +1,6 @@
 .lyn-cache/
+examples/*/data/*.sqlite*
+data/*.sqlite*
 node_modules/
 blib/
 Makefile

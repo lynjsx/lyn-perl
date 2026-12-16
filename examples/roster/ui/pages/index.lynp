@@ -1,0 +1,283 @@
+sub roster_claim_shift($shift_id, $staff_id = 0) {
+    return Roster::Store->claim_shift($shift_id, $staff_id);
+}
+
+sub roster_unassign_shift($shift_id) {
+    return Roster::Store->unassign_shift($shift_id);
+}
+
+sub roster_delete_shift($shift_id) {
+    return Roster::Store->delete_shift($shift_id);
+}
+
+sub roster_add_shift($dept_code, $day_index, $staff_id, $shift_type, $hours, $notes = '') {
+    return Roster::Store->add_shift($dept_code, $day_index, $staff_id, $shift_type, $hours, $notes);
+}
+
+sub RosterGrid() {
+    my $data          = state(Roster::Store->schedule_snapshot);
+    my $active_user   = context('roster_user', Roster::Store->active_user);
+    my $pending_badge = context('roster_pending', Roster::Store->pending_count);
+
+    my $dept_filter = state('ALL');
+    my $search      = state('');
+    my $show_add    = state(0);
+    my $new_dept    = state('ER');
+    my $new_day     = state(0);
+    my $new_staff   = state(0);
+    my $new_type    = state('day');
+    my $new_hours   = state(8);
+    my $new_notes   = state('');
+    my $notice      = state('');
+    my $err_msg     = state('');
+
+    my $is_mgr = ($active_user->{role} eq 'manager' || $active_user->{role} eq 'lead') ? 1 : 0;
+    my $needle = lc(trim($search));
+
+    my $visible_depts = [ grep {
+        $dept_filter eq 'ALL' || $_->{code} eq $dept_filter
+    } @{$data->{departments}} ];
+
+    my $visible_shifts = [ grep {
+        ($dept_filter eq 'ALL' || $_->{dept_code} eq $dept_filter)
+        && (!length($needle)
+            || index(lc($_->{staff_name} . ' ' . $_->{dept_code} . ' ' . $_->{shift_type} . ' ' . $_->{notes} . ' ' . $_->{time_range}), $needle) >= 0)
+    } @{$data->{shifts}} ];
+
+    Page->title('Schedule (' . $data->{summary}->{open_shifts} . ' open) — ShiftGrid');
+
+    return (
+        <section>
+            <div class="page-head">
+                <div>
+                    <h1>Weekly Shift Schedule · Dec 14–20</h1>
+                    <div class="muted">
+                        Signed in as <strong>{$active_user->{name}}</strong> ({$active_user->{title}}) ·
+                        4 hospital units across Mon–Sun shifts
+                    </div>
+                </div>
+                <button type="button" class="btn" onClick={sub { $show_add = $show_add ? 0 : 1; $err_msg = ''; }}>
+                    <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <line x1="12" y1="5" x2="12" y2="19" />
+                        <line x1="5" y1="12" x2="19" y2="12" />
+                    </svg>
+                    <span>{$show_add ? 'Close Shift Form' : 'Add Shift'}</span>
+                </button>
+            </div>
+
+            {length($notice) ? <div class="alert alert-ok">{$notice}</div> : ''}
+            {length($err_msg) ? <div class="alert alert-err">{$err_msg}</div> : ''}
+
+            <div class="kpi-grid">
+                <div class="kpi-card">
+                    <div class="kpi-label">
+                        <span>Scheduled Shifts</span>
+                        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2" /><line x1="3" y1="10" x2="21" y2="10" /></svg>
+                    </div>
+                    <div class="kpi-val">{$data->{summary}->{total_shifts}}</div>
+                    <div class="kpi-sub">Across ER, ICU, Pediatrics &amp; Surgery</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">
+                        <span>Open Shifts</span>
+                        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" /></svg>
+                    </div>
+                    <div class="kpi-val" style="color:var(--warn)">{$data->{summary}->{open_shifts}}</div>
+                    <div class="kpi-sub">Ready for instant 1-click claim</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">
+                        <span>Weekly Coverage</span>
+                        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" /></svg>
+                    </div>
+                    <div class="kpi-val">{$data->{summary}->{total_hours}}h</div>
+                    <div class="kpi-sub">Total budgeted clinical hours</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">
+                        <span>Overtime Alerts (&gt;40h)</span>
+                        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" /><line x1="12" y1="9" x2="12" y2="13" /><line x1="12" y1="17" x2="12.01" y2="17" /></svg>
+                    </div>
+                    <div class="kpi-val" style="color:var(--danger)">{$data->{summary}->{overtime_staff}}</div>
+                    <div class="kpi-sub"><a href="/staff">Review in Staff Directory &rarr;</a></div>
+                </div>
+            </div>
+
+            {$show_add ? (
+                <form class="panel" onSubmit={sub ($e) {
+                    $e->preventDefault();
+                    $err_msg = '';
+                    $notice  = '';
+                    eval {
+                        $data = roster_add_shift($new_dept, int($new_day), int($new_staff), $new_type, int($new_hours), $new_notes);
+                        $new_notes = '';
+                        $show_add  = 0;
+                        $notice    = "Added new $new_dept shift to the schedule.";
+                    };
+                    if ($@) {
+                        $err_msg = $@;
+                    }
+                }}>
+                    <h2>Create Shift Slot</h2>
+                    <div class="form-grid">
+                        <div class="field">
+                            <label>Department</label>
+                            <select class="select" value={$new_dept} onChange={sub ($e) { $new_dept = $e->target->value; }}>
+                                <option value="ER">ER — Emergency Room</option>
+                                <option value="ICU">ICU — Intensive Care</option>
+                                <option value="PEDS">PEDS — Pediatrics</option>
+                                <option value="SURG">SURG — Surgery</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label>Day</label>
+                            <select class="select" value={$new_day} onChange={sub ($e) { $new_day = int($e->target->value); }}>
+                                {map {
+                                    my $d = $_;
+                                    <option value={$d->{idx}}>{$d->{label}}</option>
+                                } @{$data->{days}}}
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label>Clinician</label>
+                            <select class="select" value={$new_staff} onChange={sub ($e) { $new_staff = int($e->target->value); }}>
+                                <option value="0">Leave Open (Unassigned)</option>
+                                {map {
+                                    my $s = $_;
+                                    <option value={$s->{id}}>{$s->{name}} ({$s->{dept_code}} · {$s->{weekly_hours}}h)</option>
+                                } @{$data->{staff}}}
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label>Shift Window</label>
+                            <select class="select" value={$new_type} onChange={sub ($e) { $new_type = $e->target->value; }}>
+                                <option value="day">Day Shift</option>
+                                <option value="evening">Evening Shift</option>
+                                <option value="night">Night Shift</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label>Duration</label>
+                            <select class="select" value={$new_hours} onChange={sub ($e) { $new_hours = int($e->target->value); }}>
+                                <option value="8">8 hours</option>
+                                <option value="12">12 hours</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label>Notes</label>
+                            <input class="input" type="text" placeholder="e.g. Trauma bay float" value={$new_notes} onInput={sub ($e) { $new_notes = $e->target->value; }} />
+                        </div>
+                        <div class="field">
+                            <button type="submit" class="btn">Save Shift</button>
+                        </div>
+                    </div>
+                </form>
+            ) : ''}
+
+            <div class="toolbar">
+                <div class="pill-group" role="tablist" aria-label="Filter by department">
+                    <button type="button" class={$dept_filter eq 'ALL' ? 'pill active' : 'pill'} onClick={sub { $dept_filter = 'ALL'; }}>All Units</button>
+                    <button type="button" class={$dept_filter eq 'ER' ? 'pill active' : 'pill'} onClick={sub { $dept_filter = 'ER'; }}>ER</button>
+                    <button type="button" class={$dept_filter eq 'ICU' ? 'pill active' : 'pill'} onClick={sub { $dept_filter = 'ICU'; }}>ICU</button>
+                    <button type="button" class={$dept_filter eq 'PEDS' ? 'pill active' : 'pill'} onClick={sub { $dept_filter = 'PEDS'; }}>Pediatrics</button>
+                    <button type="button" class={$dept_filter eq 'SURG' ? 'pill active' : 'pill'} onClick={sub { $dept_filter = 'SURG'; }}>Surgery</button>
+                </div>
+
+                <input
+                    class="input"
+                    style="min-width:240px"
+                    type="search"
+                    placeholder="Search clinician, shift, or note..."
+                    value={$search}
+                    onInput={sub ($e) { $search = $e->target->value; }}
+                />
+            </div>
+
+            <div class="grid-scroll">
+                <table class="schedule-table">
+                    <thead>
+                        <tr>
+                            <th class="dept-cell">Unit</th>
+                            {map {
+                                my $d = $_;
+                                <th>{$d->{label}}</th>
+                            } @{$data->{days}}}
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {map {
+                            my $dept = $_;
+                            <tr>
+                                <td class="dept-cell">
+                                    <span class={"dept-pill dept-" . $dept->{code}}>{$dept->{code}}</span>
+                                    <div style="font-weight:700;margin-top:6px;font-size:13px">{$dept->{name}}</div>
+                                    <div class="muted" style="font-size:12px">
+                                        {scalar(grep { $_->{dept_code} eq $dept->{code} } @{$visible_shifts})} shift(s)
+                                    </div>
+                                </td>
+                                {map {
+                                    my $day = $_;
+                                    my $cell_shifts = [ grep {
+                                        $_->{dept_code} eq $dept->{code} && $_->{day_index} == $day->{idx}
+                                    } @{$visible_shifts} ];
+                                    <td>
+                                        {scalar(@{$cell_shifts}) == 0 ? (
+                                            <div class="cell-empty">&mdash;</div>
+                                        ) : (
+                                            <div class="shift-stack">
+                                                {map {
+                                                    my $sh = $_;
+                                                    <div class={$sh->{is_open} ? ("shift-card is-open tone-" . $sh->{dept_code}) : ("shift-card tone-" . $sh->{dept_code})}>
+                                                        <div class="shift-top">
+                                                            <span class="shift-time">{$sh->{time_range}}</span>
+                                                            <span class="shift-hrs">{$sh->{hours}}h</span>
+                                                        </div>
+                                                        <div class="shift-who">{$sh->{staff_name}}</div>
+                                                        {length($sh->{notes}) ? <div class="shift-note">{$sh->{notes}}</div> : ''}
+                                                        <div class="shift-actions">
+                                                            {$sh->{is_open} ? (
+                                                                <button type="button" class="btn btn-xs" onClick={sub {
+                                                                    $err_msg = '';
+                                                                    eval {
+                                                                        $data = roster_claim_shift($sh->{id}, $active_user->{id});
+                                                                        $notice = "Claimed " . $sh->{dept_code} . " " . $sh->{day_code} . " shift for " . $active_user->{name} . ".";
+                                                                    };
+                                                                    if ($@) { $err_msg = $@; }
+                                                                }}>Claim Open</button>
+                                                            ) : (
+                                                                $is_mgr ? (
+                                                                    <button type="button" class="btn btn-ghost btn-xs" onClick={sub {
+                                                                        $err_msg = '';
+                                                                        eval {
+                                                                            $data = roster_unassign_shift($sh->{id});
+                                                                            $notice = "Unassigned " . $sh->{dept_code} . " shift — now open.";
+                                                                        };
+                                                                        if ($@) { $err_msg = $@; }
+                                                                    }}>Unassign</button>
+                                                                ) : ''
+                                                            )}
+                                                            {$is_mgr ? (
+                                                                <button type="button" class="btn btn-ghost btn-xs" onClick={sub {
+                                                                    $err_msg = '';
+                                                                    eval {
+                                                                        $data = roster_delete_shift($sh->{id});
+                                                                        $notice = "Removed shift slot from schedule.";
+                                                                    };
+                                                                    if ($@) { $err_msg = $@; }
+                                                                }}>Delete</button>
+                                                            ) : ''}
+                                                        </div>
+                                                    </div>
+                                                } @{$cell_shifts}}
+                                            </div>
+                                        )}
+                                    </td>
+                                } @{$data->{days}}}
+                            </tr>
+                        } @{$visible_depts}}
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    );
+}

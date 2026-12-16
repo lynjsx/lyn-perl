@@ -1,0 +1,146 @@
+sub roster_decide_request($req_id, $decision) {
+    return Roster::Store->decide_request($req_id, $decision);
+}
+
+sub roster_create_request($kind, $title, $detail) {
+    return Roster::Store->create_request($kind, $title, $detail);
+}
+
+sub Requests() {
+    my $data          = state(Roster::Store->requests_snapshot);
+    my $active_user   = context('roster_user', Roster::Store->active_user);
+    my $pending_badge = context('roster_pending', Roster::Store->pending_count);
+
+    my $tab    = state('pending');
+    my $kind   = state('swap');
+    my $title  = state('');
+    my $detail = state('');
+    my $notice = state('');
+    my $err    = state('');
+
+    my $is_mgr = ($active_user->{role} eq 'manager' || $active_user->{role} eq 'lead') ? 1 : 0;
+
+    my $visible = [ grep {
+        $tab eq 'all'
+        || ($tab eq 'pending'  && $_->{status} eq 'pending')
+        || ($tab eq 'swaps'    && $_->{kind} eq 'swap')
+        || ($tab eq 'time_off' && $_->{kind} eq 'time_off')
+    } @{$data->{items}} ];
+
+    Page->title(($data->{pending_count} > 0 ? '(' . $data->{pending_count} . ') ' : '') . 'Requests — ShiftGrid');
+
+    return (
+        <section>
+            <div class="page-head">
+                <div>
+                    <h1>Swap &amp; Time-Off Approvals</h1>
+                    <div class="muted">{$data->{pending_count}} pending request(s) awaiting supervisor review</div>
+                </div>
+                <div class="pill-group">
+                    <button type="button" class={$tab eq 'pending' ? 'pill active' : 'pill'} onClick={sub { $tab = 'pending'; }}>Pending ({$data->{pending_count}})</button>
+                    <button type="button" class={$tab eq 'swaps' ? 'pill active' : 'pill'} onClick={sub { $tab = 'swaps'; }}>Shift Swaps</button>
+                    <button type="button" class={$tab eq 'time_off' ? 'pill active' : 'pill'} onClick={sub { $tab = 'time_off'; }}>Time Off</button>
+                    <button type="button" class={$tab eq 'all' ? 'pill active' : 'pill'} onClick={sub { $tab = 'all'; }}>All ({scalar(@{$data->{items}})})</button>
+                </div>
+            </div>
+
+            {length($notice) ? <div class="alert alert-ok">{$notice}</div> : ''}
+            {length($err) ? <div class="alert alert-err">{$err}</div> : ''}
+
+            <div class="two-col">
+                <div class="panel">
+                    <h2>Approval Queue ({scalar(@{$visible})})</h2>
+                    {scalar(@{$visible}) == 0 ? (
+                        <p class="muted">No requests match this filter.</p>
+                    ) : (
+                        <div class="req-list">
+                            {map {
+                                my $r = $_;
+                                <article class="req-card">
+                                    <div class="req-head">
+                                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                                            <span class={"dept-pill dept-" . $r->{dept_code}}>{$r->{dept_code}}</span>
+                                            <span class="badge badge-role">{$r->{kind} eq 'swap' ? 'Shift Swap' : 'Time Off'}</span>
+                                            <span class={"badge badge-" . $r->{status}}>{$r->{status}}</span>
+                                        </div>
+                                        <span class="muted" style="font-size:12px">{$r->{created_at}}</span>
+                                    </div>
+                                    <div class="req-title">{$r->{title}}</div>
+                                    <div class="muted" style="font-size:13px">
+                                        <strong>{$r->{staff_name}}</strong> ({$r->{staff_title}}) — {$r->{detail}}
+                                    </div>
+                                    {$r->{status} eq 'pending' ? (
+                                        <div class="req-actions">
+                                            {$is_mgr ? (
+                                                <button type="button" class="btn btn-ok btn-sm" onClick={sub {
+                                                    $err = '';
+                                                    eval {
+                                                        my $res = roster_decide_request($r->{id}, 'approved');
+                                                        $data = $res;
+                                                        $pending_badge = $res->{pending_count};
+                                                        $notice = "Approved request from " . $r->{staff_name} . ".";
+                                                    };
+                                                    if ($@) { $err = $@; }
+                                                }}>Approve</button>
+                                            ) : ''}
+                                            {$is_mgr ? (
+                                                <button type="button" class="btn btn-danger btn-sm" onClick={sub {
+                                                    $err = '';
+                                                    eval {
+                                                        my $res = roster_decide_request($r->{id}, 'rejected');
+                                                        $data = $res;
+                                                        $pending_badge = $res->{pending_count};
+                                                        $notice = "Rejected request from " . $r->{staff_name} . ".";
+                                                    };
+                                                    if ($@) { $err = $@; }
+                                                }}>Reject</button>
+                                            ) : (
+                                                <span class="muted" style="font-size:12px">Switch to Operations Manager or Charge Nurse in header to approve or reject.</span>
+                                            )}
+                                        </div>
+                                    ) : ''}
+                                </article>
+                            } @{$visible}}
+                        </div>
+                    )}
+                </div>
+
+                <form class="panel" onSubmit={sub ($e) {
+                    $e->preventDefault();
+                    $err = '';
+                    $notice = '';
+                    eval {
+                        my $res = roster_create_request($kind, $title, $detail);
+                        $data = $res;
+                        $pending_badge = $res->{pending_count};
+                        $title  = '';
+                        $detail = '';
+                        $notice = 'Request submitted to the approvals queue.';
+                    };
+                    if ($@) { $err = $@; }
+                }}>
+                    <h2>Submit New Request</h2>
+                    <p class="muted" style="margin-top:0">Submitting as <strong>{$active_user->{name}}</strong> ({$active_user->{dept_code}})</p>
+                    <div style="display:flex;flex-direction:column;gap:12px">
+                        <div class="field">
+                            <label>Request Type</label>
+                            <select class="select" value={$kind} onChange={sub ($e) { $kind = $e->target->value; }}>
+                                <option value="swap">Shift Swap</option>
+                                <option value="time_off">Time Off / PTO</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label>Summary</label>
+                            <input class="input" type="text" placeholder="e.g. Swap Thu Night ER shift" value={$title} onInput={sub ($e) { $title = $e->target->value; }} />
+                        </div>
+                        <div class="field">
+                            <label>Reason &amp; Coverage Notes</label>
+                            <input class="input" type="text" placeholder="Optional handoff details..." value={$detail} onInput={sub ($e) { $detail = $e->target->value; }} />
+                        </div>
+                        <button type="submit" class="btn">Submit Request</button>
+                    </div>
+                </form>
+            </div>
+        </section>
+    );
+}

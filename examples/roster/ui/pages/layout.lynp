@@ -1,0 +1,110 @@
+sub roster_switch_persona($staff_id) {
+    return Roster::Store->set_active_user($staff_id);
+}
+
+sub Layout($children = '') {
+    Page->head('<link rel="stylesheet" href="/style.css" />');
+
+    my $dark          = state(0);
+    my $personas      = state(Roster::Store->personas);
+    my $active_user   = context('roster_user', Roster::Store->active_user);
+    my $pending_badge = context('roster_pending', Roster::Store->pending_count);
+
+    my $on_requests = index(Page->path, '/requests') >= 0;
+    my $on_staff    = index(Page->path, '/staff') >= 0;
+    my $on_schedule = !$on_requests && !$on_staff;
+
+    return (
+        <div class={$dark ? 'roster-shell theme-dark' : 'roster-shell theme-light'}>
+            <header class="topbar">
+                <div class="topbar-inner">
+                    <a class="brand" href="/">
+                        <span class="brand-mark">
+                            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                                <rect x="3" y="4" width="18" height="18" rx="2" />
+                                <line x1="16" y1="2" x2="16" y2="6" />
+                                <line x1="8" y1="2" x2="8" y2="6" />
+                                <line x1="3" y1="10" x2="21" y2="10" />
+                                <path d="M12 14v4" />
+                                <path d="M10 16h4" />
+                            </svg>
+                        </span>
+                        <span>ShiftGrid</span>
+                        <span class="brand-tag">Hospital Roster</span>
+                    </a>
+
+                    <nav class="nav" aria-label="Hospital roster navigation">
+                        <a class={$on_schedule ? 'nav-link active' : 'nav-link'} href="/">
+                            <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <rect x="3" y="3" width="7" height="7" />
+                                <rect x="14" y="3" width="7" height="7" />
+                                <rect x="14" y="14" width="7" height="7" />
+                                <rect x="3" y="14" width="7" height="7" />
+                            </svg>
+                            <span>Schedule</span>
+                        </a>
+                        <a class={$on_requests ? 'nav-link active' : 'nav-link'} href="/requests">
+                            <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M16 3l4 4-4 4" />
+                                <path d="M20 7H4" />
+                                <path d="M8 21l-4-4 4-4" />
+                                <path d="M4 17h16" />
+                            </svg>
+                            <span>Requests</span>
+                            {$pending_badge > 0 ? <span class="nav-count">{$pending_badge}</span> : ''}
+                        </a>
+                        <a class={$on_staff ? 'nav-link active' : 'nav-link'} href="/staff">
+                            <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                                <circle cx="9" cy="7" r="4" />
+                                <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+                                <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                            </svg>
+                            <span>Staff Directory</span>
+                        </a>
+                    </nav>
+
+                    <div class="topbar-controls">
+                        <label class="role-picker">
+                            <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+                                <circle cx="12" cy="7" r="4" />
+                            </svg>
+                            <select aria-label="Switch active role" value={$active_user->{id}} onChange={sub ($e) {
+                                eval {
+                                    $active_user = roster_switch_persona(int($e->target->value));
+                                };
+                            }}>
+                                {map {
+                                    my $p = $_;
+                                    <option value={$p->{id}}>{$p->{name}} ({ucfirst($p->{role})})</option>
+                                } @{$personas}}
+                            </select>
+                        </label>
+
+                        <button type="button" class="btn btn-secondary btn-sm" onClick={sub { $dark = $dark ? 0 : 1; }}>
+                            {$dark ? (
+                                <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <circle cx="12" cy="12" r="4" />
+                                    <path d="M12 2v2" /><path d="M12 20v2" />
+                                    <path d="M2 12h2" /><path d="M20 12h2" />
+                                </svg>
+                            ) : (
+                                <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+                                </svg>
+                            )}
+                            <span>{$dark ? 'Light' : 'Dark'}</span>
+                        </button>
+                    </div>
+                </div>
+            </header>
+
+            <main class="page-wrap">{$children}</main>
+
+            <footer class="footer">
+                ShiftGrid Clinical Staffing · SQLite-backed SPA built with Lyn Perl (.lynp) &amp; zero CPAN dependencies
+            </footer>
+        </div>
+    );
+}

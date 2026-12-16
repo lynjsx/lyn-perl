@@ -1,0 +1,81 @@
+sub coop_switch_persona($member_id) {
+    return Coop::Store->switch_member($member_id);
+}
+
+sub PersonaLogin() {
+    my $members       = state(Coop::Store->all_members);
+    my $active_member = context('coop_member', Coop::Store->active_member);
+    my $busy_id       = state(0);
+    my $err           = state('');
+
+    Page->title('Switch Demo Persona — BayaniCoop');
+
+    return (
+        <section>
+            <div class="page-head">
+                <div>
+                    <h1>One-Click Demo Persona Switcher</h1>
+                    <div class="muted">
+                        Choose any cooperative member below to inspect their ledger, loans, and officer approval authority.
+                        Elena Santos is active automatically on first visit.
+                    </div>
+                </div>
+                <a class="btn btn-secondary btn-sm" href="/">Return to Dashboard</a>
+            </div>
+
+            {length($err) ? <div class="alert alert-err">{$err}</div> : ''}
+
+            <div class="persona-grid">
+                {map {
+                    my $m = $_;
+                    my $is_cur = $m->{id} == $active_member->{id} ? 1 : 0;
+                    <article class={$is_cur ? 'persona-card is-current' : 'persona-card'}>
+                        <div class="persona-head">
+                            <div>
+                                <h2 class="persona-name">{$m->{name}}</h2>
+                                <div class="muted" style="font-size:12px">{$m->{member_no}} · {$m->{email}}</div>
+                            </div>
+                            <span class={$m->{is_officer} ? 'badge badge-officer' : 'badge badge-member'}>
+                                {$m->{is_officer} ? 'Officer' : 'Member'}
+                            </span>
+                        </div>
+
+                        <div style="font-size:13px;font-weight:600">{$m->{role_label}}</div>
+
+                        <div class="persona-metrics">
+                            <div>
+                                <span class="muted">Share Capital</span>
+                                <strong class="num">{sprintf('PHP %.0f', $m->{share_capital})}</strong>
+                            </div>
+                            <div>
+                                <span class="muted">Savings</span>
+                                <strong class="num">{sprintf('PHP %.0f', $m->{total_savings})}</strong>
+                            </div>
+                        </div>
+
+                        <button
+                            type="button"
+                            class={$is_cur ? 'btn btn-secondary' : 'btn'}
+                            disabled={$busy_id == $m->{id}}
+                            onClick={sub {
+                                $busy_id = $m->{id};
+                                $err     = '';
+                                eval {
+                                    my $next = coop_switch_persona($m->{id});
+                                    $active_member = $next;
+                                    navigate('/');
+                                };
+                                if ($@) {
+                                    $err     = $@;
+                                    $busy_id = 0;
+                                }
+                            }}
+                        >
+                            {$is_cur ? 'Active Persona — Open Dashboard' : ('Sign In as ' . $m->{name})}
+                        </button>
+                    </article>
+                } @{$members}}
+            </div>
+        </section>
+    );
+}

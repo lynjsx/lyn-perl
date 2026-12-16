@@ -1,0 +1,135 @@
+sub coop_dash_switch($member_id) {
+    Coop::Store->switch_member($member_id);
+    return Coop::Store->dashboard_data;
+}
+
+sub Dashboard() {
+    my $data          = state(Coop::Store->dashboard_data);
+    my $active_member = context('coop_member', Coop::Store->active_member);
+    my $pending_badge = context('coop_pending', Coop::Store->pending_approvals_count);
+
+    my $member = $data->{member};
+    Page->title('Dashboard — ' . $member->{name} . ' · BayaniCoop');
+
+    return (
+        <section>
+            <div class="page-head">
+                <div>
+                    <h1>Welcome back, {$member->{name}}</h1>
+                    <div class="muted">
+                        Member #{$member->{member_no}} · {$member->{role_label}} · Joined {$member->{joined_at}}
+                    </div>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                    <a class="btn" href="/savings">Deposit / Withdraw</a>
+                    <a class="btn btn-secondary" href="/loans">Apply for Loan</a>
+                </div>
+            </div>
+
+            <div class="kpi-grid">
+                <div class="kpi-card">
+                    <div class="kpi-label">
+                        <span>Share Capital (CBU)</span>
+                        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2 2 7l10 5 10-5-10-5Z" /><path d="m2 17 10 5 10-5" /><path d="m2 12 10 5 10-5" /></svg>
+                    </div>
+                    <div class="kpi-val num">{sprintf('PHP %.2f', $member->{share_capital})}</div>
+                    <div class="kpi-sub">Paid-up cooperative equity shares</div>
+                </div>
+
+                <div class="kpi-card">
+                    <div class="kpi-label">
+                        <span>Savings Balance</span>
+                        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1" /><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4" /></svg>
+                    </div>
+                    <div class="kpi-val num">{sprintf('PHP %.2f', $member->{total_savings})}</div>
+                    <div class="kpi-sub">Reg {sprintf('PHP %.2f', $member->{regular_savings})} · TD {sprintf('PHP %.2f', $member->{time_deposit})}</div>
+                </div>
+
+                <div class="kpi-card">
+                    <div class="kpi-label">
+                        <span>Active Loans</span>
+                        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="2" /><line x1="2" y1="10" x2="22" y2="10" /></svg>
+                    </div>
+                    <div class="kpi-val num">{sprintf('PHP %.2f', $data->{active_loan_balance})}</div>
+                    <div class="kpi-sub">{$data->{active_loan_count}} active facility · <a href="/loans">View loans &rarr;</a></div>
+                </div>
+
+                <div class="kpi-card">
+                    <div class="kpi-label">
+                        <span>Estimated Dividend</span>
+                        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18" /><polyline points="17 6 23 6 23 12" /></svg>
+                    </div>
+                    <div class="kpi-val num" style="color:var(--ok)">{sprintf('PHP %.2f', $member->{est_dividend})}</div>
+                    <div class="kpi-sub">Projected FY2026 CBU dividend &amp; patronage</div>
+                </div>
+            </div>
+
+            <div class="panel">
+                <div class="panel-head">
+                    <div>
+                        <h2>Quick Demo Persona Switcher</h2>
+                        <div class="muted" style="font-size:13px">Experience Officer Approvals (Elena, Marco, David) or Regular Member view (Carla) with one click</div>
+                    </div>
+                    <a class="btn btn-secondary btn-sm" href="/login">Full Persona Directory</a>
+                </div>
+                <div class="pill-group">
+                    {map {
+                        my $p = $_;
+                        <button
+                            type="button"
+                            class={$p->{id} == $member->{id} ? 'pill active' : 'pill'}
+                            onClick={sub {
+                                my $res = coop_dash_switch($p->{id});
+                                $data          = $res;
+                                $active_member = $res->{member};
+                                $pending_badge = $res->{pending_approvals};
+                            }}
+                        >
+                            {$p->{name}} ({$p->{role_label}})
+                        </button>
+                    } @{$data->{members}}}
+                </div>
+            </div>
+
+            <div class="panel">
+                <div class="panel-head">
+                    <h2>Recent Account Ledger</h2>
+                    <a class="btn btn-secondary btn-sm" href="/savings">Manage Savings &rarr;</a>
+                </div>
+                {scalar(@{$data->{ledger}}) == 0 ? (
+                    <p class="muted">No ledger transactions recorded yet.</p>
+                ) : (
+                    <div class="table-wrap">
+                        <table class="data-table">
+                            <thead>
+                                <tr>
+                                    <th>Date</th>
+                                    <th>Account</th>
+                                    <th>Type</th>
+                                    <th>Description</th>
+                                    <th class="text-right">Amount</th>
+                                    <th class="text-right">Balance After</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {map {
+                                    my $tx = $_;
+                                    <tr>
+                                        <td class="num muted">{$tx->{created_at}}</td>
+                                        <td>{$tx->{account_type} eq 'share_capital' ? 'Share Capital (CBU)' : ($tx->{account_type} eq 'loan' ? 'Loan Facility' : 'Regular Savings')}</td>
+                                        <td><span class="badge badge-member">{$tx->{txn_type}}</span></td>
+                                        <td>{$tx->{note}}</td>
+                                        <td class={$tx->{amount} >= 0 ? 'text-right num amt-pos' : 'text-right num amt-neg'}>
+                                            {$tx->{amount} >= 0 ? sprintf('+PHP %.2f', $tx->{amount}) : sprintf('-PHP %.2f', abs($tx->{amount}))}
+                                        </td>
+                                        <td class="text-right num">{sprintf('PHP %.2f', $tx->{balance_after})}</td>
+                                    </tr>
+                                } @{$data->{ledger}}}
+                            </tbody>
+                        </table>
+                    </div>
+                )}
+            </div>
+        </section>
+    );
+}

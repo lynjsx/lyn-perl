@@ -3,15 +3,57 @@
  * Parsed by runtime/build.mjs into runtime/dist/perl.json so pages ship ONLY the Perl functions they actually call.
  */
 (({ php, global }) => {
+  // A hash: a plain object (its prototype Object.prototype or null). A DOM element, an event, a Date, a Set... is
+  // not data: it is compared by identity and passed through untouched.
   function isHash(v) {
-    return v !== null && typeof v === 'object' && !Array.isArray(v);
+    if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+    const p = Object.getPrototypeOf(v);
+    return p === null || Object.getPrototypeOf(p) === null;
   }
+  // A reference (an array, a hash, any other object or a function), unwrapped from state's proxy
+  function refOf(v) {
+    return v !== null && (typeof v === 'object' || typeof v === 'function') ? php.raw(v) : null;
+  }
+  // A value as Perl reads it as a string: undef is "", a number as Perl writes it (php.strval: "0.3" for
+  // 0.1 + 0.2, "1e+20"), a JSON true/false (JSON::PP::Boolean on the server) "1"/"0"
   function toStr(v) {
-    return v === null || v === undefined ? '' : String(v);
+    if (typeof v === 'string') return v;
+    if (v === null || v === undefined) return '';
+    if (typeof v === 'boolean') return v ? '1' : '0';
+    if (typeof v === 'number') return php.strval(v);
+    return String(v);
+  }
+  // A value as Perl reads it as a number: a string's leading number ("10abc" is 10, " 12 " is 12, "abc" and "0x10"
+  // are 0, "inf"/"nan" are Inf/NaN), undef 0, an array its length and a hash its key count (what @{...} and %{...}
+  // give in scalar context; the compiler drops their sigils)
+  function numPrefix(s) {
+    return /^\s*([+-]?)\s*(inf(?:inity)?|nan|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)/i.exec(s);
   }
   function toNum(v) {
-    const n = Number(v);
-    return Number.isNaN(n) ? 0 : n;
+    if (typeof v === 'number') return v;
+    if (v === null || v === undefined || v === false) return 0;
+    if (v === true) return 1;
+    if (typeof v === 'string') {
+      const m = numPrefix(v);
+      if (!m) return 0;
+      const body = m[2].toLowerCase();
+      const n = body[0] === 'i' ? Infinity : body[0] === 'n' ? NaN : Number(m[2]);
+      return m[1] === '-' ? -n : n;
+    }
+    if (Array.isArray(v)) return v.length;
+    if (isHash(v)) return Object.keys(v).length;
+    return NaN; // (another object: not a number)
+  }
+  /** Perl's cmp: by code point, as Perl compares strings (JS's < compares UTF-16 units). */
+  function strCmp(a, b) {
+    if (a === b) return 0;
+    const x = Array.from(a);
+    const y = Array.from(b);
+    const n = Math.min(x.length, y.length);
+    for (let i = 0; i < n; i++) {
+      if (x[i] !== y[i]) return x[i].codePointAt(0) < y[i].codePointAt(0) ? -1 : 1;
+    }
+    return x.length < y.length ? -1 : x.length > y.length ? 1 : 0;
   }
   function looksNum(v) {
     return (typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && /^\s*-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*$/.test(v));
@@ -27,16 +69,92 @@
     num(v) {
       return toNum(v);
     },
-    defined(v) {
-      return v !== null && v !== undefined;
+    // `$a || $b` / `or`: tv(a) ?? b. a when it's true (never undef then), otherwise null, so b is evaluated only then
+    tv(v) {
+      return pl.truthy(v) ? v : null;
     },
+    // `$a && $b` / `and`: (fv(a) ?? { v: b }).v. a when it's false (boxed: it may be undef), otherwise null
+    fv(v) {
+      return pl.truthy(v) ? null : { v };
+    },
+    // `==`: two references are equal when they are the same one (Perl compares their addresses: a DOM element, an
+    // event, a hash...), anything else by number
+    neq(a, b) {
+      const x = refOf(a);
+      const y = refOf(b);
+      if (x !== null || y !== null) return x === y;
+      return toNum(a) === toNum(b);
+    },
+    // `eq`: the same for strings (a reference's string is its address)
+    seq(a, b) {
+      const x = refOf(a);
+      const y = refOf(b);
+      if (x !== null || y !== null) return x === y;
+      return toStr(a) === toStr(b);
+    },
+    // `<=>`: -1, 0 or 1, undef when either side is NaN
+    ncmp(a, b) {
+      const x = toNum(a);
+      const y = toNum(b);
+      if (Number.isNaN(x) || Number.isNaN(y)) return null;
+      return x < y ? -1 : x > y ? 1 : 0;
+    },
+    // `cmp`, and `lt`/`gt`/`le`/`ge` through it
+    scmp(a, b) {
+      return strCmp(toStr(a), toStr(b));
+    },
+    div(a, b) {
+      const y = toNum(b);
+      if (y === 0) throw new Error('Illegal division by zero');
+      return toNum(a) / y;
+    },
+    // `%`: on the operands' integer parts, with the sign of the right one (-7 % 3 is 2)
+    mod(a, b) {
+      const x = Math.trunc(toNum(a));
+      const y = Math.trunc(toNum(b));
+      if (y === 0) throw new Error('Illegal modulus zero');
+      const r = x % y;
+      return r !== 0 && (r < 0) !== (y < 0) ? r + y : r;
+    },
+    // `x`: the string repeated (none for a count below 1)
+    rep(s, n) {
+      const c = Math.trunc(toNum(n));
+      return c > 0 ? toStr(s).repeat(c) : '';
+    },
+    // unary minus: a number negated; a string starting with a letter gets a "-" ("-foo"), one starting with "-" a "+"
+    neg(v) {
+      if (typeof v === 'string' && v !== '') {
+        if (/^[A-Za-z_]/.test(v)) return '-' + v;
+        if (v[0] === '-' && !numPrefix(v)) return '+' + v.slice(1);
+      }
+      return -toNum(v);
+    },
+    // `$a->[$i]`: Perl's index (its integer part; negative counts from the end)
+    at(arr, i) {
+      if (!Array.isArray(arr)) return arr !== null && arr !== undefined ? (arr[pl.pk(i)] ?? null) : null;
+      let n = Math.trunc(toNum(i));
+      if (n < 0) n += arr.length;
+      return n >= 0 && n < arr.length ? (arr[n] ?? null) : null;
+    },
+    // `$a->[$i] = ...`: the index to write
+    ix(arr, i) {
+      let n = Math.trunc(toNum(i));
+      if (n < 0 && Array.isArray(arr)) n += arr.length;
+      if (n < 0) throw new Error('Modification of non-creatable array value attempted, subscript ' + n);
+      return n;
+    },
+    defined(v) {
+      return v !== null && v !== undefined ? 1 : '';
+    },
+    // A hash key: the string Perl makes of it (undef "", 0.1 + 0.2 "0.3"); '__proto__', 'constructor' and
+    // 'prototype' are prefixed, so a key from data never reaches Object.prototype
     pk(k) {
-      const s = String(k);
-      return s === '__proto__' || s === 'constructor' || s === 'prototype' ? '\u0000' + s : k;
+      const s = toStr(k);
+      return s === '__proto__' || s === 'constructor' || s === 'prototype' ? '\u0000' + s : s;
     },
     ref(v) {
       if (Array.isArray(v)) return 'ARRAY';
-      if (isHash(v)) return 'HASH';
+      if (v !== null && typeof v === 'object') return 'HASH';
       if (typeof v === 'function') return 'CODE';
       return '';
     },
@@ -81,7 +199,7 @@
         if (Array.isArray(it)) flat.push(...it);
         else flat.push(it);
       }
-      return flat.map((x) => (x == null ? '' : String(x))).join(toStr(sep));
+      return flat.map(toStr).join(toStr(sep));
     },
     split(sep, s, limit) {
       const t = toStr(s);
@@ -112,14 +230,35 @@
       if (isHash(v)) return Object.keys(v).length;
       return v;
     },
+    // A hash's keys in its order (the server's JSON's, then as added: see ORDER in lyn.js); an array's indexes
     keys(h) {
-      return isHash(h) ? Object.keys(h) : [];
+      if (Array.isArray(h)) return h.map((_, i) => i);
+      return isHash(h) ? php.ownKeys(h) : [];
     },
+    // A hash's values in the order keys() gives (read through state's proxy, so changes to them re-render)
     values(h) {
-      return isHash(h) ? Object.values(h) : [];
+      if (Array.isArray(h)) return h.slice();
+      return isHash(h) ? php.ownKeys(h).map((k) => h[k]) : [];
     },
+    // `delete $h->{k}`: the key out (keeping the others' order), its value returned; `delete $a->[i]` undefs it
+    delete(h, k) {
+      if (Array.isArray(h)) {
+        const i = pl.ix(h, k);
+        if (i >= h.length) return null;
+        const v = h[i] ?? null;
+        if (i === h.length - 1) h.length = i; else h[i] = null;
+        return v;
+      }
+      if (!isHash(h)) return null;
+      const key = pl.pk(k);
+      if (!Object.prototype.hasOwnProperty.call(h, key)) return null;
+      const v = h[key];
+      php.delKey(h, key);
+      return v;
+    },
+    // (1 or "", as Perl's tests give, so they read as the server's when shown)
     exists(h, k) {
-      return isHash(h) ? Object.prototype.hasOwnProperty.call(h, String(k)) : false;
+      return isHash(h) && Object.prototype.hasOwnProperty.call(h, pl.pk(k)) ? 1 : '';
     },
     map(arr, fn) {
       return Array.isArray(arr) ? arr.map((v, i) => fn(v, i)) : [];
@@ -134,7 +273,7 @@
     sort(arr, cmp) {
       if (!Array.isArray(arr)) return [];
       const copy = arr.slice();
-      return cmp ? copy.sort(cmp) : copy.sort((a, b) => toStr(a).localeCompare(toStr(b)));
+      return cmp ? copy.sort(cmp) : copy.sort((a, b) => strCmp(toStr(a), toStr(b))); // Perl's sort: by code point
     },
     slice(arr, offset, len) {
       if (!Array.isArray(arr)) return [];
@@ -160,13 +299,18 @@
       };
       return rows.slice().sort((x, y) => sign * cmp(x, y));
     },
+    // The smallest / largest item itself, as the server's min() / max() give it ("10" stays a string)
     min(...args) {
       const flat = args.length === 1 && Array.isArray(args[0]) ? args[0] : args;
-      return flat.length ? Math.min(...flat.map(toNum)) : null;
+      let m = flat.length ? flat[0] : null;
+      for (const v of flat) if (toNum(v) < toNum(m)) m = v;
+      return m;
     },
     max(...args) {
       const flat = args.length === 1 && Array.isArray(args[0]) ? args[0] : args;
-      return flat.length ? Math.max(...flat.map(toNum)) : null;
+      let m = flat.length ? flat[0] : null;
+      for (const v of flat) if (toNum(v) > toNum(m)) m = v;
+      return m;
     },
     sum(arr, fn) {
       if (!Array.isArray(arr)) return 0;

@@ -392,7 +392,7 @@ if (state.__proto__ !== undefined || state.constructor !== undefined) fail('reac
 state.a['__proto__'] = { polluted4: 1 };
 if (({}).polluted4 !== undefined || vm.runInContext('({}).polluted4', ctx) !== undefined) fail('reactive write polluted');
 const pl = vm.runInContext('(' + fs.readFileSync(perlSrc, 'utf8').replace(/^\/\*[\s\S]*?\*\/\s*/, '').trim().replace(/;$/, '') + ')({ php: __pe.php, global: globalThis })', ctx);
-if (pl.pk('__proto__') === '__proto__' || pl.pk('constructor') === 'constructor' || pl.pk('name') !== 'name' || pl.pk(3) !== 3) fail('pl.pk');
+if (pl.pk('__proto__') === '__proto__' || pl.pk('constructor') === 'constructor' || pl.pk('name') !== 'name' || pl.pk(3) !== '3') fail('pl.pk'); // (a hash key is a string)
 if (!process.exitCode) console.log('RUNTIME_HARDENING_OK');
 JS
     my $tmp = tempdir(CLEANUP => 1);

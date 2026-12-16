@@ -32,7 +32,7 @@ sub _cur () {
 
 sub title ($class, $val = undef) {
     my $c = _cur();
-    if (@_ >= 2 && defined $val) {
+    if (defined $val) {
         $c->{title} = "$val";
     }
     return $c->{title};
@@ -40,7 +40,7 @@ sub title ($class, $val = undef) {
 
 sub head ($class, $html = undef) {
     my $c = _cur();
-    if (@_ >= 2 && defined $html && length("$html")) {
+    if (defined $html && length("$html")) {
         push @{ $c->{head} }, "$html";
     }
     return $c->{head};
@@ -48,7 +48,7 @@ sub head ($class, $html = undef) {
 
 sub status ($class, $code = undef) {
     my $c = _cur();
-    $c->{status} = int($code) if @_ >= 2 && defined $code;
+    $c->{status} = int($code) if defined $code;
     return $c->{status};
 }
 
@@ -76,7 +76,7 @@ sub redirect_status ($class) { _cur()->{redirect_st} }
 
 sub path ($class, $val = undef) {
     my $c = _cur();
-    $c->{path} = "$val" if @_ >= 2 && defined $val;
+    $c->{path} = "$val" if defined $val;
     return $c->{path};
 }
 

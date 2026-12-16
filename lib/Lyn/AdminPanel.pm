@@ -5,6 +5,7 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 
+use B ();
 use B::Deparse ();
 use JSON::PP ();
 use Scalar::Util qw(blessed);
@@ -311,26 +312,54 @@ sub discover ($self, $filter_by_user = 0, $active_user = undef) {
     };
 }
 
+# A signature compiles into an op near the start of the sub that a sub reading @_ itself doesn't have:
+# `argcheck` (followed by `argelem`s), or from Perl 5.44 a single `multiparam`
+sub _has_signature ($code) {
+    my $op = eval { B::svref_2object($code)->START };
+    for (1 .. 8) {
+        last unless $op && $$op;
+        return 1 if $op->name =~ /\A(?:argcheck|multiparam)\z/;
+        $op = $op->next;
+    }
+    return 0;
+}
+
+# The named scalar parameters of a signatured sub, read from its deparsed text. B::Deparse renders a signature
+# as the assignments it compiles into, `my $x = $_[0];` and `my $y = @_ >= 2 ? $_[1] : 'd';`: up to Perl 5.38
+# inside a leading `do { ... };` block; from 5.40 straight in the body, with `@_ > 1` for `@_ >= 2`, and with
+# no `;` between the last one and the next statement (`... : 'd'use strict;`). Slurpy params are left out.
 sub _inspect_coderef_params ($code) {
-    return [] unless ref($code) eq 'CODE';
+    return [] unless ref($code) eq 'CODE' && _has_signature($code);
     my $text = eval { B::Deparse->new->coderef2text($code) } // '';
     return [] unless length($text);
-    # Perl 5.34 signatures compile into a leading `do { ... };` block assigning from $_[N]
-    my ($sig_block) = $text =~ /\A\{\s*do\s*\{(.*?)\};/s;
-    return [] unless defined $sig_block;
 
     my %by_idx;
-    for my $line (split /\n/, $sig_block) {
-        if ($line =~ /\bmy\s+([\$\@\%])([A-Za-z_]\w*)\s*=\s*\@_\s*>=\s*(\d+)\s*\?\s*\$_\[(\d+)\]\s*:\s*(.+?);?\s*\z/) {
-            my ($sigil, $name, $idx, $def) = ($1, $2, int($4), $5);
-            $def =~ s/;\s*\z//;
-            $by_idx{$idx} = { sigil => $sigil, name => $name, default => $def, optional => 1 };
-        } elsif ($line =~ /\bmy\s+([\$\@\%])([A-Za-z_]\w*)\s*=\s*\$_\[(\d+)\]\s*;?\s*\z/) {
-            my ($sigil, $name, $idx) = ($1, $2, int($3));
-            $by_idx{$idx} = { sigil => $sigil, name => $name, default => undef, optional => 0 };
+    for my $line (split /\n/, $text) {
+        next if $line =~ /\A\s*(?:\{|do\s*\{|BEGIN\s*\{|(?:use|no)\s+[a-z][\w:]*\b[^;]*;|die\s+sprintf\(.*\bToo (?:many|few) arguments)/;
+        if ($line =~ /\A\s*my\s+\$([A-Za-z_]\w*)\s*=\s*\@_\s*(>=|>)\s*\d+\s*\?\s*\$_\[(\d+)\]\s*:\s*(.*)\z/) {
+            $by_idx{ int($3) } = { sigil => '$', name => $1, default => _signature_default($4), optional => 1 };
+        } elsif ($line =~ /\A\s*my\s+\$([A-Za-z_]\w*)\s*=\s*\$_\[(\d+)\]/) {
+            $by_idx{ int($2) } = { sigil => '$', name => $1, default => undef, optional => 0 };
+        } elsif ($line !~ /\A\s*my\s+[\@\%][A-Za-z_]\w*\s*=\s*\@_\b/) {
+            last;    # the end of the signature
         }
     }
     return [ map { $by_idx{$_} } sort { $a <=> $b } keys %by_idx ];
+}
+
+# The default's source text: a literal when it is one (so text Deparse ran into it is dropped), else up to `;`.
+sub _signature_default ($rest) {
+    return $1 if $rest =~ m{\A(
+          '(?:[^'\\]|\\.)*'
+        | "(?:[^"\\]|\\.)*"
+        | -?(?:\d[\d_]*(?:\.\d+)?(?:[eE][-+]?\d+)?)
+        | undef
+        | \[[^\[\]]*\]
+        | \{[^{}]*\}
+    )}xs;
+    $rest =~ s/;?\s*\}?;?\s*\z//;
+    $rest =~ s/(?<=[\w'")\]}])(?:use|no)\s+[A-Za-z].*\z//s;    # a pragma Deparse ran into the default
+    return $rest;
 }
 
 sub _params_for_registered ($entry) {

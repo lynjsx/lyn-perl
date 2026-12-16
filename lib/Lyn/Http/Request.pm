@@ -118,13 +118,13 @@ sub content_type ($self) {
     return $self->{headers}{'content-type'} // '';
 }
 
-sub user ($self, $val = undef) {
-    $self->{user} = $val if @_ >= 2;
+sub user ($self, @val) {
+    $self->{user} = $val[0] if @val;    # user(undef) clears it, so arity matters
     return $self->{user};
 }
 
-sub route_params ($self, $val = undef) {
-    $self->{route_params} = $val if @_ >= 2;
+sub route_params ($self, @val) {
+    $self->{route_params} = $val[0] if @val;
     return $self->{route_params};
 }
 

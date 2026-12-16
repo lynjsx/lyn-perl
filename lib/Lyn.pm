@@ -5,7 +5,7 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 
-our $VERSION = '0.4.0';
+our $VERSION = '0.5.0';
 
 use Lyn::Errors;
 use Lyn::Env;

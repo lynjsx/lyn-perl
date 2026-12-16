@@ -10,8 +10,10 @@ use File::Spec;
 use File::Path qw(make_path remove_tree);
 use File::Basename qw(dirname basename);
 use Digest::SHA qw(sha1_hex);
+use Time::HiRes ();
 use JSON::PP qw(encode_json decode_json);
 
+use Lyn::Env;
 use Lyn::Errors;
 use Lyn::Permissions;
 use Lyn::Compiler::FileCompiler;
@@ -27,19 +29,25 @@ our $ACTIVE_PROJECT;
 our %BOOTSTRAPPED_FILES;
 our $PKG_SEQ = 0;
 
+my %HMR_SKIP_DIRS  = map { $_ => 1 } qw(.git node_modules vendor .lyn-cache blib local);
+my $HMR_MAX_FILES  = 5000;
+my $HMR_RECENT_SEC = 2;
+
 sub new ($class, $config) {
     return bless {
-        config       => $config,
-        files           => {},    # path => { mtime, compiled }
+        config          => $config,
+        files           => {},    # path => { mtime, size, hash, compiled }
         components      => {},    # Name => { package, sub, js, meta, file, line, route, auth, permissions, admin, doc }
         page_routes     => [],    # [ { pattern, regex, params, comp, layouts, file } ]
         endpoints       => [],    # [ { pattern, regex, params, methods, name, sub, auth, permissions, admin, doc, rate_limit, file } ]
         admin_functions => {},    # name => { name, sub, params, auth, permissions, admin, doc, rate_limit, file, line }
         not_found       => undef,
-        server_reg   => Lyn::Runtime::ServerRegistry->new,
-        live_hub     => Lyn::Runtime::LiveHub->global,
-        bootstrapped => 0,
-        last_version => '',
+        server_reg      => Lyn::Runtime::ServerRegistry->new,
+        live_hub        => Lyn::Runtime::LiveHub->global,
+        bootstrapped    => 0,
+        last_version    => '',
+        compile_error   => undef,
+        hmr_stat_cache  => {},    # path => [ mtime, size, sha1 ]
     }, $class;
 }
 
@@ -77,17 +85,121 @@ sub load ($self) {
     return $self;
 }
 
-sub reload_if_changed ($self) {
-    return 0 unless $self->{config}->dev;
-    my $found = $self->_discover_files;
-    my $changed = 0;
-
-    if (scalar(@$found) != scalar(keys %{ $self->{files} })) {
-        $changed = 1;
+sub _file_sig_parts ($self, $path) {
+    my @st = Time::HiRes::stat($path);
+    return () unless @st;
+    my $size  = $st[7] // 0;
+    my $mtime = $st[9] // 0;
+    my $now   = Time::HiRes::time();
+    my $cache = $self->{hmr_stat_cache}{$path};
+    my $sha;
+    if (defined($cache)
+        && $cache->[0] == $mtime
+        && $cache->[1] == $size
+        && abs($now - $mtime) > $HMR_RECENT_SEC)
+    {
+        $sha = $cache->[2];
     } else {
+        $sha = '';
+        if (open my $fh, '<:raw', $path) {
+            my $d = Digest::SHA->new(1);
+            $d->addfile($fh);
+            close $fh;
+            $sha = $d->hexdigest;
+        }
+        $self->{hmr_stat_cache}{$path} = [ $mtime, $size, $sha ];
+    }
+    return ($mtime, $size, $sha);
+}
+
+sub _scan_dir_files ($dir, $ext_re, $seen, $out) {
+    return unless defined($dir) && -d $dir;
+    find({
+        wanted => sub {
+            if (-d $_) {
+                if ($File::Find::name ne $dir && $HMR_SKIP_DIRS{$_}) {
+                    $File::Find::prune = 1;
+                }
+                return;
+            }
+            return if @$out >= $HMR_MAX_FILES;
+            return unless -f $_ && $_ =~ $ext_re;
+            my $canon = File::Spec->canonpath($File::Find::name);
+            return if $seen->{$canon}++;
+            push @$out, $canon;
+        },
+        no_chdir => 0,
+    }, $dir);
+}
+
+# Stat-first HMR fingerprint (NEVER compiles, so broken .lynp files still change `code`
+# and trigger the browser's compile-error overlay + auto-recovery on save).
+sub hmr_fingerprint ($self) {
+    my $cfg  = $self->{config};
+    my $root = $cfg->root;
+
+    my (%seen_code, @code_paths);
+    _scan_dir_files($cfg->ui_dir, qr/\.(?:lynp|pm|pl)\z/i, \%seen_code, \@code_paths);
+    _scan_dir_files(File::Spec->catdir($root, 'lib'), qr/\.(?:pm|pl)\z/i, \%seen_code, \@code_paths);
+
+    for my $single (
+        File::Spec->catfile($root, 'lyn.json'),
+        $cfg->bootstrap,
+        File::Spec->catfile($root, 'bootstrap.pl'),
+    ) {
+        next unless defined($single) && -f $single;
+        my $canon = File::Spec->canonpath($single);
+        next if $seen_code{$canon}++;
+        push @code_paths, $canon;
+    }
+
+    my (%seen_css, @css_paths);
+    _scan_dir_files($cfg->public_dir, qr/\.css\z/i, \%seen_css, \@css_paths);
+
+    my $digest_for = sub ($paths) {
+        my @entries;
+        for my $p (sort @$paths) {
+            my ($mt, $sz, $sha) = $self->_file_sig_parts($p);
+            next unless defined $mt;
+            my $rel = File::Spec->abs2rel($p, $root);
+            $rel =~ s{\\}{/}g;
+            push @entries, sprintf('%s:%.6f:%d:%s', $rel, $mt, $sz, $sha);
+        }
+        return substr(sha1_hex(join("\n", @entries)), 0, 16);
+    };
+
+    my $code_hash = $digest_for->(\@code_paths);
+    my $css_hash  = $digest_for->(\@css_paths);
+
+    # Drop deleted files from stat cache
+    for my $k (keys %{ $self->{hmr_stat_cache} }) {
+        delete $self->{hmr_stat_cache}{$k} unless $seen_code{$k} || $seen_css{$k};
+    }
+
+    return {
+        code    => $code_hash,
+        css     => $css_hash,
+        version => $code_hash,
+    };
+}
+
+sub reload_if_changed ($self) {
+    return 0 unless $self->{config}->dev && !Lyn::Env->is_production;
+    my $found   = $self->_discover_files;
+    my $changed = defined($self->{compile_error}) ? 1 : 0;
+
+    if (!$changed && scalar(@$found) != scalar(keys %{ $self->{files} })) {
+        $changed = 1;
+    }
+    if (!$changed) {
         for my $p (@$found) {
-            my $mt = (stat($p))[9] // 0;
-            if (!exists $self->{files}{$p} || $self->{files}{$p}{mtime} != $mt) {
+            my ($mt, $sz, $sha) = $self->_file_sig_parts($p);
+            my $cur = $self->{files}{$p};
+            if (!$cur || !defined($mt)
+                || $cur->{mtime} != $mt
+                || ($cur->{size} // -1) != $sz
+                || ($cur->{hash} // '') ne $sha)
+            {
                 $changed = 1;
                 last;
             }
@@ -96,6 +208,8 @@ sub reload_if_changed ($self) {
     $self->rebuild if $changed;
     return $changed;
 }
+
+sub refresh ($self) { $self->reload_if_changed }
 
 sub _discover_files ($self) {
     my $ui = $self->{config}->ui_dir;
@@ -112,125 +226,156 @@ sub _discover_files ($self) {
 sub rebuild ($self) {
     my $paths = $self->_discover_files;
 
-    $self->{components}      = {};
-    $self->{page_routes}     = [];
-    $self->{endpoints}       = [];
-    $self->{admin_functions} = {};
-    $self->{not_found}       = undef;
-    $self->{server_reg}  = Lyn::Runtime::ServerRegistry->new;
+    # Build into locals first so a compile error in one file never half-wipes routes or poisons mtimes.
+    my %new_components;
+    my @new_page_routes;
+    my @new_endpoints;
+    my %new_admin_functions;
+    my $new_not_found;
+    my $new_server_reg = Lyn::Runtime::ServerRegistry->new;
+    if ($self->{server_reg} && $self->{server_reg}{auth_check}) {
+        $new_server_reg->set_auth_check($self->{server_reg}{auth_check});
+    }
     my %new_files;
     my @hashes;
 
-    for my $path (@$paths) {
-        my $mt = (stat($path))[9] // 0;
-        my $compiled;
-        if (exists $self->{files}{$path} && $self->{files}{$path}{mtime} == $mt) {
-            $compiled = $self->{files}{$path}{compiled};
-        } else {
-            $PKG_SEQ++;
-            my $pkg = 'Lyn::Compiled::M_' . $PKG_SEQ . '_' . substr(sha1_hex($path . ':' . $mt), 0, 10);
-            $compiled = Lyn::Compiler::FileCompiler->compile_file($path, package => $pkg);
-            $self->_eval_compiled($compiled);
-        }
-        $new_files{$path} = { mtime => $mt, compiled => $compiled };
-        push @hashes, $compiled->{hash};
-
-        my $pkg = $compiled->{package};
-        for my $comp (@{ $compiled->{components} }) {
-            my $cname = $comp->{name};
-            my $subref = do { no strict 'refs'; \&{"${pkg}::${cname}"} };
-            $self->{components}{$cname} = {
-                name        => $cname,
-                package     => $pkg,
-                sub         => $subref,
-                js          => $compiled->{js_components}{$cname} // '',
-                browser_fn  => $compiled->{js_browser_fn}         // '',
-                meta        => $compiled->{meta}{$cname}          // { interactive => 0, modules => [], pl => [] },
-                file        => $path,
-                line        => $comp->{line},
-                route       => $comp->{route},
-                auth        => $comp->{auth},
-                permissions => $comp->{permissions} // [],
-                admin       => $comp->{admin},
-                doc         => $comp->{doc} // '',
-                params      => $comp->{params},
-            };
-
-            # Explicit `route('/path');` annotation on a component
-            if (defined $comp->{route}) {
-                my $pat = $comp->{route}{path};
-                my ($rx, $pnames) = _compile_route_pattern($pat);
-                push @{ $self->{page_routes} }, {
-                    pattern  => $pat,
-                    regex    => $rx,
-                    params   => $pnames,
-                    comp     => $cname,
-                    layouts  => $self->_layouts_for_file($path),
-                    file     => $path,
-                    explicit => 1,
-                };
+    my $ok = eval {
+        for my $path (@$paths) {
+            my ($mt, $sz, $sha) = $self->_file_sig_parts($path);
+            $mt  //= 0;
+            $sz  //= 0;
+            $sha //= '';
+            my $cur = $self->{files}{$path};
+            my $compiled;
+            if ($cur
+                && $cur->{mtime} == $mt
+                && ($cur->{size} // -1) == $sz
+                && ($cur->{hash} // '') eq $sha)
+            {
+                $compiled = $cur->{compiled};
+            } else {
+                $PKG_SEQ++;
+                my $pkg = 'Lyn::Compiled::M_' . $PKG_SEQ . '_' . substr(sha1_hex("$path:$mt:$sha"), 0, 10);
+                $compiled = Lyn::Compiler::FileCompiler->compile_file($path, package => $pkg);
+                $self->_eval_compiled($compiled);
             }
-        }
+            $new_files{$path} = { mtime => $mt, size => $sz, hash => $sha, compiled => $compiled };
+            push @hashes, $compiled->{hash};
 
-        for my $fn (@{ $compiled->{functions} }) {
-            my $fname  = $fn->{name};
-            my $subref = do { no strict 'refs'; \&{"${pkg}::${fname}"} };
-            if (defined $fn->{route}) {
-                my $pat = $fn->{route}{path};
-                my ($rx, $pnames) = _compile_route_pattern($pat);
-                push @{ $self->{endpoints} }, {
-                    pattern     => $pat,
-                    regex       => $rx,
-                    params      => $pnames,
-                    fn_params   => $fn->{params},
-                    methods     => $fn->{route}{methods},
-                    name        => $fname,
+            my $pkg = $compiled->{package};
+            for my $comp (@{ $compiled->{components} }) {
+                my $cname = $comp->{name};
+                my $subref = do { no strict 'refs'; \&{"${pkg}::${cname}"} };
+                $new_components{$cname} = {
+                    name        => $cname,
+                    package     => $pkg,
                     sub         => $subref,
-                    auth        => $fn->{auth},
-                    permissions => $fn->{permissions} // [],
-                    admin       => $fn->{admin},
-                    doc         => $fn->{doc} // '',
-                    rate_limit  => $fn->{rate_limit},
+                    js          => $compiled->{js_components}{$cname} // '',
+                    browser_fn  => $compiled->{js_browser_fn}         // '',
+                    meta        => $compiled->{meta}{$cname}          // { interactive => 0, modules => [], pl => [] },
                     file        => $path,
-                    line        => $fn->{line},
+                    line        => $comp->{line},
+                    route       => $comp->{route},
+                    auth        => $comp->{auth},
+                    permissions => $comp->{permissions} // [],
+                    admin       => $comp->{admin},
+                    doc         => $comp->{doc} // '',
+                    params      => $comp->{params},
                 };
+
+                # Explicit `route('/path');` annotation on a component
+                if (defined $comp->{route}) {
+                    my $pat = $comp->{route}{path};
+                    my ($rx, $pnames) = _compile_route_pattern($pat);
+                    push @new_page_routes, {
+                        pattern  => $pat,
+                        regex    => $rx,
+                        params   => $pnames,
+                        comp     => $cname,
+                        layouts  => [],
+                        file     => $path,
+                        explicit => 1,
+                    };
+                }
             }
-            # Lowercase subs are server functions callable over RPC. `route()` endpoints are reachable only via
-            # their HTTP route (method + guards), and `_private` helpers are never exposed (see ServerRegistry).
-            next if defined $fn->{route};
-            # Admin-only functions annotated with `admin(...)` and NOT called from browser JSX stay private to `/_lyn/admin`!
-            if (defined($fn->{admin}) && !$fn->{called_from_handlers}) {
-                $self->{admin_functions}{$fname} = {
-                    name        => $fname,
-                    sub         => $subref,
-                    file        => $path,
-                    line        => $fn->{line},
-                    params      => $fn->{params},
-                    auth        => $fn->{auth},
-                    permissions => $fn->{permissions} // [],
-                    admin       => $fn->{admin},
-                    doc         => $fn->{doc} // '',
-                    rate_limit  => $fn->{rate_limit},
-                };
-                next;
+
+            for my $fn (@{ $compiled->{functions} }) {
+                my $fname  = $fn->{name};
+                my $subref = do { no strict 'refs'; \&{"${pkg}::${fname}"} };
+                if (defined $fn->{route}) {
+                    my $pat = $fn->{route}{path};
+                    my ($rx, $pnames) = _compile_route_pattern($pat);
+                    push @new_endpoints, {
+                        pattern     => $pat,
+                        regex       => $rx,
+                        params      => $pnames,
+                        fn_params   => $fn->{params},
+                        methods     => $fn->{route}{methods},
+                        name        => $fname,
+                        sub         => $subref,
+                        auth        => $fn->{auth},
+                        permissions => $fn->{permissions} // [],
+                        admin       => $fn->{admin},
+                        doc         => $fn->{doc} // '',
+                        rate_limit  => $fn->{rate_limit},
+                        file        => $path,
+                        line        => $fn->{line},
+                    };
+                }
+                # Lowercase subs are server functions callable over RPC. `route()` endpoints are reachable only via
+                # their HTTP route (method + guards), and `_private` helpers are never exposed (see ServerRegistry).
+                next if defined $fn->{route};
+                # Admin-only functions annotated with `admin(...)` and NOT called from browser JSX stay private to `/_lyn/admin`!
+                if (defined($fn->{admin}) && !$fn->{called_from_handlers}) {
+                    $new_admin_functions{$fname} = {
+                        name        => $fname,
+                        sub         => $subref,
+                        file        => $path,
+                        line        => $fn->{line},
+                        params      => $fn->{params},
+                        auth        => $fn->{auth},
+                        permissions => $fn->{permissions} // [],
+                        admin       => $fn->{admin},
+                        doc         => $fn->{doc} // '',
+                        rate_limit  => $fn->{rate_limit},
+                    };
+                    next;
+                }
+                $new_server_reg->register(
+                    $fname,
+                    $subref,
+                    file          => $path,
+                    line          => $fn->{line},
+                    params        => $fn->{params},
+                    has_signature => $fn->{has_signature},
+                    auth          => $fn->{auth},
+                    permissions   => $fn->{permissions} // [],
+                    admin         => $fn->{admin},
+                    doc           => $fn->{doc} // '',
+                    rate_limit    => $fn->{rate_limit},
+                );
             }
-            $self->{server_reg}->register(
-                $fname,
-                $subref,
-                file        => $path,
-                line        => $fn->{line},
-                params      => $fn->{params},
-                has_signature => $fn->{has_signature},
-                auth        => $fn->{auth},
-                permissions => $fn->{permissions} // [],
-                admin       => $fn->{admin},
-                doc         => $fn->{doc} // '',
-                rate_limit  => $fn->{rate_limit},
-            );
         }
+        1;
+    };
+    if (!$ok) {
+        my $err = $@;
+        $self->{compile_error} = $err;
+        die $err;
     }
 
-    $self->{files} = \%new_files;
+    $self->{compile_error}   = undef;
+    $self->{files}           = \%new_files;
+    $self->{components}      = \%new_components;
+    $self->{page_routes}     = \@new_page_routes;
+    $self->{endpoints}       = \@new_endpoints;
+    $self->{admin_functions} = \%new_admin_functions;
+    $self->{not_found}       = $new_not_found;
+    $self->{server_reg}      = $new_server_reg;
+
+    for my $r (@{ $self->{page_routes} }) {
+        $r->{layouts} = $self->_layouts_for_file($r->{file});
+    }
 
     # Promote any `admin(...)` function referenced from a component's browser JS (even in another file)
     # from private `admin_functions` into the public `server_reg` RPC registry.
@@ -453,21 +598,24 @@ sub render_component_fragment ($self, $comp_name, $props = {}, %opts) {
 }
 
 sub runtime_scripts_for_ctx ($self, $ctx, %opts) {
-    my $comp_js = '';
+    my ($bfn_js, $reg_js) = ('', '');
     my %seen_bfn;
     for my $cname (@{ $ctx->used_components }) {
         my $c = $self->{components}{$cname};
         next unless $c;
         if (length($c->{browser_fn}) && !$seen_bfn{$c->{file}}++) {
-            $comp_js .= $c->{browser_fn};
+            $bfn_js .= $c->{browser_fn};
         }
-        $comp_js .= $c->{js};
+        $reg_js .= $c->{js};
     }
+    my $comp_js = $bfn_js . $reg_js;
+    my $dev = defined($opts{dev}) ? ($opts{dev} ? 1 : 0) : ($self->{config}->dev ? 1 : 0);
+    $dev = 0 if Lyn::Env->is_production;
     return Lyn::Runtime::BrowserRuntime->runtime_tags(
         modules     => $ctx->used_modules,
         used_pl     => $ctx->used_pl,
         comp_js     => $comp_js,
-        dev         => defined($opts{dev}) ? $opts{dev} : $self->{config}->dev,
+        dev         => $dev,
         spa         => defined($opts{spa}) ? $opts{spa} : ($self->{config}->navigation eq 'spa' ? 1 : 0),
         has_islands => $ctx->has_islands,
         state_html  => $ctx->render_state_scripts,
@@ -477,11 +625,13 @@ sub runtime_scripts_for_ctx ($self, $ctx, %opts) {
 sub _inject_document_head_and_scripts ($self, $html, $ctx, $page_snap, $layouts) {
     my $is_full_doc = ($html =~ /<html\b/i) ? 1 : 0;
     my $spa = ($self->{config}->navigation eq 'spa') ? 1 : 0;
+    my $dev = ($self->{config}->dev && !Lyn::Env->is_production) ? 1 : 0;
 
     my @metas;
     push @metas, qq{<meta name="lyn-version" content="} . $self->{last_version} . qq{">};
     push @metas, qq{<meta name="lyn-navigation" content="spa">} if $spa;
     push @metas, qq{<meta name="lyn-rpc" content="} . $self->{config}->rpc_path . qq{">};
+    push @metas, qq{<meta name="lyn-hmr" content="/_lyn/hmr">} if $dev;
     if (@$layouts) {
         push @metas, qq{<meta name="lyn-layouts" content="} . join(',', @$layouts) . qq{">};
     }

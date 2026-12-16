@@ -106,6 +106,7 @@ sub cache_dir ($self)  { $self->{cache_dir} }
 sub bootstrap ($self)  { $self->{bootstrap} }
 sub navigation ($self) { $self->{navigation} }
 sub dev ($self)        { $self->{dev} }
+sub is_production ($self) { Lyn::Env->is_production ? 1 : 0 }
 sub studio ($self)     { $self->{studio} }
 sub admin ($self)      { $self->{admin} }
 sub rpc_path ($self)   { $self->{rpc_path} }

@@ -155,12 +155,33 @@ sub to_psgi ($self) {
 }
 
 sub handle ($self, $req) {
-    my $t0 = time();
-    $self->{project}->reload_if_changed if $self->{config}->dev;
-
+    my $t0   = time();
     my $path = $req->path;
+    my $cfg  = $self->{config};
+
+    # 0. HMR fingerprint endpoint (`GET /_lyn/hmr`, dev only):
+    # Handled BEFORE `$project->reload_if_changed` and app middleware so syntax errors in `.lynp`
+    # files still return a changed `code` hash and trigger the browser error overlay + auto-recovery.
+    if ($path eq '/_lyn/hmr') {
+        my $res;
+        if (!$cfg->dev || $cfg->is_production) {
+            $res = Lyn::Http::Response->text('Not found', status => 404);
+        } elsif (!$self->_dev_tool_allowed($req)) {
+            $res = Lyn::Http::Response->json({ error => 'HMR is only available from localhost' }, status => 403);
+        } elsif ($req->method ne 'GET' && $req->method ne 'HEAD') {
+            $res = Lyn::Http::Response->json({ error => 'Method not allowed' }, status => 405, headers => { 'Allow' => 'GET' });
+        } else {
+            $res = Lyn::Http::Response->json(
+                $self->{project}->hmr_fingerprint,
+                headers => { 'Cache-Control' => 'no-store' },
+            );
+        }
+        $self->_apply_security_headers($res, $req) if $cfg->security_headers;
+        return $res;
+    }
+
     my $res;
-    my $max  = $self->{config}->max_body_size;
+    my $max  = $cfg->max_body_size;
     if ($req->body_too_large || ($max && length($req->raw_body // '') > $max)) {
         $res = Lyn::Http::Response->json({ error => 'Request body too large' }, status => 413);
     } else {
@@ -169,14 +190,24 @@ sub handle ($self, $req) {
             my $next_fn = $chain;
             $chain = sub ($r) { $mw->($r, $next_fn) };
         }
-        $res = eval { $chain->($req) };
+        $res = eval {
+            if ($cfg->dev && !$cfg->is_production && $path !~ m{\A/_lyn/assets/}) {
+                if ($path =~ m{\A/_lyn/studio(?:/|\z)}) {
+                    # Keep Studio reachable even while a .lynp file has a compile error
+                    eval { $self->{project}->reload_if_changed };
+                } else {
+                    $self->{project}->reload_if_changed;
+                }
+            }
+            $chain->($req);
+        };
         if (my $err = $@) {
             $res = $self->_handle_error($err, $req);
         }
         $res = Lyn::Http::Response->new(status => 204)
             unless blessed($res) && $res->isa('Lyn::Http::Response');
     }
-    $self->_apply_security_headers($res, $req) if $self->{config}->security_headers;
+    $self->_apply_security_headers($res, $req) if $cfg->security_headers;
 
     my $ms = (time() - $t0) * 1000;
     if ($path !~ m{\A/_lyn/(?:studio|assets|hmr)}) {
@@ -252,16 +283,7 @@ sub _dispatch ($self, $req) {
         );
     }
 
-    # 4. HMR poll endpoint (`/_lyn/hmr`, dev only)
-    if ($path eq '/_lyn/hmr' && $self->{config}->dev) {
-        return Lyn::Http::Response->json({ error => 'HMR is only available from localhost' }, status => 403)
-            unless $self->_dev_tool_allowed($req);
-        return Lyn::Http::Response->json({
-            version => $self->{project}->version_hash,
-        }, headers => { 'Cache-Control' => 'no-store' });
-    }
-
-    # 5. Server Function RPC (`POST /_lyn/rpc`)
+    # 4. Server Function RPC (`POST /_lyn/rpc`)
     if ($path eq $self->{config}->rpc_path) {
         return Lyn::Http::Response->json({ error => 'Method not allowed' }, status => 405, headers => { 'Allow' => 'POST' })
             unless $method eq 'POST';
@@ -704,8 +726,9 @@ sub _handle_error ($self, $err, $req) {
     }
     my $safe = Lyn::Runtime::Helpers::_lyn_esc($body->{error});
     my $title = $status >= 500 ? "$status Error" : $status;
+    $hdrs{'Cache-Control'} //= 'no-store' if $status >= 500;
     return Lyn::Http::Response->html(
-        "<!doctype html><html><body style=\"font-family:system-ui;padding:32px;background:#1e1e1e;color:#f4f4f4\"><h1>$title</h1><pre style=\"background:#111;padding:16px;border-radius:6px;overflow:auto\">$safe</pre></body></html>",
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Lyn error</title></head><body style=\"font-family:system-ui;padding:32px;background:#1e1e1e;color:#f4f4f4\"><h1>$title</h1><pre style=\"background:#111;padding:16px;border-radius:6px;overflow:auto\">$safe</pre></body></html>",
         status  => $status,
         headers => \%hdrs,
     );

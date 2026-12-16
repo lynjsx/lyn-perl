@@ -1,4 +1,13 @@
-# Lyn Studio, LSP 3.17 & `AppTester`
+# Lyn Studio, HMR, LSP 3.17 & `AppTester`
+
+## Hot Module Replacement (HMR)
+
+Development mode (`lynp serve` or `dev => 1`) ships built-in, zero-config **Hot Module Replacement** matching the cross-framework Lyn HMR protocol (`hmr.js`):
+
+- **State-preserving `.lynp` hot-swap**: Pages include `<meta name="lyn-hmr" content="/_lyn/hmr">`, mark all runtime scripts with `data-lyn-runtime` (with `window.__lyn.hmrPoll = true` for clean 500ms JSON polling against the single-threaded `DevServer`), and mark inline component registrations + tree-shaken `__pe.pl` helpers with `data-lyn-components`. When a `.lynp` file, `lyn.json`, `bootstrap.pl`, or `lib/*.pm` changes, the server recompiles modified `.lynp` files into fresh Perl packages and the browser swaps the updated DOM in place while preserving each island's `state()` (matched by component and position), shared `context()`, and scroll position, then dispatches a `lyn:hot` event on `document`. In dev mode all runtime modules load up-front with `data-lyn-runtime` so adding `live()`, `call()`, or dynamic blocks during an edit works immediately without a full browser reload.
+- **CSS-only hot-swap**: `GET /_lyn/hmr` returns `{ "code": "...", "css": "...", "version": "..." }` with `Cache-Control: no-store`. Editing any `.css` file under `public/` changes only `css`, causing the browser to cache-bust same-origin `<link rel="stylesheet">` tags (`?lyn-hmr=<timestamp>`) without re-fetching HTML or resetting island state.
+- **Compile-error overlay & automatic recovery**: `/_lyn/hmr` computes a stat-first fingerprint before recompiling and never invokes the compiler itself. If you save a `.lynp` syntax or Perl compile error, `/_lyn/hmr` still answers `200` with a new `code` hash, the page fetch returns HTTP `500` with `<title>Lyn error</title>` and a readable `<pre>` error, and the browser displays a top error overlay. Failed builds leave cached file metadata untouched so saving the fix immediately clears the overlay and restores the live page with island state intact.
+- **Loopback-only in dev & strictly off in production**: In dev mode, `/_lyn/hmr` enforces the same loopback, local `Host`, no-proxy, and same-site checks as Lyn Studio (answering before app middleware). Whenever `dev => 0` or the environment is production (`LYN_ENV=production`, `APP_ENV=production`, `PLACK_ENV=deployment|production`, or `MOJO_MODE=production`), Lyn omits `<meta name="lyn-hmr">` and `hmr.js`, returns `404` on `/_lyn/hmr`, and keeps production pages 100% tree-shaken (0 bytes of JS on static MPA pages).
 
 ## Unified Lyn Studio (`/_lyn/studio`)
 

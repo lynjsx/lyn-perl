@@ -33,8 +33,11 @@ lynp serve --port 8083
 ```
 
 Open:
-- **App**: `http://127.0.0.1:8083/`
+- **App**: `http://127.0.0.1:8083/` (live **state-preserving HMR**, CSS hot-swap, and compile-error overlay enabled automatically in dev — see [Hot Module Replacement](studio-lsp-testing.md#hot-module-replacement-hmr))
 - **Lyn Studio**: `http://127.0.0.1:8083/_lyn/studio`
+- **Lyn Admin**: `http://127.0.0.1:8083/_lyn/admin`
+
+Edit any `.lynp` page or component under `ui/` to hot-swap markup and handlers while keeping island `state()` and scroll position intact, or edit `public/style.css` to reload styles without touching DOM state. In production (`LYN_ENV=production` or `dev => 0`), HMR is disabled completely (`/_lyn/hmr` returns `404`, no `<meta name="lyn-hmr">` or `hmr.js` is emitted, and static MPA pages ship 0 bytes of JS).
 
 ## Environment Variables & `.env`
 

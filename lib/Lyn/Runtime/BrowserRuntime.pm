@@ -8,6 +8,7 @@ no warnings 'experimental::signatures';
 use File::Basename qw(dirname);
 use File::Spec;
 use JSON::PP qw(decode_json);
+use Lyn::Env;
 
 my ($DIST_DIR, $MANIFEST, $PERL_SPEC, %JS_CACHE);
 
@@ -111,7 +112,7 @@ sub runtime_tags ($class, %opts) {
     my $used_pl     = $opts{used_pl}     // [];
     my $comp_js     = $opts{comp_js}     // '';
     my $asset_base  = $opts{asset_base}  // '/_lyn/assets';
-    my $dev         = $opts{dev}         ? 1 : 0;
+    my $dev         = ($opts{dev} && !Lyn::Env->is_production) ? 1 : 0;
     my $spa         = $opts{spa}         ? 1 : 0;
     my $has_islands = $opts{has_islands} ? 1 : 0;
     my $state_html  = $opts{state_html}  // '';
@@ -124,22 +125,32 @@ sub runtime_tags ($class, %opts) {
     my $v = $class->version;
     my @tags;
     push @tags, qq{<script src="$asset_base/lyn.js?v=$v" data-lyn-runtime></script>};
+    if ($dev) {
+        # DevServer serves JSON on /_lyn/hmr (single-threaded); enable poll mode directly so browsers
+        # don't log an EventSource MIME-type warning before falling back to polling.
+        push @tags, qq{<script data-lyn-runtime>window.__lyn&&(window.__lyn.hmrPoll=true);</script>};
+    }
 
     my %mod_set = map { $_ => 1 } @$modules;
-    $mod_set{nav} = 1 if $spa || $dev;
-    $mod_set{hmr} = 1 if $dev;
+    if ($dev) {
+        # In dev mode load all runtime modules with data-lyn-runtime so adding live()/call()/blocks
+        # during an HMR edit works immediately without a full reload. Production stays 100% tree-shaken.
+        $mod_set{$_} = 1 for qw(blocks components context server live call nav hmr);
+    } elsif ($spa) {
+        $mod_set{nav} = 1;
+    }
 
     # Deterministic load order
     for my $m (qw(blocks components context server live call nav hmr)) {
         next unless $mod_set{$m};
-        push @tags, qq{<script src="$asset_base/$m.js?v=$v"></script>};
+        push @tags, qq{<script src="$asset_base/$m.js?v=$v" data-lyn-runtime></script>};
     }
 
     my $pl_bundle = $class->emit_perl_helpers($used_pl);
     my $inline = $pl_bundle . $comp_js;
     if (length($inline)) {
         $inline =~ s{</script>}{<\\/script>}gi;
-        push @tags, qq{<script>\n$inline\n</script>};
+        push @tags, qq{<script data-lyn-components>\n$inline\n</script>};
     }
 
     push @tags, $state_html if length($state_html);

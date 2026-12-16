@@ -43,7 +43,7 @@ sub Notes() {
 | **Auth & Security** | `Lyn::Auth`, `Lyn::Permissions` | Pure-Perl PBKDF2-HMAC-SHA256 passwords, HMAC-SHA256 signed sessions, CSRF, OAuth 2.0 PKCE, `$app->use` middleware, granular RBAC (`Lyn::Auth->can` delegation) |
 | **Admin Console & RBAC** | `Lyn::Admin`, `Lyn::Permissions` | Built-in `/_lyn/admin` (9 typed renderers, CSV Import/Export, Login + Localhost Admin Picker, SVG-only icons, fixed 9-guide Docs dock, Access Control tab) & Permission Objects (`<div permission="key">`, `isAllowed`/`is_allowed`, Roles & User Groups) |
 | **Realtime & Mesh** | `LiveHub`, `Events`, `Service` | Multiplexed ETag 304 + SSE `live()`, Domain Events, HMAC-signed microservice RPCs & `--split` |
-| **DX & Frameworks** | `Studio`, `Lsp`, `AppTester`, PSGI | Unified Lyn Studio (`/_lyn/studio`) with topbar `Admin` link, LSP 3.17, `AppTester`, native PSGI 1.1, Mojolicious & Dancer2 helpers |
+| **DX & Frameworks** | `HMR`, `Studio`, `Lsp`, `AppTester`, PSGI | State-preserving `.lynp` HMR, CSS hot-swap & compile-error overlay (dev-only), Unified Lyn Studio (`/_lyn/studio`) with topbar `Admin` link, LSP 3.17, `AppTester`, native PSGI 1.1, Mojolicious & Dancer2 helpers |
 
 ## Application Admin Console (`/_lyn/admin`) & Granular RBAC
 
@@ -92,4 +92,4 @@ See the full [Admin Console (`/_lyn/admin`) & Granular RBAC](docs/admin.md) guid
 - [Security Model & Production Checklist](docs/security.md)
 
 ### Developer Experience
-- [Lyn Studio, LSP 3.17 & `AppTester`](docs/studio-lsp-testing.md)
+- [Lyn Studio, HMR, LSP 3.17 & `AppTester`](docs/studio-lsp-testing.md)

@@ -7,7 +7,7 @@ The `lynp` executable ships with `lyn-perl` and runs on stock Perl 5.34+ with ze
 | Command | Description |
 | --- | --- |
 | `lynp new <dir>` | Scaffold a ready-to-run zero-dep `.lynp` app (`lyn.json`, `app.psgi`, `ui/pages/`) |
-| `lynp serve [dir] [--port 8083] [--host 127.0.0.1]` | Start the pure-Perl `DevServer` + Lyn Studio |
+| `lynp serve [dir] [--port 8083] [--host 127.0.0.1]` | Start the pure-Perl `DevServer` with state-preserving HMR, CSS hot-swap, compile-error overlay, Lyn Studio (`/_lyn/studio`), and Lyn Admin (`/_lyn/admin`) |
 | `lynp serve [dir] --split=api` | Start a microservice role (`api`, `ui`, `worker`) setting `LYN_SPLIT_ROLE` |
 | `lynp check [dir] [--format text\|json\|github]` | Compile and check every `.lynp` file (exit 1 on any error) |
 | `lynp list [dir] [--json]` | List all discovered pages, JSON endpoints, and server RPCs |
@@ -48,7 +48,9 @@ Field types: `string`, `text`, `int`, `float`, `bool`, `email`, `enum(a|b|c)`; a
 ## Production Deployment
 
 ```bash
-lynp check .
-lynp cache .
-starman --listen :8083 --workers 4 app.psgi
+LYN_ENV=production lynp check .
+LYN_ENV=production lynp cache .
+LYN_ENV=production starman --listen :8083 --workers 4 app.psgi
 ```
+
+Setting `LYN_ENV=production` (or `PLACK_ENV=deployment|production` / `MOJO_MODE=production`) disables HMR (`/_lyn/hmr` returns `404`, `<meta name="lyn-hmr">` and `hmr.js` are omitted), disables Lyn Studio, and keeps production bundles 100% tree-shaken (0 bytes of JS on static MPA pages).

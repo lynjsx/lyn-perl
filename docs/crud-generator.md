@@ -374,7 +374,7 @@ validate($input, {
 | --- | --- | --- |
 | `required` | is present and not an empty string | `Title is required.` |
 | `nullable` | may be missing or empty (documents intent; skips nothing) | — |
-| `min:N` / `max:N` | is at least / at most N characters long | `Title must be at least 3 characters.` |
+| `min:N` / `max:N` | is at least / at most N characters long (with `int`/`numeric`: at least / at most the number N) | `Title must be at least 3 characters.` |
 | `int` | is a whole number, like `42` or `-3` | `Priority must be an integer.` |
 | `numeric` | is any number, like `3.5`, `-2` or `1e3` | `Price must be a number.` |
 | `bool` | is `0`, `1`, `true`, `false`, `on`, `off`, `yes` or `no` | `Done must be true or false.` |

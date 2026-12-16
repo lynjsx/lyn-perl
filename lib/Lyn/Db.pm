@@ -400,14 +400,49 @@ sub all ($class)                { $class->query->get }
 sub find ($class, $id)          { $class->query->where('id', $id)->first }
 sub where ($class, @args)       { $class->query->where(@args) }
 
+# Mass assignment is closed by default. A model lists the columns create()/update_by_id() may write,
+# `sub fillable { qw(title body) }`, or the ones they never may, `sub guarded { qw(id role) }`; with neither,
+# they die. Names are compared trimmed, case-folded and without the characters quote_ident() drops, so
+# `ROLE` or ` role` can't slip past a guarded `role`.
+sub fillable ($class) { return undef }
+sub guarded ($class)  { return undef }
+
+sub _norm_col ($name) {
+    my $n = lc("$name");
+    $n =~ s/[^a-z0-9_]//g;
+    return $n;
+}
+
+sub _declared (@list) { return !(@list == 1 && !defined $list[0]) }
+
+sub assignable ($class, $attrs) {
+    return {} unless ref($attrs) eq 'HASH';
+    my @fill  = $class->fillable;
+    my @guard = $class->guarded;
+    if (_declared(@fill)) {
+        my %ok = map { _norm_col($_) => "$_" } @fill;
+        my %out;
+        for my $k (keys %$attrs) {
+            my $canon = $ok{ _norm_col($k) };
+            $out{$canon} = $attrs->{$k} if defined $canon;
+        }
+        return \%out;
+    }
+    if (_declared(@guard)) {
+        my %deny = map { _norm_col($_) => 1 } @guard;
+        return { map { $_ => $attrs->{$_} } grep { !$deny{ _norm_col($_) } && length(_norm_col($_)) } keys %$attrs };
+    }
+    die "$class: mass assignment is closed; declare `sub fillable { qw(...) }` (or `sub guarded { qw(id) }`)\n";
+}
+
 sub create ($class, $attrs) {
-    my $id = $class->query->insert($attrs);
+    my $id = $class->query->insert($class->assignable($attrs));
     $class->_notify('create', $id);
     return defined($id) ? $class->find($id) : $attrs;
 }
 
 sub update_by_id ($class, $id, $attrs) {
-    $class->query->where('id', $id)->update($attrs);
+    $class->query->where('id', $id)->update($class->assignable($attrs));
     $class->_notify('update', $id);
     return $class->find($id);
 }

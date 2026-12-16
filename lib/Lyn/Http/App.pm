@@ -44,13 +44,23 @@ my %MIME = (
 );
 
 my %SECURITY_HEADERS = (
-    'X-Content-Type-Options' => 'nosniff',
-    'X-Frame-Options'        => 'SAMEORIGIN',
-    'Referrer-Policy'        => 'strict-origin-when-cross-origin',
+    'X-Content-Type-Options'     => 'nosniff',
+    'X-Frame-Options'            => 'SAMEORIGIN',
+    'Referrer-Policy'            => 'strict-origin-when-cross-origin',
+    'Cross-Origin-Opener-Policy' => 'same-origin',
 );
 
 sub new ($class, %opts) {
     my $config  = $opts{config}  // Lyn::Config->new(%opts);
+    # A split API node verifies every RPC signature; in production it refuses to start without the key
+    if (Lyn::Env->is_production && ($ENV{LYN_SPLIT_ROLE} // '') eq 'api' && !defined($config->service_secret)) {
+        die "Lyn::Http::App: --split=api in production requires LYN_SERVICE_SECRET (or service_secret)\n";
+    }
+    # Development without LYN_APP_SECRET: a random secret kept per project in .lyn-cache (mode 0600), never a
+    # known constant. Production refuses to sign without a real secret (see Lyn::Auth->secret).
+    require Lyn::Auth;
+    Lyn::Auth->use_dev_secret_file(File::Spec->catfile($config->cache_dir, 'dev-secret'))
+        if !Lyn::Env->is_production && !defined(Lyn::Auth->dev_secret_file);
     my $project = $opts{project} // Lyn::Project->new($config)->load;
     my $profiler = Lyn::RequestProfiler->new;
     my $studio   = Lyn::Studio->new($project, $profiler);
@@ -98,6 +108,10 @@ sub admin ($self, %opts) {
 }
 
 sub hot ($self, %opts) {
+    if (Lyn::Env->is_production) {
+        warn "Lyn::Http::App->hot() is ignored in production\n";
+        return $self;
+    }
     $self->{config}{dev}    = 1;
     $self->{config}{studio} = 1;
     $self->{config}{admin}  = 1;
@@ -134,6 +148,7 @@ sub studio ($self)   { $self->{studio} }
 sub to_psgi ($self) {
     return sub ($env) {
         my $req = Lyn::Http::Request->from_psgi($env, max_body => $self->{config}->max_body_size);
+        $req->{_lyn_psgi_secure} = 1 if lc($env->{'psgi.url_scheme'} // '') eq 'https';
         my $res = $self->handle($req);
         return $res->to_psgi;
     };
@@ -161,7 +176,7 @@ sub handle ($self, $req) {
         $res = Lyn::Http::Response->new(status => 204)
             unless blessed($res) && $res->isa('Lyn::Http::Response');
     }
-    $self->_apply_security_headers($res) if $self->{config}->security_headers;
+    $self->_apply_security_headers($res, $req) if $self->{config}->security_headers;
 
     my $ms = (time() - $t0) * 1000;
     if ($path !~ m{\A/_lyn/(?:studio|assets|hmr)}) {
@@ -175,9 +190,15 @@ sub handle ($self, $req) {
     return $res;
 }
 
-sub _apply_security_headers ($self, $res) {
+sub _apply_security_headers ($self, $res, $req = undef) {
     for my $h (keys %SECURITY_HEADERS) {
         $res->set_header($h, $SECURITY_HEADERS{$h}) unless defined $res->header($h);
+    }
+    # HSTS is opt-in and only meaningful over HTTPS (the PSGI server's scheme, never a client header)
+    my $hsts = $self->{config}->hsts;
+    if ($hsts && $req && $req->is_secure && !defined($res->header('Strict-Transport-Security'))) {
+        my $val = ($hsts =~ /max-age=/i) ? "$hsts" : 'max-age=31536000; includeSubDomains';
+        $res->set_header('Strict-Transport-Security', $val);
     }
     return $res;
 }
@@ -208,7 +229,7 @@ sub _dispatch ($self, $req) {
     # 2. Lyn Studio (`/_lyn/studio*`): a dev tool, served to loopback clients only unless `studio_remote`
     if ($self->{config}->studio && ($path eq '/_lyn/studio' || $path =~ m{\A/_lyn/studio/})) {
         return Lyn::Http::Response->json({ error => 'Lyn Studio is only available from localhost' }, status => 403)
-            unless $self->_studio_client_allowed($req);
+            unless $self->_dev_tool_allowed($req);
         return $self->{studio}->handle($req);
     }
 
@@ -233,6 +254,8 @@ sub _dispatch ($self, $req) {
 
     # 4. HMR poll endpoint (`/_lyn/hmr`, dev only)
     if ($path eq '/_lyn/hmr' && $self->{config}->dev) {
+        return Lyn::Http::Response->json({ error => 'HMR is only available from localhost' }, status => 403)
+            unless $self->_dev_tool_allowed($req);
         return Lyn::Http::Response->json({
             version => $self->{project}->version_hash,
         }, headers => { 'Cache-Control' => 'no-store' });
@@ -245,6 +268,9 @@ sub _dispatch ($self, $req) {
         if (my $deny = $self->_rpc_guard($req)) {
             return $deny;
         }
+        my $max_json = $self->{config}->max_json_body;
+        return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Request body too large' }, status => 413)
+            if $max_json && length($req->raw_body // '') > $max_json;
         return $self->_handle_rpc($req);
     }
 
@@ -282,7 +308,8 @@ sub _dispatch ($self, $req) {
                 request => $req,
             );
             if ($out->{redirect}) {
-                return Lyn::Http::Response->redirect($out->{redirect}[0], status => $out->{redirect}[1]);
+                # Page->redirect already refused external targets unless the page allowed them
+                return Lyn::Http::Response->redirect($out->{redirect}[0], status => $out->{redirect}[1], allow_external => 1);
             }
             return Lyn::Http::Response->html($out->{html}, status => $out->{status}, headers => $out->{headers});
         }
@@ -313,13 +340,31 @@ sub _is_loopback ($addr) {
     return 0;
 }
 
-# Studio is a developer tool: only direct loopback clients. A forwarding header means a reverse proxy is
-# relaying an outside client, so loopback REMOTE_ADDR alone proves nothing.
-sub _studio_client_allowed ($self, $req) {
+# Studio and HMR are developer tools: only direct loopback clients. A forwarding header means a reverse proxy
+# is relaying an outside client, so loopback REMOTE_ADDR alone proves nothing. The Host header must name the
+# local machine (a DNS-rebinding page reaches 127.0.0.1 under its own host name), and cross-site browser
+# requests are refused whatever the peer.
+sub _dev_tool_allowed ($self, $req) {
+    return 0 if lc($req->header('sec-fetch-site') // '') eq 'cross-site';
+    my $origin = $req->header('origin');
+    return 0 if defined($origin) && length($origin) && $self->_is_cross_site($req);
     return 1 if $self->{config}->studio_remote;
     return 0 if defined($req->header('x-forwarded-for')) || defined($req->header('forwarded'))
              || defined($req->header('x-real-ip'));
+    return 0 unless _is_local_host_header($req->header('host'));
     return _is_loopback($req->remote_addr);
+}
+
+sub _studio_client_allowed ($self, $req) { $self->_dev_tool_allowed($req) }
+
+sub _is_local_host_header ($host) {
+    return 1 unless defined($host) && length($host);   # HTTP/1.0 tools; browsers always send Host
+    my $h = lc($host);
+    $h =~ s/:\d+\z// unless $h =~ /\A\[[^\]]*\]\z/;
+    $h =~ s/\A\[(.*)\]\z/$1/;
+    return 1 if $h eq 'localhost' || $h =~ /\.localhost\z/ || $h eq '::1';
+    return 1 if $h =~ /\A127\.\d{1,3}\.\d{1,3}\.\d{1,3}\z/;
+    return 0;
 }
 
 # Same-origin check for browser requests: `Sec-Fetch-Site: cross-site` or an `Origin` whose host differs
@@ -330,6 +375,8 @@ sub _is_cross_site ($self, $req) {
     my $origin = $req->header('origin');
     return 0 unless defined($origin) && length($origin);
     return 1 if $origin eq 'null';
+    my $norm = lc($origin) =~ s{/+\z}{}r;
+    return 0 if grep { $_ eq $norm } @{ $self->{config}->trusted_origins // [] };
     my ($ohost) = $origin =~ m{\A[a-z][a-z0-9+.-]*://([^/]+)\z}i;
     return 1 unless defined $ohost;
     my $host = $req->header('host');
@@ -347,6 +394,9 @@ sub _rpc_guard ($self, $req) {
     if (defined($secret) && (defined($sig) || $cfg->require_service_signature)) {
         my $ok = Lyn::Service->verify_request(
             $req->raw_body, $sig, $req->header('x-lyn-service-ts'), $secret,
+            nonce  => $req->header('x-lyn-service-nonce'),
+            method => $req->method,
+            path   => $req->path,
         );
         return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Invalid or missing service signature' }, status => 401)
             unless $ok;
@@ -373,6 +423,7 @@ sub _page_guard ($self, $route, $req) {
         if ($status == 401 && defined($login) && length($login)) {
             my $next = $req->path;
             $next .= '?' . $req->query_string if length($req->query_string // '');
+            $next =~ s{\A/+}{/};   # `//evil.example/x` must not become a protocol-relative return URL
             $next =~ s/([^A-Za-z0-9\-_.~\/])/sprintf('%%%02X', ord($1))/ge;
             return Lyn::Http::Response->redirect("$login?next=$next", status => 302);
         }
@@ -508,6 +559,12 @@ sub _handle_live ($self, $req) {
 }
 
 sub _handle_endpoint ($self, $ep, $params, $req) {
+    # Browsers attach cookies to cross-site form, multipart and text/plain posts without a preflight: a
+    # state-changing request from another site never reaches the handler. Server-to-server callers (webhooks)
+    # send neither Origin nor Sec-Fetch-Site and are unaffected; `trusted_origins` admits other front ends.
+    if ($req->method !~ /\A(?:GET|HEAD|OPTIONS)\z/ && $self->_is_cross_site($req)) {
+        return Lyn::Http::Response->json({ error => 'Cross-site request rejected' }, status => 403);
+    }
     my $reg = $self->{project}->server_registry;
     $reg->authorize($ep->{auth}, $req->user, $req);
     $reg->authorize_permissions($ep->{permissions}, $req->user);

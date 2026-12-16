@@ -15,14 +15,33 @@ Lyn::Auth->needs_rehash($hash);                    # 1 for hashes below the curr
 
 ## Signed Stateless Session Cookies
 
-In production (`LYN_ENV=production`), Lyn refuses to sign anything unless `LYN_APP_SECRET` is set to at least 32 bytes. Development falls back to a fixed insecure secret and prints a warning.
+In production (`LYN_ENV=production`), Lyn refuses to sign anything unless `LYN_APP_SECRET` is set to at least 32 bytes. Development without `LYN_APP_SECRET` uses a random secret kept in `.lyn-cache/dev-secret` (mode 0600), so sessions survive restarts of the dev server; it is never a known constant.
 
 ```perl
 Lyn::Auth->secret(Lyn::Env->require_key('LYN_APP_SECRET'));
 
 my $token = Lyn::Auth->encode_session({ id => 42, role => 'admin' }, ttl => 86_400);
-my $user  = Lyn::Auth->decode_session($token); # { id => 42, role => 'admin', _exp => ... }
+my $user  = Lyn::Auth->decode_session($token); # { id => 42, role => 'admin', _exp => ..., _jti => ..., _p => 'session' }
 ```
+
+Every token carries a purpose (`_p`, default `session`) inside the signed payload. A token minted for something else, for example `encode_session($data, purpose => 'password-reset', ttl => 900)`, decodes only with the same `purpose =>`, so it can never be used as a login session. The admin console uses its own purpose too.
+
+**Logout and revocation.** Signed tokens are stateless, so logging out must also revoke the token on the server:
+
+```perl
+route('/logout', methods => ['POST']);
+sub logout($req) {
+    Lyn::Auth->revoke_session($req->{lyn_session_token});   # set by session_middleware
+    my $res = Lyn::Http::Response->redirect('/');
+    $res->set_header('Set-Cookie', Lyn::Auth->clear_session_cookie);
+    return $res;
+}
+
+# After a password or role change: end every session the user had
+Lyn::Auth->revoke_user_sessions($user->{id});
+```
+
+Revocations are kept in `Lyn::Cache` until the token would have expired. When several processes serve the app, configure a shared store (`Lyn::Cache->use_store(Lyn::Cache::FileStore->new(...))` or Redis). Issue a fresh token at login and whenever the user's role changes.
 
 Attach `Lyn::Auth->session_middleware` to hydrate `$req->user` automatically on every request, and issue the cookie with `session_cookie`. It sets `HttpOnly`, `SameSite=Lax` and `Path=/`, and adds `Secure` in production:
 

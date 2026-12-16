@@ -32,8 +32,9 @@ sub handle_upload($req) {
     return Lyn::Http::Response->json({ error => 'No file uploaded' }, status => 400)
         unless $file;
 
-    # `filename` is a sanitized basename; the raw client value is `$file->client_filename`
-    my $key = 'avatars/' . time() . '-' . $file->filename;
+    # A random name plus the type sniffed from the bytes (never the client's name or MIME type).
+    # Dies with 422 when the content is not one of the allowed types.
+    my $key = 'avatars/' . $file->safe_store_name(allow => [qw(png jpg gif webp)]);
     Lyn::Storage->disk('local')->put($key, $file);
     return {
         ok   => JSON::PP::true,
@@ -44,9 +45,11 @@ sub handle_upload($req) {
 }
 ```
 
+`$file->filename` is a sanitized basename (no directories, control characters or leading dots) to show to users; the raw client value is `$file->client_filename`. `$file->sniffed_extension` returns the type from the first bytes (`png`, `jpg`, `gif`, `webp`, `avif`, `pdf`, `zip`, `gz`, `mp4`, `mp3`, or `txt` for plain text without markup) or `undef`.
+
 ## Local Disk Storage (`Lyn::Storage::LocalDisk`)
 
-Path-traversal protected local disk driver:
+Path-traversal protected local disk driver. Files are written with mode 0600 in 0700 directories; pass `file_mode => 0644, dir_mode => 0755` when a separate web server (nginx) must read them:
 
 ```perl
 Lyn::Storage->register('local', Lyn::Storage::LocalDisk->new(

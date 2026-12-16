@@ -79,7 +79,7 @@ sub decode_admin_cookie ($class_or_self, $req) {
     my $hdr = $req->header('cookie') // '';
     my $cname = COOKIE_NAME;
     if ($hdr =~ /(?:^|;\s*)\Q$cname\E=([^;]+)/) {
-        my $data = Lyn::Auth->decode_session($1);
+        my $data = Lyn::Auth->decode_session($1, purpose => 'lyn.admin');
         return $data if ref($data) eq 'HASH' && $data->{_lyn_admin};
     }
     return undef;
@@ -1180,6 +1180,14 @@ sub _access_error ($self, $req, $is_api, $raw_peer) {
 sub _login_rate_attempt ($ip) {
     my $now = time();
     my $key = 'lyn_admin_login:' . ($ip // '127.0.0.1');
+    # Bounded memory: drop idle buckets once the table grows; under a flood of new IPs, refuse new ones
+    if (!$LOGIN_BUCKETS{$key} && keys(%LOGIN_BUCKETS) >= 10_000) {
+        for my $k (keys %LOGIN_BUCKETS) {
+            my $b = $LOGIN_BUCKETS{$k};
+            delete $LOGIN_BUCKETS{$k} if !@$b || $b->[-1] <= $now - 60;
+        }
+        return (0, 60) if keys(%LOGIN_BUCKETS) >= 10_000;
+    }
     my $bucket = $LOGIN_BUCKETS{$key} //= [];
     @$bucket = grep { $_ > $now - 60 } @$bucket;
     if (@$bucket >= 10) {
@@ -1248,10 +1256,23 @@ sub _api_login ($self, $req) {
         }
         my $stored = defined($row) ? ($row->{$pw_col} // $row->{password_hash} // $row->{password}) : undef;
         if (!defined($row) || !defined($stored) || !length("$stored")) {
-            $DUMMY_HASH //= Lyn::Auth->hash_password(unpack('H*', Lyn::Auth->random_bytes(16)), iterations => 1000);
+            # Unknown account: spend the same work as a real check (default cost), so response time does not
+            # reveal which emails exist. The dummy never matches (its digest is not derived from a password).
+            $DUMMY_HASH //= 'pbkdf2$' . Lyn::Auth::DEFAULT_ITERATIONS() . '$'
+                . unpack('H*', Lyn::Auth->random_bytes(16)) . '$' . unpack('H*', Lyn::Auth->random_bytes(32));
             Lyn::Auth->verify_password($password, $DUMMY_HASH);
         } elsif (Lyn::Auth->verify_password($password, "$stored")) {
             $user = _normalize_user($row);
+            # Rehash on login when the stored hash uses older (cheaper) parameters
+            my $col = exists($row->{$pw_col}) ? $pw_col : exists($row->{password_hash}) ? 'password_hash' : 'password';
+            my $id_col = Lyn::Auth->id_column;
+            if (Lyn::Auth->needs_rehash("$stored") && defined($row->{$id_col})) {
+                eval {
+                    Lyn::Db->table($table)->where($id_col, $row->{$id_col})
+                        ->update({ $col => Lyn::Auth->hash_password($password) });
+                    1;
+                } or warn "[lyn] admin login: password rehash failed: $@";
+            }
         }
     } else {
         return Lyn::Http::Response->json({
@@ -1273,7 +1294,7 @@ sub _api_login ($self, $req) {
     }
 
     delete $LOGIN_BUCKETS{ 'lyn_admin_login:' . ($req->remote_addr // '127.0.0.1') };
-    my $tok    = Lyn::Auth->encode_session({ %$user, _lyn_admin => 1 });
+    my $tok    = Lyn::Auth->encode_session({ %$user, _lyn_admin => 1 }, purpose => 'lyn.admin');
     my $cookie = Lyn::Auth->session_cookie($tok, cookie_name => COOKIE_NAME);
 
     return Lyn::Http::Response->json(
@@ -1287,6 +1308,11 @@ sub _api_logout ($self, $req) {
         return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Method Not Allowed' }, status => 405, headers => { 'Allow' => 'POST' });
     }
     Lyn::Auth->logout;
+    # Revoke the token server-side too: a copied cookie stops working at logout, not at expiry
+    my $cname = COOKIE_NAME;
+    if (($req->header('cookie') // '') =~ /(?:^|;\s*)\Q$cname\E=([^;]+)/) {
+        Lyn::Auth->revoke_session($1);
+    }
     my $clear = Lyn::Auth->clear_session_cookie(cookie_name => COOKIE_NAME);
     return Lyn::Http::Response->json(
         { ok => JSON::PP::true },
@@ -1319,7 +1345,7 @@ sub _api_dev_login ($self, $req, $raw_peer) {
     }
 
     my $user   = _normalize_user($picked);
-    my $tok    = Lyn::Auth->encode_session({ %$user, _lyn_admin => 1 });
+    my $tok    = Lyn::Auth->encode_session({ %$user, _lyn_admin => 1 }, purpose => 'lyn.admin');
     my $cookie = Lyn::Auth->session_cookie($tok, cookie_name => COOKIE_NAME);
     Lyn::Auth->clear_cache;
 
@@ -1507,6 +1533,9 @@ sub _json_for_html ($val) {
     my $j = $JSON->encode($val);
     $j =~ s/</\\u003c/g;
     $j =~ s/>/\\u003e/g;
+    $j =~ s/&/\\u0026/g;
+    $j =~ s/\x{2028}/\\u2028/g;
+    $j =~ s/\x{2029}/\\u2029/g;
     return $j;
 }
 

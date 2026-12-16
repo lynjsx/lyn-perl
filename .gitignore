@@ -10,3 +10,20 @@ pm_to_blib
 /dist/
 tmp/
 .DS_Store
+
+# Secrets and local data (never commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.sqlite
+*.sqlite3
+*.db
+storage/
+dev-secret
+
+# Coverage output
+cover_db/
+coverage/

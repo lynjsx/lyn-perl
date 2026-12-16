@@ -85,6 +85,7 @@ sub analyze ($self) {
         # Top-level `sub Name(...) { ... }`
         if ($rest =~ /\Asub\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^)]*)\))?\s*\{/) {
             my ($name, $sig_raw) = ($1, $2 // '');
+            my $has_sig = defined($2) ? 1 : 0;
             # The body's `{` ends the match: a signature default such as `$opts = {}` has a `{` of its own
             my $brace_start = $pos + length($&) - 1;
             my $brace_end = _find_matching_brace($src, $brace_start);
@@ -115,6 +116,7 @@ sub analyze ($self) {
                 push @functions, {
                     name                 => $name,
                     params               => $params,
+                    has_signature        => $has_sig,
                     body                 => $body,
                     line                 => $line,
                     body_line            => $body_line,

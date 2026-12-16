@@ -94,6 +94,14 @@
   // ---------------------------------------------------------------------------------------------
   // Attributes
 
+  /** The URL navigate() may go to, or null (reported) when its scheme could run script (javascript:, data:...). */
+  function pageUrl(href) {
+    const url = new URL(href, global.location.href);
+    if (safeUrl(url.href) === url.href) return url;
+    report(new Error('a ' + url.protocol + ' URL is not a page to go to'), null, 'navigate()');
+    return null;
+  }
+
   // URL-bearing attributes never receive script-capable schemes (javascript:, vbscript:, non-image data:)
   const URL_ATTRS = new Set(['href', 'src', 'action', 'formaction', 'xlink:href', 'poster', 'cite', 'background', 'data', 'codebase', 'manifest', 'ping']);
   function safeUrl(value) {
@@ -102,6 +110,13 @@
     if (/^(?:javascript|vbscript|livescript):/.test(probe)) return 'about:blank#blocked';
     if (/^data:/.test(probe) && !/^data:image\/(?:png|gif|jpe?g|webp|avif|bmp|x-icon);/.test(probe)) return 'about:blank#blocked';
     return s;
+  }
+  // srcset: each "url [descriptor]" candidate gets the same check
+  function safeSrcset(value) {
+    return String(value).split(',').map((c) => c.trim()).filter(Boolean).map((c) => {
+      const m = /^(\S+)(\s+.*)?$/.exec(c);
+      return safeUrl(m[1]) + (m[2] || '');
+    }).join(', ');
   }
 
   function applyAttr(el, name, val) {
@@ -176,10 +191,16 @@
       return;
     }
 
+    // Inline handlers and srcdoc run script or render markup: never bound from data (event props such as
+    // onClick={...} are compiled to listeners and never reach here)
+    if (/^on/.test(lower) || lower === 'srcdoc') return;
+
     if (val === null || val === undefined || val === false) {
       el.removeAttribute(attrName);
     } else if (val === true) {
       el.setAttribute(attrName, '');
+    } else if (lower === 'srcset' || lower === 'imagesrcset') {
+      el.setAttribute(attrName, safeSrcset(php.strval(val)));
     } else if (URL_ATTRS.has(lower)) {
       el.setAttribute(attrName, safeUrl(php.strval(val)));
     } else {
@@ -276,6 +297,15 @@
 
   // ---------------------------------------------------------------------------------------------
   // PHP semantics
+
+  // Keys are the array's own: '__proto__', 'constructor' and 'prototype' are read only when they are own
+  // properties and written as own properties, so data can never reach Object.prototype (prototype pollution)
+  const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+  const UNSAFE_KEY = (k) => k === '__proto__' || k === 'constructor' || k === 'prototype';
+  function setKey(obj, key, value) {
+    if (UNSAFE_KEY(key)) Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true });
+    else obj[key] = value;
+  }
 
   function isPlainObject(v) {
     if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
@@ -541,8 +571,9 @@
       if (isPlainObject(v)) {
         const out = {};
         for (const k in v) {
+          if (!hasOwn(v, k)) continue;
           const x = v[k];
-          out[k] = x !== null && typeof x === 'object' ? php.copy(x) : x;
+          setKey(out, k, x !== null && typeof x === 'object' ? php.copy(x) : x);
         }
         return out;
       }
@@ -576,7 +607,7 @@
         // PHP's keys: true is 1, false is 0, null is ''
         const key = keys[i] === true ? 1 : keys[i] === false ? 0 : (keys[i] === null || keys[i] === undefined ? '' : keys[i]);
         const last = i === keys.length - 1;
-        const cur = obj[key];
+        const cur = hasOwn(obj, key) ? obj[key] : undefined;
         if (last && onlyIfNull && cur !== null && cur !== undefined) return obj;
         const v = last ? value : set(cur, i + 1);
         if (Array.isArray(obj)) {
@@ -586,10 +617,10 @@
             return obj;
           }
           const map = Object.assign({}, obj);
-          map[key] = v;
+          setKey(map, key, v);
           return map;
         }
-        obj[key] = v;
+        setKey(obj, key, v);
         return obj;
       };
       return set(root, 0);
@@ -676,6 +707,7 @@
       if (proxy) return proxy;
       proxy = new Proxy(obj, {
         get(t, key) {
+          if (UNSAFE_KEY(key) && !hasOwn(t, key)) return undefined;
           const value = t[key];
           if (value === null || typeof value !== 'object') return value;
           if (Array.isArray(value) && typeof key === 'string') parents.set(value, { obj: t, key });
@@ -686,7 +718,7 @@
           const rawValue = typeof value === 'object' && value !== null ? (raws.get(value) || value) : value;
           if (Array.isArray(t) && typeof key === 'string' && key !== 'length' && !INDEX.test(key)) {
             const map = Object.assign({}, t);
-            map[key] = rawValue;
+            setKey(map, key, rawValue);
             const parent = parents.get(t);
             if (parent) {
               parent.obj[parent.key] = map;
@@ -699,8 +731,8 @@
               return true;
             }
           }
-          if (t[key] === rawValue && key !== 'length') return true;
-          t[key] = rawValue;
+          if (hasOwn(t, key) && t[key] === rawValue && key !== 'length') return true;
+          setKey(t, key, rawValue);
           stamp(t, proxies);
           onChange();
           return true;
@@ -1038,7 +1070,8 @@
     navigate(href, options) {
       const opts = options || {};
       const here = new URL(global.location.href);
-      const url = new URL(href, here.href);
+      const url = pageUrl(href);
+      if (!url) return;
       if (opts.shallow && !opts.reload && url.origin === here.origin && global.history) {
         const state = Object.assign({}, global.history.state || {}, { lyn: true, shallow: true });
         if (opts.replace) global.history.replaceState(state, '', url.href);

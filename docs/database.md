@@ -61,13 +61,16 @@ Lyn::Db->table('tasks')->where('id', $id)->delete_rows;
 
 ## Lightweight Models with Automatic `live()` Sync
 
-Subclass `Lyn::Db::Model` and set `live_channel` so `create`, `update_by_id`, and `destroy` broadcast immediately to `live()` browser subscribers:
+Subclass `Lyn::Db::Model` and set `live_channel` so `create`, `update_by_id`, and `destroy` broadcast immediately to `live()` browser subscribers.
+
+Mass assignment is closed by default: a model lists the columns `create` and `update_by_id` may write with `fillable` (other keys are dropped), or the columns they never may with `guarded`. A model with neither dies on `create`/`update_by_id`. Names are compared trimmed, case-folded and with non-word characters removed, so `ROLE` or `r-ole` can't slip past a guarded `role`.
 
 ```perl
 package App::Model::Task {
     use parent -norequire, 'Lyn::Db::Model';
     sub table_name   { 'tasks' }
     sub live_channel { 'tasks' }
+    sub fillable     { qw(title col priority) }   # or: sub guarded { qw(id owner_id) }
 }
 
 my $task = App::Model::Task->create({ title => 'Build ORM', col => 'todo', priority => 'high' });

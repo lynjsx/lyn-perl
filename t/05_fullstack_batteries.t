@@ -58,6 +58,7 @@ ENV
         our @ISA = ('Lyn::Db::Model');
         sub table_name   { 'tasks' }
         sub live_channel { 'tasks' }
+        sub fillable     { qw(title col priority) }
     }
 
     my $before = Lyn::Runtime::LiveHub->global->cursor;

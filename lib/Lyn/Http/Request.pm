@@ -5,8 +5,15 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 
-use JSON::PP qw(decode_json);
+use JSON::PP ();
+use Lyn::Errors;
 use Lyn::Http::UploadedFile;
+
+# Request JSON: nesting is bounded so a deeply nested body can't exhaust the stack or CPU
+our $MAX_JSON_DEPTH = 64;
+# Form/multipart bodies: at most this many fields (and file parts) per request
+our $MAX_FIELDS = 1000;
+my $JSON_IN = JSON::PP->new->utf8(1)->max_depth($MAX_JSON_DEPTH);
 
 sub new ($class, %opts) {
     my $headers = {};
@@ -23,6 +30,7 @@ sub new ($class, %opts) {
         user         => $opts{user},
         route_params => $opts{route_params} // {},
         body_too_large => $opts{body_too_large} ? 1 : 0,
+        secure       => $opts{secure} ? 1 : 0,
         _parsed_q    => undef,
         _parsed_json => undef,
         _parsed_form => undef,
@@ -87,6 +95,7 @@ sub from_psgi ($class, $env, %opts) {
         remote_addr  => $env->{REMOTE_ADDR}    // '',
         user         => $env->{'lyn.user'},
         body_too_large => $too_large,
+        secure       => (lc($env->{'psgi.url_scheme'} // '') eq 'https') ? 1 : 0,
     );
 }
 
@@ -97,6 +106,9 @@ sub raw_body ($self)     { $self->{raw_body} }
 sub remote_addr ($self)  { $self->{remote_addr} }
 sub headers ($self)      { $self->{headers} }
 sub body_too_large ($self) { $self->{body_too_large} }
+# HTTPS as the PSGI server saw it (`psgi.url_scheme`). X-Forwarded-Proto is not trusted here: put Plack's
+# ReverseProxy middleware (or your server's equivalent) in front to set the scheme from a trusted proxy.
+sub is_secure ($self)      { $self->{secure} || $self->{_lyn_psgi_secure} ? 1 : 0 }
 
 sub header ($self, $name) {
     return $self->{headers}{ lc($name) };
@@ -124,7 +136,7 @@ sub query ($self, $key = undef) {
 sub json ($self) {
     return $self->{_parsed_json} if defined $self->{_parsed_json};
     return undef unless length($self->{raw_body});
-    my $val = eval { decode_json($self->{raw_body}) };
+    my $val = eval { $JSON_IN->decode($self->{raw_body}) };
     $self->{_parsed_json} = $val;
     return $val;
 }
@@ -134,7 +146,7 @@ sub form ($self) {
         $self->_parse_multipart unless $self->{_parsed_mp};
         return $self->{_parsed_form} // {};
     }
-    $self->{_parsed_form} //= _parse_urlencoded($self->{raw_body});
+    $self->{_parsed_form} //= _parse_urlencoded($self->{raw_body}, $MAX_FIELDS);
     return $self->{_parsed_form};
 }
 
@@ -171,8 +183,10 @@ sub _parse_multipart ($self) {
     return unless defined $boundary && length($boundary);
 
     my $delim = "--$boundary";
-    my @parts = split(/\Q$delim\E/, $self->{raw_body});
+    my @parts = split(/\Q$delim\E/, $self->{raw_body}, $MAX_FIELDS + 3);
     shift @parts; # preamble
+    die Lyn::HttpError->new("Too many form fields (max $MAX_FIELDS)", status => 413)
+        if @parts > $MAX_FIELDS + 1;
 
     for my $part (@parts) {
         last if $part =~ /\A--/;
@@ -205,10 +219,13 @@ sub _parse_multipart ($self) {
     }
 }
 
-sub _parse_urlencoded ($str) {
+sub _parse_urlencoded ($str, $max = undef) {
     my %out;
     return \%out unless defined($str) && length($str);
-    for my $pair (split /&/, $str) {
+    my @pairs = defined($max) ? split(/&/, $str, $max + 1) : split(/&/, $str);
+    die Lyn::HttpError->new("Too many form fields (max $max)", status => 413)
+        if defined($max) && @pairs > $max;
+    for my $pair (@pairs) {
         my ($k, $v) = split /=/, $pair, 2;
         next unless defined $k && length($k);
         $out{ _uri_decode($k) } = defined($v) ? _uri_decode($v) : '';

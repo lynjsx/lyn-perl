@@ -11,6 +11,7 @@
   "str": "str:r=>toStr(r)",
   "num": "num:m=>toNum(m)",
   "defined": "defined:d=>null!=d",
+  "pk": "pk(o){const r=String(o);return\"__proto__\"===r||\"constructor\"===r||\"prototype\"===r?\"\\0\"+r:o}",
   "ref": "ref:r=>Array.isArray(r)?\"ARRAY\":isHash(r)?\"HASH\":\"function\"==typeof r?\"CODE\":\"\"",
   "uc": "uc:o=>toStr(o).toUpperCase()",
   "lc": "lc:o=>toStr(o).toLowerCase()",
@@ -60,6 +61,7 @@
    "toNum"
   ],
   "defined": [],
+  "pk": [],
   "ref": [
    "isHash"
   ],

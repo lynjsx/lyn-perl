@@ -46,6 +46,7 @@ sub register ($self, $name, $code, %meta) {
         admin       => $meta{admin},
         doc         => $meta{doc}         // '',
         rate_limit  => $meta{rate_limit},
+        has_signature => $meta{has_signature} ? 1 : 0,
     };
     return $self;
 }
@@ -152,7 +153,20 @@ sub invoke ($self, $name, $args = [], %ctx) {
     $self->authorize_permissions($fn->{permissions}, $ctx{user});
     $self->throttle("$name", $fn->{rate_limit}, $ctx{client_ip});
 
+    die Lyn::HttpError->new('RPC args must be an array', status => 400)
+        if defined($args) && ref($args) ne 'ARRAY';
     my @call_args = ref($args) eq 'ARRAY' ? @$args : ();
+    # Arguments are positional and match the sub's signature: extra or missing ones are a client error (400),
+    # never passed through to code that did not declare them
+    if ($fn->{has_signature}) {
+        my @p = @{ $fn->{params} // [] };
+        my $slurpy   = grep { ($_->{sigil} // '$') ne '$' } @p;
+        my $required = grep { ($_->{sigil} // '$') eq '$' && !$_->{optional} } @p;
+        die Lyn::HttpError->new("Too many arguments for $name()", status => 400)
+            if !$slurpy && @call_args > @p;
+        die Lyn::HttpError->new("Missing arguments for $name()", status => 400)
+            if @call_args < $required;
+    }
     return $fn->{code}->(@call_args);
 }
 

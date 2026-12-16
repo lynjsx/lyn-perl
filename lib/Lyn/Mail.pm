@@ -158,7 +158,8 @@ sub deliver ($self, $m) {
     my $body = defined($m->{html}) ? $m->{html} : ($m->{text} // '');
     utf8::encode($body) if utf8::is_utf8($body);
     my $date = strftime('%a, %d %b %Y %H:%M:%S +0000', gmtime);
-    my $mid  = sprintf('<%x.%x.%x@%s>', time(), $$, int(rand(0xffffffff)), $domain || 'localhost');
+    require Lyn::Auth;
+    my $mid  = sprintf('<%x.%s@%s>', time(), unpack('H*', Lyn::Auth->random_bytes(12)), $domain || 'localhost');
     my $mime = "From: $from\r\nTo: " . join(', ', @rcpts) . "\r\nSubject: " . _header_text($m->{subject})
              . "\r\nDate: $date\r\nMessage-ID: $mid\r\nMIME-Version: 1.0\r\nContent-Type: $ct\r\n"
              . "Content-Transfer-Encoding: 8bit\r\n\r\n" . _dot_stuff($body) . ".\r\n";

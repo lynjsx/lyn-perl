@@ -42,7 +42,7 @@ sub api_ping() {
 | Rule | Meaning |
 | --- | --- |
 | `required` | Defined and non-empty string |
-| `min:N` / `max:N` | Minimum or maximum string length |
+| `min:N` / `max:N` | Minimum or maximum string length; with `int` or `numeric`, the minimum or maximum **value** |
 | `email` | Basic email format check |
 | `int` | Integer string or number |
 | `numeric` | Any number: `3.5`, `-2`, `1e3` |
@@ -50,7 +50,7 @@ sub api_ping() {
 | `in:a,b,c` | Must match one of the listed values |
 | `nullable` | Documents that the field may be empty; rules other than `required` skip missing or empty values anyway |
 
-Rules are joined with `|`: `'required|int|in:1,2,3'`. `validate()` returns a hashref with **only the fields named in the rules**, so extra keys a client sends (such as `is_admin`) are dropped.
+Rules are joined with `|`: `'required|int|in:1,2,3'`. An unknown rule (a typo such as `requird`) dies instead of passing silently. `validate()` returns a hashref with **only the fields named in the rules**, so extra keys a client sends (such as `is_admin`) are dropped.
 
 The error message reads as sentences, so a browser handler can show `$@` as it is:
 

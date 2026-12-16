@@ -220,6 +220,7 @@ sub rebuild ($self) {
                 file        => $path,
                 line        => $fn->{line},
                 params      => $fn->{params},
+                has_signature => $fn->{has_signature},
                 auth        => $fn->{auth},
                 permissions => $fn->{permissions} // [],
                 admin       => $fn->{admin},

@@ -28,7 +28,7 @@ Lyn::Service->register(
 my $receipt = Lyn::Service->call('billing', 'charge_invoice', [ $invoice_id, $amount_cents ]);
 ```
 
-Every call carries `X-Lyn-Service-Ts` and `X-Lyn-Service-Sig`, an HMAC over `"<ts>\n<body>"`. The receiving app verifies them automatically when `LYN_SERVICE_SECRET` (or `service_secret` in `lyn.json`) is set, and rejects calls older than 5 minutes (replay protection). Nodes started with `--split=api`, or configured with `require_service_signature: true`, refuse unsigned RPCs. Outgoing calls verify TLS certificates; pass `verify_ssl => 0` to `register` only for local development.
+Every call carries `X-Lyn-Service-Ts`, `X-Lyn-Service-Nonce` and `X-Lyn-Service-Sig`, an HMAC over the method, path, timestamp, nonce and body (`"lyn-svc-v2\nPOST\n/_lyn/rpc\n<ts>\n<nonce>\n<body>"`). The receiving app verifies them automatically when `LYN_SERVICE_SECRET` (or `service_secret` in `lyn.json`) is set. It rejects calls older than 5 minutes and any nonce it has already seen (kept in `Lyn::Cache`: use a shared store when several API processes run). Nodes started with `--split=api`, or configured with `require_service_signature: true`, refuse unsigned RPCs, and a `--split=api` node refuses to start in production without a secret. Both sides must run the same Lyn version: older signatures (`"<ts>\n<body>"`) are no longer accepted. Outgoing calls verify TLS certificates; pass `verify_ssl => 0` to `register` only for local development.
 
 ## 2. Domain Events (`Lyn::Events`)
 

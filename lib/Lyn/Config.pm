@@ -14,11 +14,19 @@ my @SCALAR_KEYS = qw(
     navigation dev studio studio_remote admin rpc_path live_path title port host
     max_body_size max_rpc_batch max_live_channels security_headers login_path
     service_secret require_service_signature
+    max_json_body trusted_origins hsts
 );
 
 sub new ($class, %opts) {
     my $root = File::Spec->rel2abs($opts{root} // '.');
-    my $dev  = defined($opts{dev}) ? ($opts{dev} ? 1 : 0) : (Lyn::Env->is_production ? 0 : 1);
+    my $prod = Lyn::Env->is_production;
+    my $dev  = defined($opts{dev}) ? ($opts{dev} ? 1 : 0) : ($prod ? 0 : 1);
+    # Production always wins: a `"dev": true` committed to lyn.json must not turn on detailed errors, HMR,
+    # hot reload or Studio on a production host.
+    if ($prod && $dev) {
+        warn "Lyn::Config: ignoring dev => 1 because the environment is production\n";
+        $dev = 0;
+    }
     my $service_secret = $opts{service_secret} // $ENV{LYN_SERVICE_SECRET};
     $service_secret = undef if defined($service_secret) && !length($service_secret);
     return bless {
@@ -30,7 +38,7 @@ sub new ($class, %opts) {
         navigation => $opts{navigation} // 'spa',
         dev        => $dev,
         # Studio exposes app internals: on by default only in dev, and only to loopback clients unless studio_remote
-        studio        => defined($opts{studio}) ? ($opts{studio} ? 1 : 0) : $dev,
+        studio        => ($prod ? 0 : defined($opts{studio}) ? ($opts{studio} ? 1 : 0) : $dev),
         studio_remote => $opts{studio_remote} ? 1 : 0,
         admin         => defined($opts{admin})  ? ($opts{admin}  ? 1 : 0) : $dev,
         rpc_path   => $opts{rpc_path}   // '/_lyn/rpc',
@@ -43,6 +51,12 @@ sub new ($class, %opts) {
         max_rpc_batch     => int($opts{max_rpc_batch}     // 25),
         max_live_channels => int($opts{max_live_channels} // 32),
         security_headers  => defined($opts{security_headers}) ? ($opts{security_headers} ? 1 : 0) : 1,
+        # JSON bodies for RPC are far smaller than uploads: 1 MiB unless configured
+        max_json_body     => int($opts{max_json_body}     // 1024 * 1024),
+        # Extra origins (scheme://host[:port]) allowed to send state-changing requests cross-site
+        trusted_origins   => ref($opts{trusted_origins}) eq 'ARRAY' ? [ map { lc("$_") =~ s{/+\z}{}r } @{ $opts{trusted_origins} } ] : [],
+        # Strict-Transport-Security: off unless enabled (1 = one year, or a full header value); sent only on HTTPS
+        hsts              => $opts{hsts},
         login_path        => $opts{login_path},
         # Microservice RPC signing (`Lyn::Service`): verify signed calls; require them on `--split=api` nodes
         service_secret            => $service_secret,
@@ -107,5 +121,8 @@ sub security_headers ($self)  { $self->{security_headers} }
 sub login_path ($self)        { $self->{login_path} }
 sub service_secret ($self)    { $self->{service_secret} }
 sub require_service_signature ($self) { $self->{require_service_signature} }
+sub max_json_body ($self)     { $self->{max_json_body} }
+sub trusted_origins ($self)   { $self->{trusted_origins} }
+sub hsts ($self)              { $self->{hsts} }
 
 1;

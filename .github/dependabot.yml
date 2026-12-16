@@ -1,0 +1,8 @@
+version: 2
+updates:
+  # npm: the runtime build tooling (terser) in package.json.
+  # CPAN (cpanfile) is not a Dependabot ecosystem: Lyn Perl uses core modules only; audit with cpan-audit.
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"

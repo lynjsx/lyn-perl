@@ -45,6 +45,24 @@ sub delete_user($id) {
 }
 ```
 
+### The signed-in user: `Auth->user`
+
+Inside any page, server function or route, `Auth->user` returns the current request's user (whatever `$req->user` holds, such as the hashref from `session_middleware`), or `undef` when nobody is signed in:
+
+```perl
+auth();
+sub my_tasks() {
+    return Db->table('tasks')->where('user_id', Auth->user->{id})->get;
+}
+
+sub Greeting() {
+    my $user = Auth->user;
+    return <p>{$user ? "Hello, $user->{name}" : 'Hello, guest'}</p>;
+}
+```
+
+`Auth->user` is server-only: a function that uses it always runs on the server. Behind `auth()` it is never `undef`.
+
 Customize authorization logic with `$app->project->server_registry->set_auth_check(sub ($user, $ability, $req) { ... })`. `$ability` is `undef` for a plain `auth()`.
 
 Subs whose names start with `_` are private helpers: they are never callable over RPC. `route()` endpoints are reachable only through their HTTP route.

@@ -61,7 +61,8 @@ sub analyze ($self) {
         # Top-level `sub Name(...) { ... }`
         if ($rest =~ /\Asub\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^)]*)\))?\s*\{/) {
             my ($name, $sig_raw) = ($1, $2 // '');
-            my $brace_start = $pos + index($&, '{');
+            # The body's `{` ends the match: a signature default such as `$opts = {}` has a `{` of its own
+            my $brace_start = $pos + length($&) - 1;
             my $brace_end = _find_matching_brace($src, $brace_start);
             if ($brace_end < 0) {
                 die Lyn::CompileError->new("Unclosed block for sub $name", file => $self->{file}, line => $line, col => 1);
@@ -338,6 +339,11 @@ sub _mark_server_calls ($self, $comp, $fn_by_name) {
 }
 
 sub _pure_browser_fn ($body) {
+    # Words inside plain string literals ('open', "closed", status => ...) are data, not calls. Strings that could
+    # interpolate code ("@{[ ... ]}", "$x") are kept, so they still count.
+    $body =~ s/'(?:[^'\\]|\\.)*'/''/gs;
+    $body =~ s/"(?:[^"\\\$\@]|\\[^\$\@])*"/""/gs;
+    $body =~ s/\b[A-Za-z_][A-Za-z0-9_]*(?=\s*=>)/k/g;
     for my $tok (keys %SERVER_ONLY_TOKENS) {
         return 0 if $body =~ /\b\Q$tok\E\b/;
     }

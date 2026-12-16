@@ -90,3 +90,17 @@ my-app/
         ├── about.lynp    # GET /about
         └── users/[id].lynp
 ```
+
+`lynp new` doesn't create `bootstrap.pl`. Add it yourself when you need a database, `.env` loading or queues: Lyn runs it once at startup.
+
+## What to Read Next
+
+| You want to... | Read |
+| --- | --- |
+| A working database admin page in five minutes | [Generate a CRUD Page (`lynp make:crud`)](crud-generator.md) |
+| Ready-made tables, paging and lists | [Shareable UI Kit](ui-kit.md) |
+| Understand components, `state()` and click handlers | [Components, State & `call()`](components.md) |
+| Add routes, layouts and URL parameters | [Pages, Layouts & SPA Navigation](pages.md) |
+| Store data | [Database, Query Builder & Migrations](database.md) |
+| Validate input and return JSON | [JSON Endpoints & Validation](endpoints.md) |
+| Copy-paste common patterns | [Common Snippets & Cookbook](snippets.md) |

@@ -171,6 +171,12 @@ sub validate ($data, $rules) {
             } elsif ($chk eq 'int' && "$val" !~ /\A-?\d+\z/) {
                 $errors{$field} = "$field must be an integer";
                 last;
+            } elsif ($chk eq 'numeric' && "$val" !~ /\A\s*-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*\z/) {
+                $errors{$field} = "$field must be a number";
+                last;
+            } elsif ($chk eq 'bool' && "$val" !~ /\A(?:0|1|true|false|on|off|yes|no)\z/i) {
+                $errors{$field} = "$field must be true or false";
+                last;
             } elsif ($chk =~ /\Ain:(.+)\z/) {
                 my %ok = map { $_ => 1 } split(/,/, $1);
                 unless ($ok{"$val"}) {
@@ -183,7 +189,14 @@ sub validate ($data, $rules) {
     }
 
     if (%errors) {
-        die Lyn::ValidationError->new('Validation failed', errors => \%errors);
+        # A readable message for `$@` in the browser: "Name is required. First name must be at least 2 characters."
+        my $message = join(' ', map {
+            my ($field, $m) = ($_, $errors{$_});
+            (my $label = $field) =~ tr/_/ /;
+            substr($m, 0, length($field)) = $label if index($m, $field) == 0;
+            ucfirst($m) . '.';
+        } sort keys %errors);
+        die Lyn::ValidationError->new($message, errors => \%errors);
     }
     return \%clean;
 }

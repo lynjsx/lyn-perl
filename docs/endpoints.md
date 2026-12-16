@@ -45,7 +45,32 @@ sub api_ping() {
 | `min:N` / `max:N` | Minimum or maximum string length |
 | `email` | Basic email format check |
 | `int` | Integer string or number |
+| `numeric` | Any number: `3.5`, `-2`, `1e3` |
+| `bool` | `0`, `1`, `true`, `false`, `on`, `off`, `yes` or `no` |
 | `in:a,b,c` | Must match one of the listed values |
+| `nullable` | Documents that the field may be empty; rules other than `required` skip missing or empty values anyway |
+
+Rules are joined with `|`: `'required|int|in:1,2,3'`. `validate()` returns a hashref with **only the fields named in the rules**, so extra keys a client sends (such as `is_admin`) are dropped.
+
+The error message reads as sentences, so a browser handler can show `$@` as it is:
+
+```perl
+# server
+sub save_contact($data = {}) {
+    my $clean = validate($data, { name => 'required|max:100', email => 'nullable|email' });
+    return Db->table('contacts')->insert($clean);
+}
+
+# browser handler
+<button onClick={sub {
+    eval { save_contact($draft); };
+    if ($@) { $error = $@; return; }     # "Email must be a valid email. Name is required."
+}}>Save</button>
+```
+
+The 422 JSON body also carries the per-field messages: `{ "error": "Name is required.", "errors": { "name": "name is required" } }`.
+
+> **Show users a message from your own code:** die with `Lyn::ValidationError->new('Pick a later date.')` (422) or `Lyn::RpcError` with a status. A plain `die "..."` is an internal error: in production the browser only sees `Internal server error`, and the details go to the server log.
 
 ## Middleware Pipeline (`$app->use`)
 

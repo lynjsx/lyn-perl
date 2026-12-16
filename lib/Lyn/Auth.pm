@@ -99,6 +99,17 @@ sub needs_rehash ($class, $stored, %opts) {
     return $h->{iterations} < $want ? 1 : 0;
 }
 
+# The signed-in user of the request being handled (a page render, an RPC call or a route), or undef.
+# `$req->user` as set by session_middleware or your own middleware.
+sub user ($class) {
+    my $ctx = $INC{'Lyn/Runtime/ComponentContext.pm'} ? Lyn::Runtime::ComponentContext->current : undef;
+    return undef unless $ctx;
+    my $user = $ctx->user;
+    return $user if defined $user;
+    my $req = $ctx->request;
+    return $req && ref($req) && $req->can('user') ? $req->user : undef;
+}
+
 sub encode_session ($class, $payload, %opts) {
     my $ttl  = int($opts{ttl} // 86_400);
     my %data = ( %$payload, _exp => time() + $ttl );

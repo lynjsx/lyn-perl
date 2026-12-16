@@ -18,6 +18,7 @@ use Lyn::Http::DevServer;
 use Lyn::Compiler::FileCompiler;
 use Lyn::Lsp::Server;
 use Lyn::Ui::UiKit;
+use Lyn::Ui::Scaffold;
 
 sub run ($class, @argv) {
     my $cmd = shift @argv // 'help';
@@ -38,6 +39,7 @@ sub run ($class, @argv) {
     return $class->_ui(\&_cmd_ui_add, @argv)     if $cmd eq 'ui:add';
     return $class->_ui(\&_cmd_ui_export, @argv)  if $cmd eq 'ui:export';
     return $class->_ui(\&_cmd_ui_install, @argv) if $cmd eq 'ui:install';
+    return $class->_ui(\&_cmd_make_crud, @argv)  if $cmd eq 'make:crud';
 
     warn "Unknown lynp command: $cmd\n";
     $class->_cmd_help();
@@ -68,6 +70,8 @@ Usage:
   lynp ui:export <file.lynp> [--out=F] [--name=N] [--version=V] [--author=A] [--description=D] [--tags=a,b]
                                                            Package a component as a shareable .lyn-ui.json bundle
   lynp ui:install <bundle.lyn-ui.json> [dir] [--force]     Install a shared bundle into ui/components/
+  lynp make:crud <Model> [dir] [--fields=title:string,price:float,notes:text:nullable] [--virtual] [--auth] [--force]
+                                                           Generate a database-backed CRUD page in ui/pages/
   lynp version                           Print version
 HELP
     return 0;
@@ -335,6 +339,53 @@ sub _cmd_ui_list ($class, @argv) {
     print "Install into your project: lynp ui:add <Component> [dir]\n";
     print "Export your own to share:  lynp ui:export <file.lynp> [--out=dist/ui/Name.lyn-ui.json]\n";
     print "Install a shared bundle:   lynp ui:install <bundle.lyn-ui.json> [dir]\n";
+    return 0;
+}
+
+sub _cmd_make_crud ($class, @argv) {
+    my ($pos, $flags) = _parse_flags(@argv);
+    my $model = $pos->[0];
+    unless (defined $model && length $model) {
+        warn "Usage: lynp make:crud <Model> [dir] [--fields=title:string,price:float,notes:text:nullable] [--virtual] [--auth] [--force]\n";
+        return 1;
+    }
+    my $config = Lyn::Config->load($pos->[1] // '.');
+
+    # Without --fields the columns come from the database, so connect the way the app does (its bootstrap.pl)
+    my $fields = defined($flags->{fields}) ? Lyn::Ui::Scaffold->parse_fields($flags->{fields}) : undef;
+    if (!$fields || !@$fields) {
+        my $boot = $config->bootstrap;
+        if (defined($boot) && -f $boot) {
+            local $@;
+            my $r = do $boot;
+            if (!defined($r) && ($@ || $!)) {
+                my $why = $@ || "$!";
+                $why =~ s/\s+\z//;
+                warn "Warning: could not run $boot to read the table's columns:\n  $why\n";
+            }
+        }
+    }
+
+    my $res = Lyn::Ui::Scaffold->generate_crud(
+        $model,
+        pages_dir => File::Spec->catdir($config->ui_dir, 'pages'),
+        fields    => $fields,
+        virtual   => $flags->{virtual},
+        auth      => $flags->{auth},
+        overwrite => $flags->{force},
+    );
+    print "Generated CRUD page: $res->{path}\n";
+    print "  Route:     $res->{route}\n";
+    print "  Component: $res->{component}\n";
+    print "  Table:     $res->{table}\n";
+    print "  Fields:    " . join(', ', map { "$_->{name}:$_->{type}" . ($_->{options} ? "(" . join("|", @{ $_->{options} }) . ")" : "") . ($_->{required} ? '' : ' (optional)') } @{ $res->{fields} }) . "\n";
+    print "  Mode:      " . ($flags->{virtual} ? 'VirtualList (up to 500 rows, rendered as you scroll)' : 'Paginated table (search, sort and paging in SQL)') . "\n";
+    print "  Access:    " . ($flags->{auth} ? 'signed-in users only (auth())' : 'anyone who can open the page (add --auth to require sign-in)') . "\n";
+    if ($res->{guessed_fields}) {
+        warn "\nWarning: no columns found for table '$res->{table}', so the page uses placeholder fields (name, status).\n"
+           . "  Create the table first (and register the database in bootstrap.pl), then run again with --force,\n"
+           . "  or list the fields yourself: lynp make:crud $model --fields=title:string,done:bool --force\n";
+    }
     return 0;
 }
 

@@ -17,6 +17,7 @@ The `lynp` executable ships with `lyn-perl` and runs on stock Perl 5.34+ with ze
 | `lynp queue:work [dir] [--once]` | Process durable background jobs (`--once` drains queued jobs and exits) |
 | `lynp schedule:run [dir]` | Execute all due cron tasks registered in `Lyn::Schedule` |
 | `lynp lsp` | Start the built-in stdio LSP 3.17 language server |
+| `lynp make:crud <Model> [dir] [--fields=...] [--virtual] [--auth] [--force]` | Generate a database-backed CRUD page (`ui/pages/<models>.lynp`) with search, sort and paging in SQL, a validated create/edit form, and delete. See [Generate a CRUD Page](crud-generator.md) |
 | `lynp ui:list` | List the built-in UI components (DataTable, Pagination, VirtualList, CrudPanel) |
 | `lynp ui:add <Component> [dir] [--force]` | Copy a built-in component into `ui/components/` |
 | `lynp ui:export <file.lynp> [--out=F] [--name=N] [--version=V] [--author=A] [--description=D] [--tags=a,b]` | Package a component as a shareable `.lyn-ui.json` bundle (default `dist/ui/<Name>.lyn-ui.json`) |
@@ -24,6 +25,18 @@ The `lynp` executable ships with `lyn-perl` and runs on stock Perl 5.34+ with ze
 | `lynp version` | Print `lyn-perl` and Perl version |
 
 See [Shareable UI Kit](ui-kit.md) for the components' props and the bundle format.
+
+## Generating a CRUD Page (`make:crud`)
+
+```bash
+lynp make:crud Task                                    # fields read from the `tasks` table (run bootstrap.pl first)
+lynp make:crud Product --fields=name:string,price:float,contact:email:nullable,description:text:nullable
+lynp make:crud Ticket "--fields=title,status:enum(open|in progress|closed)" --auth
+lynp make:crud LogEntry --virtual                      # scrolling list of up to 500 rows instead of pages
+lynp make:crud Task --force                            # regenerate (overwrites your edits)
+```
+
+Field types: `string`, `text`, `int`, `float`, `bool`, `email`, `enum(a|b|c)`; append `:nullable` for optional fields. The page is compiled before it is written, and an existing page is never overwritten without `--force`. The [CRUD generator guide](crud-generator.md) walks through the generated file and has recipes for common changes.
 
 ## CI / GitHub Actions Integration
 

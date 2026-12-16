@@ -15,6 +15,7 @@ use Lyn::Runtime::LiveHub;
 
 our %FACTORIES;
 our %CONNECTIONS;
+our @DEFERRED;    # [connection, callback]: after_commit() work held for a transaction begun on the handle directly
 
 sub register ($class, $name = 'default', $factory = undef) {
     if (ref($name) eq 'CODE' && !defined $factory) {
@@ -23,6 +24,7 @@ sub register ($class, $name = 'default', $factory = undef) {
     }
     $FACTORIES{$name} = $factory;
     delete $CONNECTIONS{$name};
+    _database_changed();
     return 1;
 }
 
@@ -36,6 +38,7 @@ sub connect ($class, $path = ':memory:', %opts) {
         wal    => $opts{wal} ? 1 : 0,
         native => $native,
     );
+    _database_changed();
     return $CONNECTIONS{$name};
 }
 
@@ -72,7 +75,63 @@ sub columns ($class, $table_name, $conn_name = 'default') {
 sub reset ($class) {
     %FACTORIES   = ();
     %CONNECTIONS = ();
+    @DEFERRED    = ();
+    _database_changed();
     return 1;
+}
+
+# What was read from the previous database must not answer for the next one (another test suite, tenant or
+# file): Lyn::Permissions caches each user's permissions and whether its tables exist.
+sub _database_changed () {
+    Lyn::Permissions->forget_database if $INC{'Lyn/Permissions.pm'};
+    return;
+}
+
+# Runs `$cb->($conn)` in a transaction on the named connection (see Lyn::Db::Connection::transaction).
+sub transaction ($class, $cb, $name = 'default') {
+    return $class->connection($name)->transaction($cb);
+}
+
+# Whether a transaction is open on the named connection: one begun by transaction(), or on the handle directly.
+sub in_transaction ($class, $name = 'default') {
+    my $conn = $CONNECTIONS{$name} or return 0;
+    return $conn->in_transaction;
+}
+
+# Runs `$cb` once the data it depends on is committed: after the transaction() it is called in commits (a
+# rollback of that transaction, or of the nested transaction() it was registered in, drops it), or now when no
+# transaction is open. In a transaction begun on the DBI handle directly, which Lyn can't follow, it waits until
+# that has ended, however it ended, and runs on the next after_commit() or flush_deferred().
+sub after_commit ($class, $cb, $name = 'default') {
+    $class->flush_deferred;
+    my $conn = $CONNECTIONS{$name};
+    if ($conn && $conn->{tx_depth}) {
+        push @{ $conn->{after_commit}{ $conn->{tx_depth} } }, $cb;
+    } elsif ($conn && $conn->_driver_in_transaction) {
+        push @DEFERRED, [ $conn, $cb ];
+    } else {
+        $cb->();
+    }
+    return 1;
+}
+
+# Runs the after_commit() callbacks held for transactions begun on a DBI handle directly that have since ended.
+# Lyn calls it on every after_commit(); call it yourself in a long-running process that writes in such
+# transactions and then sits idle.
+sub flush_deferred ($class) {
+    return 0 unless @DEFERRED;
+    my @pending = @DEFERRED;
+    @DEFERRED = ();
+    my $ran = 0;
+    for my $item (@pending) {
+        if ($item->[0]->in_transaction) {
+            push @DEFERRED, $item;
+            next;
+        }
+        $ran++;
+        eval { $item->[1]->(); 1 } or warn "Lyn::Db: after_commit callback failed: $@";
+    }
+    return $ran;
 }
 
 package Lyn::Db::Connection;
@@ -86,6 +145,7 @@ use Symbol qw(gensym);
 use File::Path qw(make_path);
 use File::Basename qw(dirname);
 use JSON::PP qw(decode_json);
+use Scalar::Util ();
 
 sub new ($class, %opts) {
     my $path = $opts{path} // ':memory:';
@@ -105,6 +165,88 @@ sub new ($class, %opts) {
 
 sub driver ($self) { $self->{driver} }
 sub path ($self)   { $self->{path} }
+
+# How many transaction() calls are open: 0 outside one, 2 inside a nested one.
+sub transaction_level ($self) { $self->{tx_depth} // 0 }
+
+# Lyn's own depth comes first: a driver's "in a transaction" flag can miss a BEGIN that wasn't issued through
+# its own API (DBI's AutoCommit stays on after `$dbh->do('BEGIN')` with many drivers).
+sub in_transaction ($self) {
+    return 1 if $self->{tx_depth};
+    return $self->_driver_in_transaction;
+}
+
+sub _driver_in_transaction ($self) {
+    my $dbh = $self->{native} or return 0;
+    return 0 unless Scalar::Util::reftype($dbh) && Scalar::Util::reftype($dbh) eq 'HASH';
+    my $ac = eval { $dbh->{AutoCommit} };
+    return (defined($ac) && !$ac) ? 1 : 0;
+}
+
+# Runs `$cb->($self)` in a transaction and returns its result: committed if it returns, rolled back (and the
+# error rethrown) if it dies. Nested calls use SAVEPOINTs, so an inner failure caught by the outer callback only
+# undoes the inner work. after_commit() callbacks registered inside run after the outermost COMMIT.
+#
+# Needs a DBI handle (`Lyn::Db->connect($dsn, dbh => $dbh)`): the sqlite3 CLI driver runs every statement in a
+# process of its own, so a transaction can't stay open between them.
+sub transaction ($self, $cb) {
+    my $dbh = $self->{native}
+        or die "Lyn::Db: transaction() needs a DBI connection (Lyn::Db->connect(\$dsn, dbh => \$dbh)); "
+             . "the sqlite3 CLI driver runs each statement in its own process\n";
+    my $depth = $self->{tx_depth} // 0;
+    # Inside a transaction begun on the handle directly, this one is a savepoint in it
+    my $savepoint = $depth > 0 || $self->_driver_in_transaction;
+    my $sp = "lyn_sp_$depth";
+    if ($savepoint) {
+        $dbh->do("SAVEPOINT $sp");
+    } elsif ($dbh->can('begin_work')) {
+        $dbh->begin_work;
+    } else {
+        $dbh->do('BEGIN');
+    }
+    $self->{tx_depth} = $depth + 1;
+
+    my $want = wantarray;
+    my @result;
+    my $ok = eval {
+        if ($want) { @result = $cb->($self) } else { $result[0] = $cb->($self) }
+        if ($savepoint)                { $dbh->do("RELEASE SAVEPOINT $sp") }
+        elsif ($dbh->can('commit'))    { $dbh->commit }
+        else                           { $dbh->do('COMMIT') }
+        1;
+    };
+    my $err = $@;
+    $self->{tx_depth} = $depth;
+    my $callbacks = delete($self->{after_commit}{ $depth + 1 }) // [];
+
+    if (!$ok) {
+        # What was to run after this (nested) transaction commits won't: it didn't
+        if ($savepoint) {
+            eval { $dbh->do("ROLLBACK TO SAVEPOINT $sp"); $dbh->do("RELEASE SAVEPOINT $sp"); 1 };
+        } elsif ($dbh->can('rollback')) {
+            eval { $dbh->rollback; 1 };
+        } else {
+            eval { $dbh->do('ROLLBACK'); 1 };
+        }
+        delete $self->{after_commit} if $depth == 0;
+        die $err;
+    }
+
+    if ($depth > 0) {
+        # A savepoint released: its callbacks now wait for the transaction around it
+        push @{ $self->{after_commit}{$depth} }, @$callbacks;
+    } elsif ($savepoint) {
+        # Released into a transaction begun on the handle directly: wait for that one to end
+        push @Lyn::Db::DEFERRED, map { [ $self, $_ ] } @$callbacks;
+    } else {
+        my $first;
+        for my $c (@$callbacks) {
+            eval { $c->(); 1 } or ($first //= $@);
+        }
+        die $first if defined $first;
+    }
+    return $want ? @result : $result[0];
+}
 
 sub quote_ident ($self, $name) {
     my $clean = "$name";
@@ -176,7 +318,11 @@ sub _run_sqlite_cli ($self, $sql, $as_json) {
     push @cmd, $path;
 
     my $err_fh = gensym;
-    my $pid = open3(my $in_fh, my $out_fh, $err_fh, @cmd);
+    my ($in_fh, $out_fh);
+    # IPC::Open3 reports a sqlite3 that can't be run (not on PATH, not executable) here, in the parent
+    my $pid = eval { open3($in_fh, $out_fh, $err_fh, @cmd) }
+        or die "Lyn::Db: could not run the sqlite3 command-line tool (install sqlite3, or connect with a DBI handle): "
+             . ($@ =~ s/ at \S+ line \d+.*\z//sr) . "\n";
     binmode($in_fh,  ':encoding(UTF-8)');
     binmode($out_fh, ':raw');
     binmode($err_fh, ':encoding(UTF-8)');
@@ -453,9 +599,12 @@ sub destroy ($class, $id) {
     return 1;
 }
 
+# Subscribers refetch on a notification, so it goes out only once the write is committed: after the
+# transaction it was made in (none if that rolls back); see Lyn::Db->after_commit.
 sub _notify ($class, $action, $id) {
     my $ch = $class->live_channel;
-    Lyn::Runtime::LiveHub->global->notify($ch, { action => $action, id => $id }) if defined $ch;
+    return unless defined $ch;
+    Lyn::Db->after_commit(sub { Lyn::Runtime::LiveHub->global->notify($ch, { action => $action, id => $id }) });
 }
 
 package Lyn::Db::Migrator;

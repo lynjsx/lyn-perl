@@ -61,7 +61,7 @@ Lyn::Db->table('tasks')->where('id', $id)->delete_rows;
 
 ## Lightweight Models with Automatic `live()` Sync
 
-Subclass `Lyn::Db::Model` and set `live_channel` so `create`, `update_by_id`, and `destroy` broadcast immediately to `live()` browser subscribers.
+Subclass `Lyn::Db::Model` and set `live_channel` so `create`, `update_by_id`, and `destroy` broadcast to `live()` browser subscribers: at once outside a transaction, after the COMMIT inside one, and not at all if it rolls back.
 
 Mass assignment is closed by default: a model lists the columns `create` and `update_by_id` may write with `fillable` (other keys are dropped), or the columns they never may with `guarded`. A model with neither dies on `create`/`update_by_id`. Names are compared trimmed, case-folded and with non-word characters removed, so `ROLE` or `r-ole` can't slip past a guarded `role`.
 
@@ -77,6 +77,19 @@ my $task = App::Model::Task->create({ title => 'Build ORM', col => 'todo', prior
 App::Model::Task->update_by_id($task->{id}, { col => 'done' });
 App::Model::Task->destroy($task->{id});
 ```
+
+## Transactions
+
+`Lyn::Db->transaction` needs a DBI connection (`Lyn::Db->connect($dsn, dbh => $dbh)`); the sqlite3 CLI driver runs each statement in its own process, so it can't keep one open. Nested calls use savepoints. `Lyn::Db->after_commit($cb)` runs `$cb` once the surrounding transaction commits (now, outside one), and drops it on rollback:
+
+```perl
+Lyn::Db->transaction(sub ($conn) {
+    my $order = App::Model::Order->create({ total => 42 });   # its live() notification waits for the COMMIT
+    Lyn::Db->after_commit(sub { Lyn::Mail->send(...) });
+});
+```
+
+In a transaction begun on the DBI handle directly (`$dbh->begin_work`), which Lyn can't follow, notifications and `after_commit` callbacks wait until it has ended and go out on the next `after_commit` or `Lyn::Db->flush_deferred`.
 
 ## Schema Migrations (`Lyn::Db::Migrator`)
 

@@ -128,6 +128,14 @@ sub clear_cache {
     return 1;
 }
 
+# Called by Lyn::Db when the database changes (connect, register, reset): the cached permissions and the
+# "tables ensured" flag describe the previous one.
+sub forget_database {
+    %CACHE          = ();
+    $TABLES_ENSURED = 0;
+    return 1;
+}
+
 sub reset {
     %DEFINED          = ();
     $RESOLVER         = undef;

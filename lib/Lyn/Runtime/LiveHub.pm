@@ -18,6 +18,13 @@ sub global ($class) {
     return $GLOBAL;
 }
 
+# Drops the process-wide hub (its events, cursor, allow-list and authorizers), so one test suite, tenant or
+# app in the same process never sees another's events.
+sub reset ($class) {
+    $GLOBAL = undef;
+    return 1;
+}
+
 # Channel access model (first match wins):
 #   1. `authorize($pattern, $cb)` — a per-user callback decides for matching channels
 #   2. a signed grant minted during SSR for the exact channels a rendered island subscribed to

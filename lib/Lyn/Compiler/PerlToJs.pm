@@ -182,6 +182,17 @@ sub emit_stmt ($self, $st, %opts) {
         return $as_return ? "let \$$vn = $js_v; return \$$vn;" : "let \$$vn = $js_v;";
     }
 
+    # `$count->{$k}++`: a missing key counts from 0 (JS's ++ would make it NaN) and "5" is the number 5. When the
+    # statement's value is returned, it is the one before.
+    if ($st =~ /\A(?<lhs>$ASSIGN_LHS_RE)(?<=[\}\]])\s*(?<op>\+\+|--)\z/) {
+        my ($lhs, $op) = ($+{lhs}, substr($+{op}, 0, 1));
+        (my $once, $lhs) = $self->_subscripts_once($lhs);
+        my $js = $self->_transpile_tokens("$lhs =") =~ s/\s+\z//r;
+        $js .= ' ' . $self->emit_expr("$lhs $op 1");
+        $js = $as_return ? "return (($js) " . ($op eq '+' ? '-' : '+') . ' 1);' : "$js;";
+        return $once ? "{ $once$js }" : $js;
+    }
+
     # Assignment `$x = expr` / `$h->{k} .= expr`: Perl's `=` binds looser than `?:`, so emit the right-hand side
     # as its own expression (otherwise `$x = $c ? 1 : 2` would compile as `($x = $c) ? 1 : 2`)
     if ($st =~ /\A(?<lhs>$ASSIGN_LHS_RE)\s*(?<op>=|\.=|\+=|-=|\*\*=|\*=|\/=|%=|x=|\/\/=|\|\|=|&&=)(?![=~>])\s*(?<rhs>.+)\z/s) {
@@ -193,15 +204,35 @@ sub emit_stmt ($self, $st, %opts) {
             $expr = $lhs_js . ' ' . $self->emit_expr($rhs);
         } else {
             # `$x .= $y` is `$x = $x . ($y)`: the operator with Perl's coercions (JS's += would add "1" and 2 as "12")
+            (my $once, $lhs) = $self->_subscripts_once($lhs);
             my $lhs_js = $self->_transpile_tokens("$lhs =");
             $lhs_js =~ s/\s+\z//;
             $expr = $lhs_js . ' ' . $self->emit_expr($lhs . ' ' . substr($op, 0, -1) . " ($rhs)");
+            return "{ $once" . ($as_return ? "return ($expr);" : "$expr;") . ' }' if $once;
         }
         return $as_return ? "return ($expr);" : "$expr;";
     }
 
     my $expr = $self->emit_expr($st);
     return $as_return ? "return $expr;" : "$expr;";
+}
+
+# An element that is read and then written (`$h->{f()} += 1`): Perl evaluates its subscripts once, so those that call
+# something or change a variable go in a constant first. Returns the constants' JS ("" when none) and the element.
+sub _subscripts_once ($self, $lhs) {
+    my ($once, $n) = ('', 0);
+    $lhs =~ s{->(?<sub>(?<b>\{(?:[^{}]++|(?&b))*\})|\[[^\[\]]*\])}{
+        my $sub = $+{sub};
+        my $inner = substr($sub, 1, -1);
+        if ($inner =~ /\(|\+\+|--/) {
+            my $name = '__lyn_k' . $n++;
+            $once .= "const \$$name = " . $self->emit_expr($inner) . '; ';
+            $self->{locals}{$name} = 1;
+            $sub = substr($sub, 0, 1) . "\$$name" . substr($sub, -1);
+        }
+        "->$sub";
+    }gex;
+    return ($once, $lhs);
 }
 
 sub emit_expr ($self, $raw) {
@@ -599,9 +630,11 @@ sub _transpile_tokens ($self, $code) {
         if (substr($code, $i, 1) eq '[') {
             my ($inner, $end_b) = _read_brackets($code, $i);
             my @raw_elems = Lyn::Compiler::Analyzer::_split_args($inner);
+            # `[ @$a == 3, keys(%$h) > 1 ]`: an operator's operands are in scalar context, not lists to flatten
+            my $is_op = sub ($el) { my $ops = _scan_ops($el); return $ops && @$ops };
             if (@raw_elems == 1 && $raw_elems[0] =~ /\A\s*\@(?:\{(.+)\}|(\$[A-Za-z_][A-Za-z0-9_]*))\s*\z/s) {
                 $out .= '[...(' . $self->emit_expr($1 // $2) . ' ?? [])]';
-            } elsif (@raw_elems == 1 && $raw_elems[0] =~ /\A(?:map|grep|sort)\s*\{|\A(?:sort|reverse|keys|values|split)\s*\(|\A(?:sort|reverse|keys|values)\s+(?=[\@%]|[a-z])|\A\@[\{\$]/) {
+            } elsif (@raw_elems == 1 && !$is_op->($raw_elems[0]) && $raw_elems[0] =~ /\A(?:map|grep|sort)\s*\{|\A(?:sort|reverse|keys|values|split)\s*\(|\A(?:sort|reverse|keys|values)\s+(?=[\@%]|[a-z])|\A\@[\{\$]/) {
                 $out .= $self->emit_expr($raw_elems[0]);
             } else {
                 # `@{$list}` / `@$list` among other elements flattens it: `[ @{$rows}, $new ]` copies and appends
@@ -609,7 +642,7 @@ sub _transpile_tokens ($self, $code) {
                 my @elems = map {
                     /\A\s*\@(?:\{(.+)\}|(\$[A-Za-z_][A-Za-z0-9_]*))\s*\z/s
                         ? '...(' . $self->emit_expr($1 // $2) . ' ?? [])'
-                        : /\A\s*(?:(?:map|grep|sort)\s*\{|(?:sort|reverse|keys|values)\b)/
+                        : !$is_op->($_) && /\A\s*(?:(?:map|grep|sort)\s*\{|(?:sort|reverse|keys|values)\b)/
                         ? '...(' . $self->emit_expr($_) . ')'
                         : $self->emit_expr($_)
                 } @raw_elems;
@@ -1206,9 +1239,22 @@ sub _num ($self, $raw) {
     return "__pe.pl.num($js)";
 }
 
+# An operand: in scalar context, so an array, a hash or a list of keys, values or matches is its count
+# (`@$a == @$b` compares two lengths, not two references)
+sub _operand ($self, $raw) {
+    my $js = $self->emit_expr($raw);
+    my $code = $raw =~ s/^\s+|\s+$//gr;
+    while ($code =~ /\A\((.*)\)\z/s && _balanced_parens($1)) {
+        $code = $1 =~ s/^\s+|\s+$//gr;
+    }
+    return $js unless $code =~ /\A[\@%](?:\$*[A-Za-z_]\w*|(\{(?:[^{}]++|(?1))*\}))\z/ || $code =~ /\A(?:keys|values|grep|map)\b/;
+    $self->{used_pl}{scalar} = 1;
+    return "__pe.pl.scalar($js)";
+}
+
 # An operand as a string (a string literal as it is)
 sub _str ($self, $raw) {
-    my $js = $self->emit_expr($raw);
+    my $js = $self->_operand($raw);
     return $js if ($self->{kind}{$js} // '') eq 'str' || ($js =~ $STR_JS && _balanced_parens($js));
     $self->{used_pl}{str} = 1;
     return "__pe.pl.str($js)";
@@ -1223,12 +1269,12 @@ sub _emit_binop ($self, $op, $l, $r, $bool) {
     if ($op eq 'or' || $op eq '||') {
         return '(' . $self->emit_cond($l) . ' || ' . $self->emit_cond($r) . ')' if $bool;
         $self->{used_pl}{tv} = 1;
-        return '(__pe.pl.tv(' . $self->emit_expr($l) . ') ?? (' . $self->emit_expr($r) . '))';
+        return '(__pe.pl.tv(' . $self->_operand($l) . ') ?? (' . $self->emit_expr($r) . '))';
     }
     if ($op eq 'and' || $op eq '&&') {
         return '(' . $self->emit_cond($l) . ' && ' . $self->emit_cond($r) . ')' if $bool;
         $self->{used_pl}{fv} = 1;
-        return '((__pe.pl.fv(' . $self->emit_expr($l) . ') ?? { v: (' . $self->emit_expr($r) . ') }).v)';
+        return '((__pe.pl.fv(' . $self->_operand($l) . ') ?? { v: (' . $self->emit_expr($r) . ') }).v)';
     }
     if ($op eq 'xor') {
         $test = '(' . $self->emit_cond($l) . ' !== ' . $self->emit_cond($r) . ')';
@@ -1245,17 +1291,17 @@ sub _emit_binop ($self, $op, $l, $r, $bool) {
         } else {
             my $fn = $numeric ? 'neq' : 'seq';
             $self->{used_pl}{$fn} = 1;
-            $test = ($op eq '!=' || $op eq 'ne' ? '!' : '') . "__pe.pl.$fn(" . $self->emit_expr($l) . ', ' . $self->emit_expr($r) . ')';
+            $test = ($op eq '!=' || $op eq 'ne' ? '!' : '') . "__pe.pl.$fn(" . $self->_operand($l) . ', ' . $self->_operand($r) . ')';
         }
     } elsif (my $num_op = $NUM_CMP{$op}) {
         $test = '(' . $self->_num($l) . " $num_op " . $self->_num($r) . ')';
     } elsif (my $str_op = $STR_CMP{$op}) {
         $self->{used_pl}{scmp} = 1;
-        $test = '(__pe.pl.scmp(' . $self->emit_expr($l) . ', ' . $self->emit_expr($r) . ") $str_op 0)";
+        $test = '(__pe.pl.scmp(' . $self->_operand($l) . ', ' . $self->_operand($r) . ") $str_op 0)";
     } elsif ($op eq '<=>' || $op eq 'cmp') {
         my $fn = $op eq 'cmp' ? 'scmp' : 'ncmp';
         $self->{used_pl}{$fn} = 1;
-        $js = "__pe.pl.$fn(" . $self->emit_expr($l) . ', ' . $self->emit_expr($r) . ')';
+        $js = "__pe.pl.$fn(" . $self->_operand($l) . ', ' . $self->_operand($r) . ')';
     } elsif ($op eq '.') {
         $js = '(' . $self->_str($l) . ' + ' . $self->_str($r) . ')';
         $self->{kind}{$js} = 'str';
@@ -1265,7 +1311,7 @@ sub _emit_binop ($self, $op, $l, $r, $bool) {
     } else {
         my $fn = { '/' => 'div', '%' => 'mod', 'x' => 'rep' }->{$op};
         $self->{used_pl}{$fn} = 1;
-        $js = "__pe.pl.$fn(" . $self->emit_expr($l) . ', ' . $self->emit_expr($r) . ')';
+        $js = "__pe.pl.$fn(" . $self->_operand($l) . ', ' . $self->_operand($r) . ')';
     }
     if (defined $test) {
         return $bool ? $test : "($test ? 1 : \"\")";

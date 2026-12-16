@@ -95,6 +95,12 @@ my @CASES = (
     [ 'reverse sort',                     '[ reverse sort { $a cmp $b } @$l ]', { l => [ 'b', 'a', 'c' ] } ],
     [ 'grep with a numeric test',         '[ grep { $_ > 2 } @$l ]', { l => [ '10', '3', 'abc', 1, '2.5' ] } ],
     [ 'map with arithmetic',              '[ map { $_ * 2 } @$l ]', { l => [ '10', '1.5', 'x' ] } ],
+    [ 'arrays and hashes as operands',    '[ @$l == @$x, @$l != @$x, "n=" . @$l, @$l . "", %$h == 5, (@$l) == 3, @$l x 2, @$l <=> @$y, scalar(@$l) == @{$x} ]', { l => [ 1, 2, 3 ], x => [ 4, 5, 6 ], y => [ 1 ], h => $mixed } ],
+    [ 'keys and grep as operands',        '[ keys(%$h) == keys(%$x), "n" . keys(%$h), (grep { $_ > 1 } @$l) == 2 ]', { l => [ 1, 2, 3 ], h => $mixed, x => { q => 1 } } ],
+    [ 'an array before || and &&',        '[ @$l || 9, @$x || 9, (@$x && 1) + 0 ]', { l => [ 1, 2, 3 ], x => [] } ],
+    [ '++ and -- on elements',            '$h->{new}++; $h->{new}++; $h->{down}--; $h->{s}++; $l->[1]++; [ $h->{new}, $h->{down}, $h->{s} + 0, $l->[0], $l->[1] + 0 ]', { h => { s => '5' }, l => [ 1, '2' ] } ],
+    [ '++ as the last value',             '$h->{n}++', { h => { n => 4 } } ],
+    [ 'one operator element in a list',   '[ [ @$l == 3 ], [ keys(%$h) > 1 ], [ @$l ], [ sort keys %$h ] ]', { l => [ 1, 2, 3 ], h => { b => 1, a => 2 } } ],
     [ 'scalar of a list in ==',           'scalar(@$l) == 3', { l => [ 1, 2, 3 ] } ],
     [ 'join floats',                      'join("-", @$l)', { l => [ 0.5, 2, '3.0' ] } ],
     [ 'min max sum',                      '[ min($l), max($l), sum($l) ]', { l => [ '10', '9', 2 ] } ],
@@ -298,5 +304,11 @@ is_deeply($id->{proto}, [ 1, 2, JSON::PP::true, JSON::PP::true ], 'identity: a "
 require Lyn::Runtime::Helpers;
 my $server_style = Lyn::Runtime::Helpers::_lyn_render_attr('style', { zIndex => 3, color => 'red', fontSize => 0.1 + 0.2, b10 => 1, gone => undef });
 is(qq{ style="$id->{style}"}, $server_style, 'style: a style hash renders as the server renders it (sorted keys, kebab-case)');
+
+# `$h->{tick()} += 1` reads the element and writes it, but calls tick() once, as Perl does
+for my $st ('$h->{tick()} += 1', '$h->{tick()} .= "x"', '$h->{tick()} ||= 3', '$l->[tick()] *= 4', '$h->{tick()}++', '$h->{a}->{tick()}--') {
+    my $js = Lyn::Compiler::PerlToJs->new(browser_fns => { tick => 1 }, locals => { h => 1, l => 1 })->emit_block_body("$st;");
+    is(() = $js =~ /\btick\b\S*?\(/g, 1, "a subscript is evaluated once: $st") or diag $js;
+}
 
 done_testing();

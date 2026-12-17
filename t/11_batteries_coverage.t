@@ -383,7 +383,9 @@ subtest 'Cache MemoryStore, FileStore, and RedisStore' => sub {
     eval { $rs->command('ERRTEST') };
     like($@, qr/Redis error: ERR bad/, 'RedisStore RESP error dies');
     is($rs->command('RAWTEST'), 'weird', 'RedisStore RESP unknown prefix fallback');
-    is($rs->command('EOFTEST'), undef, 'RedisStore RESP EOF returns undef');
+    # (not undef: the session revocation check would read it as "not revoked")
+    is(eval { $rs->command('EOFTEST'); 1 }, undef, 'RedisStore RESP EOF is an error');
+    like($@, qr/no reply/, 'RedisStore RESP EOF says so');
     # Close out remaining accept loop iterations cleanly
     for (1 .. 4) {
         my $c = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp', Timeout => 1);

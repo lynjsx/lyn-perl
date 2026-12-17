@@ -2,12 +2,13 @@
  "params": "{php,global}",
  "helpers": {
   "isHash": "function isHash(t){if(null===t||\"object\"!=typeof t||Array.isArray(t))return!1;const e=Object.getPrototypeOf(t);return null===e||null===Object.getPrototypeOf(e)}",
+  "zStore": "function zStore(){const t=global.__lynZ;return t&&Object.getPrototypeOf(t)===Object.prototype?t:global.__lynZ={}}",
   "refOf": "function refOf(n){return null===n||\"object\"!=typeof n&&\"function\"!=typeof n?null:php.raw(n)}",
   "toStr": "function toStr(t){return\"string\"==typeof t?t:null==t?\"\":\"boolean\"==typeof t?t?\"1\":\"0\":\"number\"==typeof t?php.strval(t):String(t)}",
   "numPrefix": "function numPrefix(n){return/^\\s*([+-]?)\\s*(inf(?:inity)?|nan|(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?)/i.exec(n)}",
   "toNum": "function toNum(r){if(\"number\"==typeof r)return r;if(null==r||!1===r)return 0;if(!0===r)return 1;if(\"string\"==typeof r){const e=numPrefix(r);if(!e)return 0;const n=e[2].toLowerCase(),t=\"i\"===n[0]?1/0:\"n\"===n[0]?NaN:Number(e[2]);return\"-\"===e[1]?-t:t}return Array.isArray(r)?r.length:isHash(r)?Object.keys(r).length:NaN}",
   "strCmp": "function strCmp(t,n){if(t===n)return 0;const r=Array.from(t),e=Array.from(n),o=Math.min(r.length,e.length);for(let t=0;t<o;t++)if(r[t]!==e[t])return r[t].codePointAt(0)<e[t].codePointAt(0)?-1:1;return r.length<e.length?-1:r.length>e.length?1:0}",
-  "looksNum": "function looksNum(e){return\"number\"==typeof e&&Number.isFinite(e)||\"string\"==typeof e&&/^\\s*-?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?\\s*$/.test(e)}"
+  "looksNum": "function looksNum(e){return\"number\"==typeof e&&Number.isFinite(e)||\"string\"==typeof e&&/^\\s*-?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][-+]?\\d+)?\\s*$/.test(e)}"
  },
  "functions": {
   "truthy": "truthy:l=>!1!==l&&null!=l&&\"\"!==l&&0!==l&&\"0\"!==l",
@@ -59,13 +60,14 @@
   "sum": "sum(r,t){if(!Array.isArray(r))return 0;let e=0;for(let u=0;u<r.length;u++)e+=toNum(t?t(r[u],u):r[u]);return e}",
   "range": "range(r,e){const n=[];for(let o=r;o<=e;o++)n.push(o);return n}",
   "z_index": "z_index:(o,t)=>(({base:0,dropdown:1e3,sticky:1100,overlay:1200,modal:1300,popover:1400,toast:1500,tooltip:1600}[toStr(o||\"base\")]??0)+toNum(t))",
-  "z_index_next": "z_index_next(l){const n=global.__lynZ||(global.__lynZ={}),o=toStr(l||\"modal\"),_=(void 0!==n[o]?n[o]:pl.z_index(o,0))+1;return n[o]=_,_}",
-  "z_index_release": "z_index_release(l,a){const n=global.__lynZ||(global.__lynZ={}),_=toStr(l||\"modal\");return n[_]===a&&(n[_]=Math.max(pl.z_index(_,0),a-1)),null}",
+  "z_index_next": "z_index_next(o){const t=zStore(),e=toStr(o||\"modal\"),n=(void 0!==t[e]?t[e]:pl.z_index(e,0))+1;return t[e]=n,n}",
+  "z_index_release": "z_index_release(e,r){const t=zStore(),a=toStr(e||\"modal\");return t[a]===r&&(t[a]=Math.max(pl.z_index(a,0),r-1)),null}",
   "is_allowed": "is_allowed(t){const e=toStr(t).split(/[|,]+/).map(t=>t.trim().toLowerCase()).filter(Boolean);if(0===e.length)return!1;let r=Array.isArray(global.__lyn_permissions)?global.__lyn_permissions:null;if(!r&&\"undefined\"!=typeof document&&document&&document.querySelector){const t=document.querySelector('meta[name=\"lyn-permissions\"]');if(t)try{const e=JSON.parse(t.getAttribute(\"content\")||\"[]\");Array.isArray(e)&&(r=e)}catch(t){}}if(!r||0===r.length)return!1;for(const t of e)for(const e of r){const r=toStr(e).trim().toLowerCase();if(r){if(\"*\"===r||r===t)return!0;if((r.endsWith(\".*\")||r.endsWith(\":*\"))&&t.startsWith(r.slice(0,-1)))return!0}}return!1}",
   "isAllowed": "isAllowed:l=>pl.is_allowed(l)"
  },
  "needs": {
   "isHash": [],
+  "zStore": [],
   "refOf": [],
   "toStr": [],
   "numPrefix": [],
@@ -229,10 +231,12 @@
   ],
   "z_index_next": [
    "z_index",
+   "zStore",
    "toStr"
   ],
   "z_index_release": [
    "z_index",
+   "zStore",
    "toStr"
   ],
   "is_allowed": [

@@ -41,7 +41,7 @@ sub logout($req) {
 Lyn::Auth->revoke_user_sessions($user->{id});
 ```
 
-Revocations are kept in `Lyn::Cache` until the token would have expired. When several processes serve the app, configure a shared store (`Lyn::Cache->use_store(Lyn::Cache::FileStore->new(...))` or Redis). Issue a fresh token at login and whenever the user's role changes.
+Revocations are kept in `Lyn::Cache` until the token would have expired (`revoke_user_sessions`: for 400 days), and `Lyn::Cache->flush` doesn't remove them. When several processes serve the app, configure a shared store (`Lyn::Cache->use_store(Lyn::Cache::FileStore->new(...))` or Redis). Issue a fresh token at login and whenever the user's role changes.
 
 Attach `Lyn::Auth->session_middleware` to hydrate `$req->user` automatically on every request, and issue the cookie with `session_cookie`. It sets `HttpOnly`, `SameSite=Lax` and `Path=/`, and adds `Secure` in production:
 
@@ -51,6 +51,8 @@ $app->use(Lyn::Auth->session_middleware(cookie_name => 'lyn_session'));
 my $res = Lyn::Http::Response->redirect('/dashboard');
 $res->set_header('Set-Cookie', Lyn::Auth->session_cookie($token, max_age => 86_400));
 ```
+
+A response can set several cookies: `$res->add_cookie($cookie)` adds one, and `set_header('Set-Cookie', ...)` replaces only a cookie of the same name.
 
 ## Declarative `auth()` & `rate_limit()` Guards
 
@@ -63,6 +65,21 @@ sub delete_user($id) {
     return User->destroy($id);
 }
 ```
+
+Annotations must stand directly above their `sub`, with only other annotations and comments between. One the compiler can't read is a compile error, because ignoring it would leave the function open: an annotation above something else than a `sub`, one written inside a `sub`, a second `auth(...)` on the same `sub`, arguments that aren't written out (`auth(ADMIN)`, `permission($key)`) or are too many, `rate_limit` with anything but plain numbers, a guard on a `_private` sub (which nobody outside can call), or a comment such as `# @[Auth('admin')]`.
+
+**What a guard covers.** Guards check calls from outside: page requests, endpoints, server function calls (each one in a batch) and the Admin Console. A guarded function that your own code calls, for example a page while it renders, runs without the check: guard the page too, or call `Lyn::Auth->can('admin')`.
+
+| Above a ... | `auth()`, `permission()` | `rate_limit()` |
+|---|---|---|
+| page or layout | the request is refused | 429 (one count per page or layout) |
+| `not_found` page or its layout | the plain 404 page instead | 429 |
+| component inside a page | the component is left out | compile error |
+| endpoint, server function, admin function | refused | 429 |
+
+Two layouts (or pages) whose components have the same name are a compile error if one of them has a guard, because only one of the two is used. A login or permissions granted with `Lyn::Permissions->grant` during a request end with it.
+
+A function with a guard always runs on the server. One with a `rate_limit` can't be called in reactive markup; use `call()`, or call it in a handler.
 
 ### The signed-in user: `Auth->user`
 

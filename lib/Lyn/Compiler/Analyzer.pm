@@ -16,6 +16,14 @@ my %SERVER_ONLY_TOKENS = map { $_ => 1 } qw(
     env dispatch_job job_progress emit_event live_notify
 );
 
+my %BAD_ARGS = (
+    route      => "route takes a path and methods: route('/api/items', methods => ['POST'])",
+    auth       => "auth takes nothing, or one ability written as a string: auth('admin')",
+    permission => "permission(...) takes one key written as a string, then options: permission('tasks.edit', label => 'Edit')",
+    rate_limit => 'rate_limit takes numbers: rate_limit(max => 20, per => 60)',
+    admin      => "admin(...): the guard is called ability and is written as a string: admin(ability => 'ops')",
+);
+
 sub new ($class, $source, %opts) {
     return bless {
         raw  => $source // '',
@@ -37,6 +45,17 @@ sub analyze ($self) {
     my $pos = 0;
     my $len = length($src);
 
+    # An annotation that can't be read, or that no sub follows, is an error: dropping `auth('admin')` would publish
+    # what it protects without a word.
+    my $fail = sub ($msg, $at = $pos) {
+        die Lyn::CompileError->new($msg, file => $self->{file}, line => 1 + (() = substr($src, 0, $at) =~ /\n/g), col => 1);
+    };
+    my $need_sub = sub () {
+        my ($kw) = (defined $pending_auth ? 'auth' : (), @pending_perms ? 'permission' : (), defined $pending_route ? 'route' : (),
+            defined $pending_rate ? 'rate_limit' : (), defined $pending_admin ? 'admin' : ());
+        $fail->("$kw(...) must stand directly above the sub it is for, with only other annotations and comments between") if $kw;
+    };
+
     while ($pos < $len) {
         # Skip whitespace and capture doc comments / `# @[Admin(...)]` / `# @[Permission(...)]`
         if (substr($src, $pos) =~ /\A([ \t\r\n]+)/) {
@@ -52,10 +71,15 @@ sub analyze ($self) {
             my $cmt = $1;
             $pos += length($cmt);
             if ($cmt =~ /\A#\s*\@\[Permission\((.*)\)\]\s*\z/i) {
-                my $p = _parse_annotation('permission', "permission($1);");
-                push @pending_perms, $p if defined $p;
+                my $p = _parse_annotation('permission', "permission($1);") // $fail->($BAD_ARGS{permission}, $pos - length($cmt));
+                push @pending_perms, $p;
             } elsif ($cmt =~ /\A#\s*\@\[Admin\((.*)\)\]\s*\z/i) {
-                $pending_admin = _parse_annotation('admin', "admin($1);");
+                $pending_admin = _parse_annotation('admin', "admin($1);") // $fail->($BAD_ARGS{admin}, $pos - length($cmt));
+            } elsif ($cmt =~ /\A#\s*\@\[(auth|permission|admin|route|rate_?limit)\b/i) {
+                my $kw = lc($1) =~ s/ratelimit/rate_limit/r;
+                $fail->("This comment is not read as an annotation; write $kw(...); above the sub", $pos - length($cmt));
+            } elsif ($cmt =~ /\A#\s*\@\s*\[\s*([A-Za-z_]+)\s*\(/) {
+                $fail->("Unknown annotation \@[$1(...)]: there are \@[Permission(...)] and \@[Admin(...)]", $pos - length($cmt));
             } elsif (!defined($pending_doc)) {
                 my $txt = $cmt;
                 $txt =~ s/\A#+\s*//;
@@ -68,11 +92,20 @@ sub analyze ($self) {
         my $line = 1 + (() = substr($src, 0, $pos) =~ /\n/g);
         my $rest = substr($src, $pos);
 
+        # POD: not part of the next statement, which may be an annotation
+        if ($rest =~ /\A=[A-Za-z]/ && ($pos == 0 || substr($src, $pos - 1, 1) eq "\n")) {
+            $pos = $rest =~ /^=cut\b[^\n]*(?:\n|\z)/m ? $pos + $+[0] : $len;
+            next;
+        }
+
         # Top-level annotations right above `sub`: route(...); auth(...); rate_limit(...); admin(...); permission(...);
-        if ($rest =~ /\A(route|auth|rate_limit|admin|permission)\s*\(/) {
+        if ($rest =~ /\A(route|auth|rate_limit|admin|permission)\b(?!\s*=)/) {
             my $kw = $1;
             my ($stmt, $end_pos) = _read_statement($src, $pos);
+            $fail->("Write $kw(...); with parentheses and nothing after them") unless $stmt =~ /\A\w+\s*\(.*\)\s*;?\s*\z/s;
             my $ann = _parse_annotation($kw, $stmt);
+            $fail->("A sub takes one auth(...): use permission(...) for further conditions") if $kw eq 'auth' && defined $pending_auth;
+            $fail->($BAD_ARGS{$kw}) unless defined $ann;
             if ($kw eq 'route')           { $pending_route = $ann; }
             elsif ($kw eq 'auth')         { $pending_auth  = $ann; }
             elsif ($kw eq 'rate_limit')   { $pending_rate  = $ann; }
@@ -138,6 +171,7 @@ sub analyze ($self) {
         }
 
         # Other top-level statement (`use ...;`, `our ...;`, etc.)
+        $need_sub->();
         ($pending_route, $pending_auth, $pending_rate, $pending_admin, $pending_doc) = (undef, undef, undef, undef, undef);
         @pending_perms = ();
         my ($stmt, $end_pos) = _read_statement($src, $pos);
@@ -145,15 +179,38 @@ sub analyze ($self) {
         $pos = $end_pos > $pos ? $end_pos : $pos + 1;
     }
 
+    $need_sub->();
+
     my %fn_by_name = map { $_->{name} => $_ } @functions;
     for my $fn (@functions) {
         $fn->{can_run_in_browser} = (
             !defined($fn->{route})
             && !defined($fn->{auth})
             && !defined($fn->{admin})
+            && !defined($fn->{rate_limit})
             && !@{ $fn->{permissions} // [] }
             && _pure_browser_fn($fn->{body})
         ) ? 1 : 0;
+    }
+
+    # A `_name` sub can't be called from outside, so a guard on it would never run
+    for my $fn (grep { $_->{name} =~ /\A_/ && !defined($_->{route}) && !defined($_->{admin}) } @functions) {
+        my ($kw) = (defined $fn->{auth} ? 'auth' : (), @{ $fn->{permissions} } ? 'permission' : (), defined $fn->{rate_limit} ? 'rate_limit' : ()) or next;
+        die Lyn::CompileError->new("$kw(...) never runs on $fn->{name}: only your own code can call it, and guards check calls from outside",
+            file => $self->{file}, line => $fn->{line}, col => 1);
+    }
+
+    # `auth('admin');` as a statement inside a sub guards nothing (Lyn::Runtime::Helpers dies when it runs)
+    for my $sub (@functions, @components) {
+        my @at;
+        my $stmts = _split_top_statements($sub->{body}, \@at);
+        for my $i (0 .. $#$stmts) {
+            my ($kw) = $stmts->[$i] =~ /\A(route|auth|rate_limit|permission|admin)\s*\(/ or next;
+            next if $fn_by_name{$kw};
+            my $before = substr($sub->{body}, 0, $at[$i]);
+            die Lyn::CompileError->new("$kw(...) has no effect inside $sub->{name}: move it directly above the sub",
+                file => $self->{file}, line => $sub->{body_line} + (() = $before =~ /\n/g), col => 1);
+        }
     }
 
     # Prop-derived locals are only browser-computable when they call no server-side function
@@ -276,7 +333,9 @@ sub _analyze_component ($self, %args) {
         if ($s =~ /\APage->(title|head|redirect)\s*\((.*)\)\s*;?\z/s) {
             my ($kind, $expr) = ($1, $2);
             if (_reads_any_var($expr, \%reactive) || $expr =~ /\bPage->path\b/) {
-                push @page_bindings, { kind => $kind, expr_code => $expr };
+                my $external;
+                ($expr, $external) = _redirect_args($expr) if $kind eq 'redirect';
+                push @page_bindings, { kind => $kind, expr_code => $expr, external_code => $external };
             }
             next;
         }
@@ -429,6 +488,12 @@ sub _parse_call_spec ($lhs, $args_raw, $file, $line) {
     };
 }
 
+# A string written out in the annotation: it is read without running the file, so a constant or a variable would
+# be taken for its own name
+sub _quoted ($s) { return defined($s) && $s =~ /\A\s*(?:'(?:[^'\\\$]|\\.)*'|"(?:[^"\\\$\@]|\\.)*")\s*\z/s ? _unquote($s) : undef }
+
+# The parsed annotation, or undef when its arguments can't be read as written ($BAD_ARGS): leaving one out could
+# make the guard weaker than it looks
 sub _parse_annotation ($kw, $stmt) {
     my ($inner) = $stmt =~ /\A\w+\s*\((.*)\)\s*;?\z/s;
     $inner //= '';
@@ -438,7 +503,8 @@ sub _parse_annotation ($kw, $stmt) {
         my $path = _unquote($parts[0] // '/');
         my @methods = ('GET');
         for (my $i = 1; $i < @parts; $i++) {
-            if ($parts[$i] =~ /\Amethods?\s*=>\s*(.+)\z/s) {
+            return undef unless $parts[$i] =~ /\A['"]?methods?['"]?\s*=>/;
+            if ($parts[$i] =~ /\A['"]?methods?['"]?\s*=>\s*(.+)\z/s) {
                 my $v = $1;
                 if ($v =~ /\A\[(.*)\]\z/s) {
                     @methods = map { uc(_unquote($_)) } _split_args($1);
@@ -450,15 +516,19 @@ sub _parse_annotation ($kw, $stmt) {
         return { path => $path, methods => \@methods };
     }
     if ($kw eq 'auth') {
-        my $ability = @parts ? _unquote($parts[0]) : undef;
-        return { ability => $ability };
+        return { ability => undef } unless @parts;
+        my $ability = @parts == 1 ? _quoted($parts[0]) : undef;
+        return defined($ability) && $ability =~ /\S/ ? { ability => $ability } : undef;
     }
     if ($kw eq 'rate_limit') {
         my ($max, $per) = (60, 60);
         for my $p (@parts) {
-            $max = int($1) if $p =~ /\Amax\s*=>\s*(\d+)/;
-            $per = int($1) if $p =~ /\A(?:per|decay_seconds)\s*=>\s*(\d+)/;
+            # Anything else would quietly mean the default limit
+            if    ($p =~ /\A['"]?max['"]?\s*=>\s*(\d[\d_]*)\s*\z/)                   { $max = $1 =~ tr/_//dr }
+            elsif ($p =~ /\A['"]?(?:per|decay_seconds)['"]?\s*=>\s*(\d[\d_]*)\s*\z/) { $per = $1 =~ tr/_//dr }
+            else                                                                      { return undef }
         }
+        ($max, $per) = (int($max), int($per));
         return { max => $max, per => $per };
     }
     if ($kw eq 'admin') {
@@ -472,6 +542,10 @@ sub _parse_annotation ($kw, $stmt) {
                 $opts{$1} = _parse_perl_literal($parts[++$i]);
             }
         }
+        # `ability` guards the item: written as a string, and under that name
+        return undef if grep { $_ ne 'ability' && /\A(?:abil|auth|perm|role|guard|can)/i } keys %opts;
+        my ($ability) = map { /\A['"]?ability['"]?\s*(?:=>|:)\s*(.+)\z/s ? $1 : () } @parts;
+        return undef if exists($opts{ability}) && !(defined($ability) && (_quoted($ability) // '') =~ /\S/);
         return \%opts;
     }
     if ($kw eq 'permission') {
@@ -488,7 +562,7 @@ sub _parse_annotation ($kw, $stmt) {
         my $first = $parts[0];
         my $start = 0;
         if ($first !~ /\A['"]?[A-Za-z_][A-Za-z0-9_]*['"]?\s*(?:=>|:)/) {
-            $opts{key} = _unquote($first);
+            $opts{key} = _quoted($first) // return undef;
             $start = 1;
         }
         for (my $i = $start; $i < @parts; $i++) {
@@ -499,6 +573,14 @@ sub _parse_annotation ($kw, $stmt) {
             } elsif ($i + 1 < @parts && $parts[$i] =~ /\A['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?\z/) {
                 $opts{$1} = _parse_perl_literal($parts[++$i]);
             }
+        }
+        return undef if grep { /\A(?:abil|auth|perm|role|guard|can)/i } keys %opts;    # another condition: not checked
+        return undef if ($opts{enforce} // '') !~ /\A[01]\z/ || ref $opts{key};
+        # ("extra" arguments, such as a second key, would not be checked)
+        for (my $i = $start; $i < @parts; $i++) {
+            if    ($parts[$i] =~ /\A['"]?[A-Za-z_]\w*['"]?\s*(?:=>|:)/)                  { next }
+            elsif ($i + 1 < @parts && $parts[$i] =~ /\A['"]?[A-Za-z_]\w*['"]?\z/)         { $i++ }
+            else                                                                         { return undef }
         }
         $opts{key} =~ s/^\s+|\s+$//g if defined $opts{key};
         return undef unless defined($opts{key}) && length($opts{key});
@@ -702,6 +784,13 @@ sub _split_top_statements ($body, $positions = undef) {
         $pos = $end > $pos ? $end : $pos + 1;
     }
     return \@stmts;
+}
+
+# The URL of `Page->redirect($url, 302, allow_external => ...)` and the value of allow_external (undef without it)
+sub _redirect_args ($args) {
+    my ($url, @rest) = _split_args($args);
+    my ($external) = map { /\A\s*(?:allow_external|'allow_external'|"allow_external")\s*(?:=>|,)\s*(.+)\z/s ? $1 : () } @rest;
+    return ($url // '', $external);
 }
 
 sub _split_args ($raw) {

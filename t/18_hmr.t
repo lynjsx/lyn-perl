@@ -670,7 +670,7 @@ function parseMiniHtml(html) {
   const sandbox = {
     console,
     document: doc,
-    Node: { TEXT_NODE: 3, ELEMENT_NODE: 1, COMMENT_NODE: 8 },
+    Node: Object.assign(class Node {}, { TEXT_NODE: 3, ELEMENT_NODE: 1, COMMENT_NODE: 8 }),
     NodeFilter: { SHOW_COMMENT: 128 },
     location: { href: baseUrl + '/', origin: baseUrl, assign() {}, replace() {}, reload() { throw new Error('Unexpected full reload!'); } },
     history: { state: {}, pushState() {}, replaceState() {} },

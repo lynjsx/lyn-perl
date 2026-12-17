@@ -89,14 +89,14 @@ sub _cmd_new ($class, @argv) {
         File::Spec->catdir($root, 'public'),
     );
 
-    _write(File::Spec->catfile($root, 'lyn.json'), encode_json({
+    _write_new(File::Spec->catfile($root, 'lyn.json'), encode_json({
         title      => 'My Lyn Perl App',
         navigation => 'spa',
         dev        => JSON::PP::true,
         studio     => JSON::PP::true,
     }) . "\n");
 
-    _write(File::Spec->catfile($root, 'app.psgi'), <<'PSGI');
+    _write_new(File::Spec->catfile($root, 'app.psgi'), <<'PSGI');
 use v5.34;
 use strict;
 use warnings;
@@ -106,7 +106,7 @@ use Lyn::Http::App;
 Lyn::Http::App->from_dir($RealBin)->to_psgi;
 PSGI
 
-    _write(File::Spec->catfile($root, 'public', 'style.css'), <<'CSS');
+    _write_new(File::Spec->catfile($root, 'public', 'style.css'), <<'CSS');
 body { font-family: system-ui, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
 main { max-width: 720px; margin: 48px auto; padding: 0 20px; }
 .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 20px; }
@@ -114,7 +114,7 @@ button { background: #6366f1; color: #fff; border: 0; border-radius: 6px; paddin
 a { color: #93c5fd; }
 CSS
 
-    _write(File::Spec->catfile($root, 'ui', 'pages', 'layout.lynp'), <<'LAYOUT');
+    _write_new(File::Spec->catfile($root, 'ui', 'pages', 'layout.lynp'), <<'LAYOUT');
 sub Layout($children = '') {
     return (
         <html lang="en">
@@ -132,7 +132,7 @@ sub Layout($children = '') {
 }
 LAYOUT
 
-    _write(File::Spec->catfile($root, 'ui', 'pages', 'index.lynp'), <<'INDEX');
+    _write_new(File::Spec->catfile($root, 'ui', 'pages', 'index.lynp'), <<'INDEX');
 sub double_on_server($n) {
     return $n * 2;
 }
@@ -169,11 +169,12 @@ sub _cmd_serve ($class, @argv) {
         elsif ($a eq '--split' || $a eq '--only') { $split = shift @argv; }
         else                                 { $dir   = $a; }
     }
-    my $app = Lyn::Http::App->from_dir($dir);
+    # Before the app is built: an `api` node reads its role to require signed calls (and a secret in production)
     if (defined $split) {
         $ENV{LYN_SPLIT_ROLE} = $split;
         print "Lyn Perl split service role: $split\n";
     }
+    my $app = Lyn::Http::App->from_dir($dir);
     my $srv = Lyn::Http::DevServer->new(
         app  => $app,
         host => $host // $app->config->host,
@@ -226,7 +227,10 @@ sub _cmd_check ($class, @argv) {
         print encode_json($res) . "\n";
     } elsif ($format eq 'github') {
         for my $d (@{ $res->{diagnostics} }) {
-            print "::error file=$d->{file},line=$d->{line},col=$d->{col}::$d->{message}\n";
+            # A file name or message must not start a workflow command of its own
+            my ($file, $msg) = map { s/([%\r\n])/sprintf '%%%02X', ord $1/ger } $d->{file}, $d->{message};
+            $file =~ s/([:,])/sprintf '%%%02X', ord $1/ge;
+            print "::error file=$file,line=$d->{line},col=$d->{col}::$msg\n";
         }
     } else {
         if ($res->{ok}) {
@@ -432,6 +436,15 @@ sub _cmd_ui_install ($class, @argv) {
     print "Installed UI component: $path\n";
     print "Review installed code before running it: bundles from others execute in your app.\n";
     return 0;
+}
+
+# For `lynp new`: never over a file that is there already
+sub _write_new ($path, $content) {
+    if (-e $path || -l $path) {
+        print "Kept existing $path\n";
+        return;
+    }
+    _write($path, $content);
 }
 
 sub _write ($path, $content) {

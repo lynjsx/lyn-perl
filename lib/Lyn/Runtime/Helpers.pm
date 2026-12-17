@@ -34,7 +34,7 @@ our @EXPORT = qw(
     is_allowed isAllowed
     trim validate min max sum sort_by slice
     route auth rate_limit admin permission
-    _lyn_esc _lyn_attr _lyn_render_child _lyn_render_attr _lyn_bool _lyn_safe_url
+    _lyn_html _lyn_esc _lyn_attr _lyn_render_child _lyn_render_attr _lyn_bool _lyn_safe_url
 );
 
 sub Page ()        { 'Lyn::Runtime::Page' }
@@ -64,7 +64,21 @@ sub dispatch_job ($name, $p = {}, %opts)    { Lyn::Queue->dispatch($name, $p, %o
 sub job_progress ($id)                      { Lyn::Queue->progress($id) }
 sub emit_event ($name, $payload = {})       { Lyn::Events->emit($name, $payload) }
 
+# Trusted HTML as it is, except for the markers the browser finds islands, their elements and their text by:
+# sanitizers keep data-* attributes, so HTML somebody wrote could otherwise put a component or one of the page's
+# handlers where they like. No element holds only this HTML, so it can't be marked as html={...} content is
+# (data-pe-html). `&#45;` reads as `-` in text and in attribute values, but not in an attribute's name.
+# Markup of the page itself (a component's, a page's children) is a RawHtml already and keeps its markers.
 sub raw_html ($html = '') {
+    return $html if blessed($html) && $html->isa('Lyn::Runtime::RawHtml');
+    my $s = defined($html) ? "$html" : '';
+    $s =~ s/(data-pe)-/$1&#45;/gi;
+    $s =~ s{<(!(?:--)?(?=/?pe:)|/(?=/pe:))}{<$1 }g;
+    return Lyn::Runtime::RawHtml->new($s);
+}
+
+# Markup the compiler wrote
+sub _lyn_html ($html = '') {
     return Lyn::Runtime::RawHtml->new($html);
 }
 
@@ -94,7 +108,8 @@ sub navigate ($url, %opts) {
 sub trim ($s = '') {
     return '' unless defined $s;
     my $t = "$s";
-    $t =~ s/^\s+|\s+$//g;
+    $t =~ s/\A\s+//;
+    $t =~ s/\s+\z//;    # (as one `^\s+|\s+$` the time grows with the square of a run of spaces inside the text)
     return $t;
 }
 
@@ -136,7 +151,8 @@ sub slice ($arr, $offset = 0, $len = undef) {
     return [ @{$arr}[ $start .. $end - 1 ] ];
 }
 
-my $NUM_RE = qr/\A\s*-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*\z/;
+# (`\d+(?:\.\d*)?`, not `\d+\.?\d*`, which tries every way to split a long run of digits before it gives up)
+my $NUM_RE = qr/\A\s*-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?\s*\z/;
 
 # `sort_by($rows, $key, $dir)` returns a new arrayref of hashrefs ordered by `$key` ('asc' or 'desc'). Numbers compare
 # numerically, everything else as case-insensitive strings; the sort is stable. The browser runtime has the same helper
@@ -156,7 +172,7 @@ sub sort_by ($rows, $key = '', $dir = 'asc') {
 }
 
 my %KNOWN_RULE = map { $_ => 1 } qw(required nullable email int integer numeric bool boolean);
-my $NUM_VAL_RE  = qr/\A\s*-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*\z/;
+my $NUM_VAL_RE  = qr/\A\s*-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?\s*\z/;
 
 sub validate ($data, $rules) {
     my %errors;
@@ -194,7 +210,7 @@ sub validate ($data, $rules) {
                     $errors{$field} = "$field must be " . ($kind eq 'min' ? 'at least' : 'at most') . " $n characters";
                     last;
                 }
-            } elsif ($chk eq 'email' && "$val" !~ /\A[^@\s]+\@[^@\s]+\.[^@\s]+\z/) {
+            } elsif ($chk eq 'email' && !("$val" =~ /\A[^@\s]+\@([^@\s]+)\z/ && $1 =~ /.\../s)) {
                 $errors{$field} = "$field must be a valid email";
                 last;
             } elsif (($chk eq 'int' || $chk eq 'integer') && "$val" !~ /\A-?\d+\z/) {
@@ -230,12 +246,25 @@ sub validate ($data, $rules) {
     return \%clean;
 }
 
-# Annotation no-ops at runtime (parsed statically by Lyn::Compiler::Analyzer)
-sub route      (@) { return; }
-sub auth       (@) { return; }
-sub rate_limit (@) { return; }
-sub admin      (@) { return; }
-sub permission (@) { return; }
+# Whether the visitor passes the `auth(...)` of a component inside a page
+sub _lyn_authorized ($ability) {
+    my $ctx  = Lyn::Runtime::ComponentContext->current;
+    my $user = ($ctx ? $ctx->user : undef) // Lyn::Auth->user;
+    my $proj = $Lyn::Project::ACTIVE_PROJECT;
+    my $reg  = $proj ? $proj->server_registry : Lyn::Runtime::ServerRegistry->new;
+    return eval { $reg->authorize({ ability => $ability }, $user, $ctx ? $ctx->request : undef); 1 } ? 1 : 0;
+}
+
+# Lyn::Compiler::Analyzer reads the annotations above a sub and takes them out of the code. One that runs was
+# somewhere else (in a sub's body, say) and guards nothing: going on would serve what it was meant to protect.
+sub _misplaced ($kw) {
+    die "$kw(...) has no effect here: it must stand directly above the sub it is for, in a .lynp file\n";
+}
+sub route      (@) { _misplaced('route') }
+sub auth       (@) { _misplaced('auth') }
+sub rate_limit (@) { _misplaced('rate_limit') }
+sub admin      (@) { _misplaced('admin') }
+sub permission (@) { _misplaced('permission') }
 
 sub _lyn_bool ($v) {
     return 0 unless defined $v;
@@ -283,19 +312,38 @@ sub _lyn_safe_url ($val) {
     return $s;
 }
 
-# srcset is a list of "url [descriptor]" candidates: each URL gets the same scheme check
+# srcset is a list of "url [descriptor]" candidates: each URL gets the same scheme check. Split as browsers do: a URL
+# runs to the next space (a `data:` URL has commas of its own) unless it ends in a comma.
 sub _lyn_safe_srcset ($val) {
-    return join(', ', map {
-        my $c = $_;
-        $c =~ s/\A\s+|\s+\z//g;
-        my ($u, $d) = $c =~ /\A(\S+)(\s+.*)?\z/s;
-        defined($u) ? _lyn_safe_url($u) . ($d // '') : ();
-    } split(/,/, "$val"));
+    my ($s, @out) = ("$val");
+    while ($s =~ /\G[\s,]*([^\s,]\S*)/gc) {
+        my $url = $1;
+        my $d   = '';
+        # `a.png,b.png 2x`: browsers read one URL there, people mean two. Only a data: URL keeps its commas.
+        if ($url !~ /\Adata:/i && $url =~ /\A([^,]+),/) {
+            pos($s) = $-[0] + pos($s) - length($url) + length($1);
+            $url = $1;
+        } elsif ($url =~ s/,+\z//) {
+            # (no descriptor)
+        } elsif ($s =~ /\G\s+([^,\s][^,]*)/gc) {
+            $d = ' ' . trim($1);
+        }
+        push @out, _lyn_safe_url($url) . $d;
+    }
+    return join(', ', @out);
 }
 
 my %BOOL_ATTRS = map { $_ => 1 } qw(
     disabled checked selected readonly required multiple hidden open autofocus novalidate
 );
+
+# Puts a backslash before ; { } in a style map's property or value, and before a backslash that ends it: "red; position:
+# fixed" stays one (invalid) value and adds no declaration. A string or url(...) with an escaped `;` reads the same.
+# cssEscape in runtime/lyn.js writes the same text.
+sub _lyn_css_escape ($css) {
+    $css =~ s/(\\.?|[;{}])/length($1) == 2 ? $1 : "\\$1"/gse;
+    return $css;
+}
 
 sub _lyn_render_attr ($name, $val) {
     return '' if !defined($val) || $name eq 'html' || $name eq 'permission';
@@ -309,10 +357,11 @@ sub _lyn_render_attr ($name, $val) {
     if ($attr eq 'style' && ref($val) eq 'HASH') {
         my @css;
         for my $k (sort keys %$val) {
-            next unless defined $val->{$k};
+            my $v = $val->{$k};
+            next if !defined($v) || (ref($v) eq 'JSON::PP::Boolean' && !$v);
             my $prop = $k;
             $prop =~ s/([A-Z])/-\L$1/g;
-            push @css, "$prop: $val->{$k}";
+            push @css, _lyn_css_escape($prop) . ': ' . _lyn_css_escape("$v");
         }
         return @css ? ' style="' . _lyn_attr(join('; ', @css)) . '"' : '';
     }

@@ -170,21 +170,24 @@ __lyn.extend('hmr', ({ global, php, lyn, hydrateAll, whenReady, modules }) => {
     }
     hideOverlay();
 
-    // Each island's current state, by component and position on the page
+    // Each island's current state, by component and position on the page. Island markers inside html={...}
+    // content aren't islands (lyn.js doesn't hydrate them), so they don't count on either side.
+    const inHtml = (el) => !!el.parentElement && el.parentElement.closest('[data-pe-html]') !== null;
     const saved = Object.create(null);
-    for (const el of Array.from(document.querySelectorAll('[data-pe-id]'))) {
+    for (const el of Array.from(document.querySelectorAll('[data-pe-id]')).filter((el) => !inHtml(el))) {
       const comp = el.getAttribute('data-pe-comp');
       (saved[comp] = saved[comp] || []).push(plain(el.__peState));
     }
     const restored = [];
     const seen = Object.create(null);
-    for (const el of Array.from(next.querySelectorAll('[data-pe-id]'))) {
+    for (const el of Array.from(next.querySelectorAll('[data-pe-id]')).filter((el) => !inHtml(el))) {
       const comp = el.getAttribute('data-pe-comp');
       const index = seen[comp] = (seen[comp] || 0) + 1;
       const old = saved[comp] && saved[comp][index - 1];
       if (!old) continue; // a new island, or one whose state can't be kept
       // Every island has its state script, as Lyn\Runtime\ComponentContext writes it
       const script = next.querySelector('script[type="application/json"][data-pe-state="' + el.getAttribute('data-pe-id') + '"]');
+      if (!script) continue;
       const data = php.parseJson(script.textContent);
       let changed = false;
       for (const key of Object.keys(data.state)) {

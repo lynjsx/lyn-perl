@@ -10,6 +10,12 @@
     const p = Object.getPrototypeOf(v);
     return p === null || Object.getPrototypeOf(p) === null;
   }
+  // The z-index store the page's bundles share. Only a plain object is one: an element with id="__lynZ" is
+  // window.__lynZ too, until something is assigned there
+  function zStore() {
+    const z = global.__lynZ;
+    return z && Object.getPrototypeOf(z) === Object.prototype ? z : (global.__lynZ = {});
+  }
   // A reference (an array, a hash, any other object or a function), unwrapped from state's proxy
   function refOf(v) {
     return v !== null && (typeof v === 'object' || typeof v === 'function') ? php.raw(v) : null;
@@ -56,7 +62,7 @@
     return x.length < y.length ? -1 : x.length > y.length ? 1 : 0;
   }
   function looksNum(v) {
-    return (typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && /^\s*-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*$/.test(v));
+    return (typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && /^\s*-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?\s*$/.test(v));
   }
 
   const pl = {
@@ -328,7 +334,7 @@
       return (base[toStr(layer || 'base')] ?? 0) + toNum(offset);
     },
     z_index_next(layer) {
-      const store = (global.__lynZ || (global.__lynZ = {}));
+      const store = zStore();
       const key = toStr(layer || 'modal');
       const cur = store[key] !== undefined ? store[key] : pl.z_index(key, 0);
       const next = cur + 1;
@@ -336,7 +342,7 @@
       return next;
     },
     z_index_release(layer, val) {
-      const store = (global.__lynZ || (global.__lynZ = {}));
+      const store = zStore();
       const key = toStr(layer || 'modal');
       if (store[key] === val) store[key] = Math.max(pl.z_index(key, 0), val - 1);
       return null;

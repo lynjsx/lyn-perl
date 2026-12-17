@@ -6,7 +6,9 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 
 use Scalar::Util qw(blessed reftype);
+use Lyn::Cache;
 use Lyn::Errors;
+use Lyn::Http::Request;
 require Lyn::Auth;
 
 use constant {
@@ -109,6 +111,13 @@ sub authorize_permissions ($self, $perms, $user) {
     return 1;
 }
 
+# The `ability` of an admin(...) annotation holds wherever the function can be called, not only in the console
+sub authorize_admin_item ($self, $admin, $user, $waived = undef) {
+    return 1 unless ref($admin) eq 'HASH' && defined($admin->{ability}) && !ref($admin->{ability}) && length($admin->{ability});
+    return 1 if Lyn::Auth->allows($admin->{ability}, $user) || ($waived && $waived->($admin->{ability}));
+    die Lyn::HttpError->new(defined($user) ? 'Forbidden' : 'Authentication required', status => defined($user) ? 403 : 401);
+}
+
 # Sliding-window limiter keyed by (name, client ip). Dies with 429 when the window is full.
 sub throttle ($self, $name, $rate, $ip = undef) {
     return 1 unless defined $rate;
@@ -116,7 +125,8 @@ sub throttle ($self, $name, $rate, $ip = undef) {
     my $per = $rate->{per} // 60;
     my $now = time();
     $self->_sweep($now);
-    my $key = "$name|" . ($ip // '');
+    my $who = Lyn::Http::Request::rate_key($ip);
+    my $key = "$name|$who";
     my $bucket = $self->{rate_counts}{$key};
     if (!$bucket) {
         # Under a key flood, refuse new buckets rather than growing without bound
@@ -129,6 +139,9 @@ sub throttle ($self, $name, $rate, $ip = undef) {
         die Lyn::RateLimitError->new("Rate limit exceeded for $name()", $per);
     }
     push @$bucket, $now;
+    # Several processes: each has the window above to itself, the shared store counts what they let through together
+    die Lyn::RateLimitError->new("Rate limit exceeded for $name()", $per)
+        if (Lyn::Cache->within_limit("rate:$key", $max, $per) // 1) == 0;
     return 1;
 }
 
@@ -151,6 +164,7 @@ sub invoke ($self, $name, $args = [], %ctx) {
 
     $self->authorize($fn->{auth}, $ctx{user}, $ctx{request});
     $self->authorize_permissions($fn->{permissions}, $ctx{user});
+    $self->authorize_admin_item($fn->{admin}, $ctx{user}, $ctx{admin_waived});
     $self->throttle("$name", $fn->{rate_limit}, $ctx{client_ip});
 
     die Lyn::HttpError->new('RPC args must be an array', status => 400)

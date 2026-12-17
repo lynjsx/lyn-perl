@@ -5,6 +5,16 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 
+# Text as one log line: an error message may hold what a visitor sent, and a line break or terminal escape in it
+# would forge log entries or drive the terminal of whoever reads them.
+sub log_line ($text) {
+    my $t = substr("$text", 0, 4000);
+    $t =~ s/[\r\n]+\z//;
+    $t =~ s/\r?\n/ | /g;
+    $t =~ s/([\x00-\x08\x0b-\x1f\x7f-\x9f\x{2028}\x{2029}])/sprintf('\\x{%x}', ord($1))/ge;
+    return $t;
+}
+
 package Lyn::Error {
     use overload '""' => sub ($self, @) { $self->{message} // 'Lyn Error' }, fallback => 1;
     sub new ($class, $message, %extra) {

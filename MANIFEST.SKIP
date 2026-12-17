@@ -1,0 +1,32 @@
+# What `make manifest` / `make dist` leave out of the CPAN archive: everything .gitignore names, and what is only
+# for developing this repository.
+
+# Build leftovers
+^blib/
+^Makefile(?:\.old)?$
+^MYMETA\.
+^pm_to_blib$
+^lyn-perl-[\d.]+(?:/|\.tar)
+~$
+\.(?:bak|old|orig|swp)$
+(?:^|/)cover_db/
+
+# Secrets and local data
+(?:^|/)\.env(?:\.(?!example$)|$)
+\.(?:pem|key|p12|sqlite3?|db)$
+\.sqlite-[a-z]+$
+(?:^|/)storage/
+(?:^|/)dev-secret$
+(?:^|/)\.lyn-cache/
+^tmp/
+
+# Development only
+^\.github/
+^\.git
+^node_modules/
+^package(?:-lock)?\.json$
+^feedback/
+^dist/
+^coverage/
+^MANIFEST\.SKIP$
+\.DS_Store$

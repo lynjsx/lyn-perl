@@ -17,11 +17,13 @@ use Lyn::Errors;
 use Lyn::Env;
 use Lyn::Studio;
 use Lyn::AdminPanel;
+use Lyn::Permissions;
 use Lyn::Service;
 use Lyn::Http::Request;
 use Lyn::Http::Response;
 use Lyn::Runtime::BrowserRuntime;
 use Lyn::Runtime::ComponentContext;
+use Lyn::Runtime::Helpers ();    # (the error pages escape with it)
 use Lyn::Runtime::Page;
 
 my %MIME = (
@@ -149,12 +151,47 @@ sub to_psgi ($self) {
     return sub ($env) {
         my $req = Lyn::Http::Request->from_psgi($env, max_body => $self->{config}->max_body_size);
         $req->{_lyn_psgi_secure} = 1 if lc($env->{'psgi.url_scheme'} // '') eq 'https';
+        # A login made while the app started is nobody's on the web
+        local $Lyn::Auth::CURRENT_USER;
+        local $Lyn::Auth::HAS_CURRENT_USER;
         my $res = $self->handle($req);
         return $res->to_psgi;
     };
 }
 
 sub handle ($self, $req) {
+    # Auth->login and ->logout hold for this request only: the next one in this process is another visitor's.
+    # Permissions are read again too, so a revocation made by another process counts.
+    local $Lyn::Auth::CURRENT_USER     = $Lyn::Auth::CURRENT_USER;
+    local $Lyn::Auth::HAS_CURRENT_USER = $Lyn::Auth::HAS_CURRENT_USER;
+    local $Lyn::Permissions::RESOLVER         = $Lyn::Permissions::RESOLVER;
+    local $Lyn::Permissions::GRANTED_OVERRIDE = $Lyn::Permissions::GRANTED_OVERRIDE;
+    local $Lyn::Runtime::Page::CURRENT;
+    Lyn::Auth->clear_cache;
+    $req->trust_proxies($self->{config}->trusted_proxies);
+    # A page or endpoint also answers with a "/" at its end. Middleware sees the path they are matched by, so that a
+    # check for `$req->path eq '/admin'` can't be passed with "/admin/".
+    chop $req->{path} while length($req->{path}) > 1 && substr($req->{path}, -1) eq '/';
+    my $res = $self->_respond($req);
+    $self->_apply_cache_headers($res, $req);
+    return $res;
+}
+
+# A response made for one visitor must not be stored by a shared cache (CDN, proxy) and served to the next. Pages
+# and endpoints that set Cache-Control themselves keep it.
+sub _apply_cache_headers ($self, $res, $req) {
+    return if defined $res->header('Cache-Control');
+    my $path = $req->path;
+    if ($path eq $self->{config}->rpc_path || $path =~ m{\A/_lyn/studio(?:/|\z)}) {
+        $res->set_header('Cache-Control', 'no-store');
+    } elsif (defined($req->header('cookie')) || defined($req->header('authorization')) || defined($req->user)
+             || $res->cookies) {
+        $res->set_header('Cache-Control', 'private, no-cache');
+    }
+    return;
+}
+
+sub _respond ($self, $req) {
     my $t0   = time();
     my $path = $req->path;
     my $cfg  = $self->{config};
@@ -326,6 +363,7 @@ sub _dispatch ($self, $req) {
             if (my $deny = $self->_page_guard($route, $req)) {
                 return $deny;
             }
+            $self->_throttle_page($route, $req);
             my $out = $self->{project}->render_page(
                 $route,
                 $params,
@@ -343,7 +381,9 @@ sub _dispatch ($self, $req) {
     }
 
     # 10. Custom `not_found.lynp` or default 404
-    if ($self->{project}->{not_found}) {
+    # (a guard on it, or on a layout around it, leaves the plain one)
+    if ($self->{project}->{not_found} && !defined($self->_page_guard($self->{project}->{not_found}, $req))) {
+        $self->_throttle_page($self->{project}->{not_found}, $req);
         my $out = $self->{project}->render_page(
             $self->{project}->{not_found},
             { path => $path },
@@ -381,8 +421,7 @@ sub _dev_tool_allowed ($self, $req) {
 # The peer half of that check, for requests that other sites may link to (a page of the app itself).
 sub _dev_peer_allowed ($self, $req) {
     return 1 if $self->{config}->studio_remote;
-    return 0 if defined($req->header('x-forwarded-for')) || defined($req->header('forwarded'))
-             || defined($req->header('x-real-ip'));
+    return 0 if $req->is_proxied;
     return 0 unless _is_local_host_header($req->header('host'));
     return _is_loopback($req->remote_addr);
 }
@@ -479,8 +518,27 @@ sub _page_guard ($self, $route, $req) {
     return undef;
 }
 
+# `rate_limit(...)` on the page and its layouts (apart from _page_guard, which live polls run too)
+sub _throttle_page ($self, $route, $req) {
+    for my $name (@{ $route->{layouts} // [] }, $route->{comp}) {
+        my $rate = ($self->{project}->components->{$name} // {})->{rate_limit} // next;
+        $self->{project}->server_registry->throttle("page:$name", $rate, $req->remote_addr);
+    }
+    return;
+}
+
 # ------------------------------------------------------------------------------------------------
 # Handlers
+
+# Whether the Admin Console would let this client use an item with the given ability: in development it needs no login
+# on the developer's own machine.
+sub _console_allows ($self, $ability, $req) {
+    my $admin = $self->{admin} or return 0;
+    return eval {
+        !defined($admin->_access_error($req, 1, $req->peer_addr))
+            && $admin->_can_user_access_item({ ability => $ability }, $admin->_active_admin_user($req));
+    } ? 1 : 0;
+}
 
 sub _handle_rpc ($self, $req) {
     my $payload = $req->json;
@@ -494,6 +552,7 @@ sub _handle_rpc ($self, $req) {
     );
 
     local $Lyn::Project::ACTIVE_PROJECT = $self->{project};
+    my $waived = sub ($ability) { $self->_console_allows($ability, $req) };
 
     if (ref($payload->{batch}) eq 'ARRAY') {
         my $max = $self->{config}->max_rpc_batch;
@@ -513,6 +572,7 @@ sub _handle_rpc ($self, $req) {
                         user      => $req->user,
                         request   => $req,
                         client_ip => $req->remote_addr,
+                        admin_waived => $waived,
                     );
                 });
             };
@@ -536,6 +596,7 @@ sub _handle_rpc ($self, $req) {
             user      => $req->user,
             request   => $req,
             client_ip => $req->remote_addr,
+            admin_waived => $waived,
         );
     });
 
@@ -554,7 +615,16 @@ sub _handle_live ($self, $req) {
     my @tokens = grep { length($_) } split /,/, ($req->query('grants') // '');
     return Lyn::Http::Response->json({ error => 'Too many grants' }, status => 400)
         if @tokens > $max;
-    my $granted = @tokens ? $hub->verify_grants(@tokens) : {};
+    # A page that stays open after a sign-out or a lost permission must not go on receiving
+    my %stale;
+    my $granted = @tokens ? $hub->verify_grants(\@tokens, user => $req->user, stale => \%stale, page_allowed => sub ($page) {
+        my $route = $self->{project}->page_route($page);
+        return $route && !defined($self->_page_guard($route, $req));
+    }) : {};
+    if (%stale) {    # (its other channels go on)
+        my @left = grep { !$stale{$_} || $hub->can_subscribe($_, user => $req->user, request => $req, granted => $granted) } @channels;
+        @channels = @left if @left;
+    }
 
     for my $ch (@channels) {
         unless ($hub->can_subscribe($ch, user => $req->user, request => $req, granted => $granted)) {
@@ -574,7 +644,7 @@ sub _handle_live ($self, $req) {
             status  => 200,
             headers => {
                 'Content-Type'  => 'text/event-stream; charset=utf-8',
-                'Cache-Control' => 'no-cache',
+                'Cache-Control' => 'private, no-cache',
             },
             body => $sse,
         );
@@ -585,7 +655,7 @@ sub _handle_live ($self, $req) {
     if ($inm eq $etag && $cursor >= $hub->cursor) {
         return Lyn::Http::Response->new(
             status  => 304,
-            headers => { 'ETag' => $etag, 'Cache-Control' => 'no-cache' },
+            headers => { 'ETag' => $etag, 'Cache-Control' => 'private, no-cache' },
             body    => '',
         );
     }
@@ -593,7 +663,7 @@ sub _handle_live ($self, $req) {
     my $events = $hub->since($cursor, \@channels);
     return Lyn::Http::Response->json(
         { cursor => $hub->cursor, events => $events },
-        headers => { 'ETag' => $etag, 'Cache-Control' => 'no-cache' },
+        headers => { 'ETag' => $etag, 'Cache-Control' => 'private, no-cache' },
     );
 }
 
@@ -607,6 +677,7 @@ sub _handle_endpoint ($self, $ep, $params, $req) {
     my $reg = $self->{project}->server_registry;
     $reg->authorize($ep->{auth}, $req->user, $req);
     $reg->authorize_permissions($ep->{permissions}, $req->user);
+    $reg->authorize_admin_item($ep->{admin}, $req->user, sub ($ability) { $self->_console_allows($ability, $req) });
     $reg->throttle("route:$ep->{name}", $ep->{rate_limit}, $req->remote_addr);
 
     my $ctx = Lyn::Runtime::ComponentContext->new(
@@ -724,9 +795,7 @@ sub _error_payload ($self, $err) {
     }
     my $msg = (blessed($err) && $err->can('message')) ? $err->message : "$err";
     return (500, { error => $msg }) if $self->{config}->dev;
-    my $log = $msg;
-    $log =~ s/\s+\z//;
-    warn "[lyn] internal error: $log\n";
+    warn '[lyn] internal error: ' . Lyn::Errors::log_line($msg) . "\n";
     return (500, { error => 'Internal server error' });
 }
 

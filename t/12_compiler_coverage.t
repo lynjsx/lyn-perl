@@ -75,7 +75,7 @@ sub manage_orders ($x) {
     return { x => $x, s => $s };
 }
 
-auth('editor', 'scope', 'full');
+auth('editor');
 permission('p.one', 'group', 'core');
 admin('label', 'Demo');
 sub other_fn () {
@@ -169,8 +169,8 @@ LYNP
 
     # Direct emitter fallback checks
     my $pe = Lyn::Compiler::PerlEmitter->new({ jsx_nodes => [] }, package => 'Lyn::Compiled::CovTest');
-    is($pe->_emit_static_jsx({ type => 'unknown' }), "raw_html('')", '_emit_static_jsx unknown fallback');
-    is($pe->_emit_interactive_jsx({ type => 'unknown' }, {}, {}, 0), "raw_html('')", '_emit_interactive_jsx unknown fallback');
+    is($pe->_emit_static_jsx({ type => 'unknown' }), "_lyn_html('')", '_emit_static_jsx unknown fallback');
+    is($pe->_emit_interactive_jsx({ type => 'unknown' }, {}, {}, 0), "_lyn_html('')", '_emit_interactive_jsx unknown fallback');
     my $frag_node = {
         type     => 'fragment',
         children => [ { type => 'expr', code => '$n' }, { type => 'element', tag => 'button', attrs => [ { name => 'onClick', kind => 'expr', value => 'sub {}' } ], children => [] } ],

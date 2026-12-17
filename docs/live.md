@@ -52,7 +52,7 @@ Channels are **deny-by-default**. `/_lyn/live` serves a channel only when one of
        return $user && Project->find($id) && Project->find($id)->{owner_id} == $user->{id};
    });
    ```
-2. **A signed grant** covers it. When a page renders `live('orders', …)`, the server signs exactly that channel list (with `LYN_APP_SECRET`) into the island state, and `live.js` sends it back on every poll. Anything a user could render, they can follow, and nothing else. You don't have to configure this.
+2. **A signed grant** covers it. When a page renders `live('orders', …)`, the server signs exactly that channel list (with `LYN_APP_SECRET`) into the island state, and `live.js` sends it back on every poll. Anything a user could render, they can follow, and nothing else. The grant counts for that user only, and while they may still open the page it came from: after a sign-out, or when they lose the page's `auth()` or `permission()`, polling answers 403. Checks made in the page's own code aren't repeated; use `authorize()` for those. You don't have to configure this. (Islands embedded in Mojolicious or Dancer2 get a grant that isn't tied to a user.)
 3. **It is public**, through `allow()`. Use this for channels anyone may read, including clients that poll `/_lyn/live` by hand:
    ```perl
    Lyn::Runtime::LiveHub->global->allow('news', 'status:*');

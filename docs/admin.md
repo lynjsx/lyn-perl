@@ -182,7 +182,7 @@ When properties are omitted on convention-discovered items:
 | `icon` | `string` | `''` | Built-in SVG icon key (defaults to panel type icon) |
 | `order` | `int` | `100` | Sort priority within its group tab (lower comes first) |
 | `group_order` | `int?` | `undef` | Optional sort priority for the group tab |
-| `ability` | `string?` | `undef` | Per-item `Lyn::Auth->can($ability)` gate (hides from schema + 403 on direct invoke) |
+| `ability` | `string?` | `undef` | Per-item `Lyn::Auth->can($ability)` gate, written as a string: hides the item, and refuses calls with 401/403, also to its endpoint or server function outside the console |
 | `fields` | `hashref` | `{}` | Per-parameter UI overrides keyed by Perl parameter name (without `$`) |
 | `columns` | `arrayref` | `[]` | Preferred table column order for `table`, or CSV template header columns for `import` |
 | `confirm` | `string?` | `undef` | Inline amber confirmation prompt required before executing |
@@ -295,7 +295,7 @@ Credentials are verified automatically in this priority order:
 
 ### Localhost Quick Admin Sign-In (Development Only)
 
-When running on localhost (`127.0.0.1` / `::1`) in development (`LYN_ENV` / `APP_ENV` not `'production'`), the login screen automatically displays a **Localhost Dev — Quick Admin Sign-In** selector listing accounts whose `role` is in `['admin', 'super', 'superadmin', 'super_admin', 'owner']` for one-click sign-in via `POST /_lyn/admin/api/dev-login`. Non-admin accounts are excluded and refused, and the endpoint is **strictly disabled in production**.
+When running on localhost (`127.0.0.1` / `::1`) in development (`LYN_ENV` / `APP_ENV` not `'production'`), the login screen automatically displays a **Localhost Dev — Quick Admin Sign-In** selector listing accounts whose `role` is in `['admin', 'super', 'superadmin', 'super_admin', 'owner']` for one-click sign-in via `POST /_lyn/admin/api/dev-login`. Non-admin accounts are excluded and refused, the page must be opened under a local name (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`), and the endpoint is **strictly disabled in production**.
 
 ### Production Configuration (Fail-Closed)
 
@@ -323,6 +323,13 @@ $app->admin(
 );
 ```
 
+### Who Gets In
+
+- With `ability`, whoever holds it. With `guard`, whoever it accepts. With `authenticate` and no `ability`, whoever it verifies.
+- With none of them, the `LYN_ADMIN_PASSWORD` account and **administrators** of the `users` table: accounts whose `role` is `admin`, `super`, `superadmin`, `super_admin` or `owner`, or that hold the `admin` ability. Other accounts get `403`, also with the right password.
+- A console session ends when its account is removed or its password changes (for the environment login: when `LYN_ADMIN_*` changes), and roles are read again on every request. Accounts from `authenticate` are yours to end, with `Lyn::Auth->revoke_user_sessions($id)`.
+- Sign-in attempts are limited to 10 a minute per client address (an IPv6 /64 counts as one) and 30 per 15 minutes per account, across processes when they share a `Lyn::Cache` store.
+
 Security guarantees enforced on every request:
 - Every `/_lyn/admin/api/*` call requires `X-Lyn-Admin: 1`, same-origin `Origin`/`Host`, and non-`cross-site` `Sec-Fetch-Site`.
 - Per-item `admin(ability => '...')` (or `auth('...')`) hides unauthorized items from `/_lyn/admin/api/schema` and refuses direct `/_lyn/admin/api/invoke` calls with HTTP `403`.
@@ -333,6 +340,10 @@ Security guarantees enforced on every request:
 ## 8. Granular RBAC — Permission Objects, Roles & User Groups
 
 Lyn Admin includes a built-in **Access Control** tab (`/_lyn/admin#rbac/roles`) where administrators create **Roles**, assign granular **Permission Objects** via categorized checkboxes (or wildcards like `*` and `tasks.*`), create **User Groups**, assign Roles to User Groups, manage group members, and inspect any user's effective permissions live.
+
+### Who May Change Access Control
+
+Administrators (see [Who Gets In](#who-gets-in)), the environment login, accounts verified by `authenticate` without an `ability`, and a `guard` that lets requests in without a user can change everything. Other console users need the **`admin.rbac`** permission, and can then only create, change, assign or delete roles and groups whose permissions they hold themselves. Without it the tab is hidden and the API answers `403`. A group can only be given roles that exist.
 
 ### 4 Ways Developers Define & Check Permission Objects
 

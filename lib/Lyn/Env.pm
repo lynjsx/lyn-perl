@@ -60,11 +60,12 @@ sub bool ($class, $key, $default = 0) {
 
 # Production detection shared by Config, Auth and Studio. An explicit LYN_ENV always wins; otherwise the
 # conventional PSGI / Mojolicious signals (PLACK_ENV=deployment|production, MOJO_MODE=production) count.
+# `prod` counts as production too: read as development it would turn on detailed errors and the dev tools.
 sub is_production ($class = __PACKAGE__) {
-    my $lyn = $ENV{LYN_ENV};
-    return lc($lyn) eq 'production' ? 1 : 0 if defined($lyn) && length($lyn);
-    my $app = $ENV{APP_ENV};
-    return lc($app) eq 'production' ? 1 : 0 if defined($app) && length($app);
+    for my $val (@ENV{qw(LYN_ENV APP_ENV)}) {
+        next unless defined($val) && length($val);
+        return $val =~ /\A\s*prod(?:uction)?\s*\z/i ? 1 : 0;
+    }
     my $plack = lc($ENV{PLACK_ENV} // '');
     return 1 if $plack eq 'deployment' || $plack eq 'production';
     return 1 if lc($ENV{MOJO_MODE} // '') eq 'production';

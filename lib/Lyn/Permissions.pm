@@ -24,8 +24,8 @@ use constant {
 };
 
 my %DEFINED;
-my $RESOLVER;
-my $GRANTED_OVERRIDE;
+our $RESOLVER;            # (`our`: Lyn::Http::App keeps what a request sets to that request)
+our $GRANTED_OVERRIDE;
 my %CACHE;
 my $TABLES_ENSURED = 0;
 
@@ -1371,7 +1371,9 @@ sub _user_cache_key ($user) {
     my $uid    = $user->{$id_col} // $user->{id} // $user->{sub};
     my $role   = $user->{role} // '';
     return undef unless CORE::defined($uid) && !ref($uid);
-    return "u:$uid|r:$role";
+    # What the user record grants itself is part of the key: two tokens of one account may carry different lists
+    my $own = ref($user->{permissions}) eq 'ARRAY' ? join("\0", map { $_ // '' } @{ $user->{permissions} }) : '';
+    return "u:$uid|r:$role|p:$own";
 }
 
 sub matches {
@@ -1412,7 +1414,8 @@ sub normalize_key {
     my $k = shift(@args);
     return '' unless CORE::defined($k) && !ref($k);
     my $s = lc("$k");
-    $s =~ s/^\s+|\s+$//g;
+    $s =~ s/\A\s+//;
+    $s =~ s/\s+\z//;
     return $s;
 }
 

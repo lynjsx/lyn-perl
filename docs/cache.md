@@ -19,10 +19,15 @@ my $posts = Lyn::Cache->remember('posts:latest', sub {
 # Atomic counter
 my $hits = Lyn::Cache->increment('hits:/pricing', 1, ttl => 3600);
 
+# Store only when the key is absent: true for exactly one caller (single-use tokens, locks)
+Lyn::Cache->add("used:$token_id", 1, ttl => 600) or die "Already used\n";
+
 # Invalidate
 Lyn::Cache->forget('stats:home');
 Lyn::Cache->flush;
 ```
+
+`flush` leaves entries stored with `keep => 1`, which Lyn uses for session revocations and the nonces of service calls: emptying the cache must not sign anybody in again. `increment` and `add` are atomic across the processes that share a FileStore or Redis. Expired entries of the memory and file stores are removed as new ones are written.
 
 ## Choosing a Cache Driver
 
@@ -52,5 +57,7 @@ Lyn::Cache->use_store(Lyn::Cache::RedisStore->new(
     prefix   => 'myapp:',
 ));
 ```
+
+A Redis that doesn't answer is an error (`die`), never "no such key".
 
 Run raw Redis commands directly with `$store->command('PING')` or `$store->command('PUBLISH', 'events', $json)`.

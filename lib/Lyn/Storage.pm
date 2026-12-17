@@ -53,7 +53,7 @@ sub _safe_path ($self, $key) {
     die 'Path escapes storage root' unless $full eq $r || index($full, "$r/") == 0;
     # Symlinks inside the root must not lead outside it: resolve the deepest existing ancestor
     my $probe = $full;
-    $probe = dirname($probe) while !-e $probe && $probe ne $r && length($probe) > length($r);
+    $probe = dirname($probe) while !-e $probe && !-l $probe && $probe ne $r && length($probe) > length($r);
     my ($real_probe, $real_root) = (Cwd::realpath($probe), Cwd::realpath($r));
     die 'Path escapes storage root'
         unless defined($real_probe) && defined($real_root)

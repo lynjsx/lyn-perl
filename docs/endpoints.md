@@ -89,3 +89,5 @@ $app->use(sub ($req, $next) {
     return $res;
 });
 ```
+
+`$req->path` has no slash at its end, also when the client sent one (`/reports/` is `/reports`). To protect a page or endpoint, prefer `auth()` or `permission()` above its `sub` to comparing paths in a middleware.

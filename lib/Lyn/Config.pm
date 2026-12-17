@@ -14,7 +14,7 @@ my @SCALAR_KEYS = qw(
     navigation dev studio studio_remote admin rpc_path live_path title port host
     max_body_size max_rpc_batch max_live_channels security_headers login_path
     service_secret require_service_signature
-    max_json_body trusted_origins hsts
+    max_json_body trusted_origins hsts trusted_proxies
 );
 
 sub new ($class, %opts) {
@@ -57,6 +57,8 @@ sub new ($class, %opts) {
         trusted_origins   => ref($opts{trusted_origins}) eq 'ARRAY' ? [ map { lc("$_") =~ s{/+\z}{}r } @{ $opts{trusted_origins} } ] : [],
         # Strict-Transport-Security: off unless enabled (1 = one year, or a full header value); sent only on HTTPS
         hsts              => $opts{hsts},
+        # Reverse proxies (addresses or CIDR ranges) whose X-Forwarded-For/-Proto headers are believed
+        trusted_proxies   => _proxy_ranges($opts{trusted_proxies}),
         login_path        => $opts{login_path},
         # Microservice RPC signing (`Lyn::Service`): verify signed calls; require them on `--split=api` nodes
         service_secret            => $service_secret,
@@ -64,6 +66,20 @@ sub new ($class, %opts) {
             ? ($opts{require_service_signature} ? 1 : 0)
             : ((defined($service_secret) && ($ENV{LYN_SPLIT_ROLE} // '') eq 'api') ? 1 : 0),
     }, $class;
+}
+
+# A typo must not silently leave the proxy untrusted, or trust more than was meant
+sub _proxy_ranges ($list) {
+    return [] unless defined $list;
+    die "Lyn::Config: trusted_proxies must be a list of addresses or CIDR ranges\n" unless ref($list) eq 'ARRAY';
+    require Lyn::Http::Request;
+    for my $range (@$list) {
+        my ($net, $len) = split m{/}, $range // '', 2;
+        my $bits = Lyn::Http::Request::_ip_bits($net);
+        die "Lyn::Config: invalid trusted_proxies entry '" . ($range // '') . "'\n"
+            unless defined($bits) && (!defined($len) || ($len =~ /\A\d{1,3}\z/ && $len <= length($bits)));
+    }
+    return [@$list];
 }
 
 sub load ($class, $dir = '.', %overrides) {
@@ -125,5 +141,6 @@ sub require_service_signature ($self) { $self->{require_service_signature} }
 sub max_json_body ($self)     { $self->{max_json_body} }
 sub trusted_origins ($self)   { $self->{trusted_origins} }
 sub hsts ($self)              { $self->{hsts} }
+sub trusted_proxies ($self)   { $self->{trusted_proxies} }
 
 1;

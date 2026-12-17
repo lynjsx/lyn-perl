@@ -15,6 +15,7 @@ Test names are the subtests of `t/22` (`t/23` where it says so). The most seriou
 | **H-13 Guards** | `auth('admin');` written inside a `sub`, or after POD or a heredoc, did nothing and left the page or function public. So did a second `auth()`, one with code after it, one with no `sub` below it, and `# @[Auth(...)]` or a misspelled `# @[...]` comment. `rate_limit` with unreadable numbers meant the default limit. `auth('')` meant "signed in", `permission('a', 'b')` checked one key, and `admin(abilty => ...)` none. | Compile errors; POD is skipped; an annotation that runs dies (`Compiler/Analyzer.pm`, `Runtime/Helpers.pm`). | "a guard inside a sub, after POD...", "a guard that would be dropped...", "a guard that would be weaker than it looks..." |
 | **H-13 Layouts** | With `sub Layout` in both `pages/layout.lynp` and `pages/admin/layout.lynp`, the first replaced the second and its `auth('admin')`: every page under `/admin` was public. | Compile error (`Project.pm`). | "every guard is enforced on every target..." |
 | **H-13 Targets** | `auth()` on a component inside a page or on `not_found`, and `rate_limit` on a page or layout, never ran. `admin(ability => ...)` held in the console only: the endpoint or server function itself was open. | Enforced, or a compile error where it can't be (`Http/App.pm`, `Compiler/PerlEmitter.pm`, `Runtime/ServerRegistry.pm`). | the same |
+| H-13 Paths | `/reports/` was served as `/reports`, but a middleware that checks `$req->path eq '/reports'` saw another path and let it through. | Middleware sees the path without the slash (`Http/App.pm`). | "a slash at the end does not get a request past..." |
 | **H-45 Login leak** | `Auth->login` set a process-wide user: the next visitor of the same worker was signed in as that user. The last page, cached permissions and `Permissions->grant` stayed too. | Local to each request (`Http/App.pm`, `Auth.pm`, the adapters). | "a login made while the app starts...", "permissions granted during a request...", "a login in one request is not the user of the next request", "the page of the last request...", "permissions revoked by another process..." |
 | **H-45 RBAC escalation** | Anyone let into the Admin Console could give their own role `*`, or put the id of a role not created yet into a group. | Access Control needs an administrator or `admin.rbac`, whose holders can't touch more than they hold (`AdminPanel.pm`). | "a limited admin cannot raise their own access" |
 | **H-45 Unconfigured console** | Without `ability`, `guard` or `authenticate`, any account of the `users` table could sign in. (Production refuses to start that way unless `LYN_ADMIN_PASSWORD*` is set.) | Only administrators. | "without an ability the console needs an administrator" |
@@ -69,7 +70,8 @@ Test names are the subtests of `t/22` (`t/23` where it says so). The most seriou
 15. **Guards that now run.** `auth()` on a component inside a page leaves it out for visitors it refuses, a guarded
     `not_found` page or layout gives them the plain 404, `rate_limit` works on pages and layouts, and
     `admin(ability => ...)` also guards calls to the endpoint or server function outside the console.
-16. **`style` maps** drop values with `;`, braces or comments. CSV text cells that look like formulas start with `'`.
+16. **`$req->path`** has no slash at its end any more (except `/`), also when the client sent one.
+17. **`style` maps** drop values with `;`, braces or comments. CSV text cells that look like formulas start with `'`.
 
 ## Left open
 

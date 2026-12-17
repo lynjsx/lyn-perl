@@ -814,6 +814,17 @@ check 'H-45 permissions granted during a request are not the next visitor\'s' =>
     Lyn::Permissions->grant(undef);
 };
 
+check 'H-13 a slash at the end does not get a request past a middleware that compares the path' => sub {
+    my $app = Lyn::Http::App->new(root => $DIR);
+    $app->use(sub ($req, $next) { $req->path eq '/api/whoami' ? Lyn::Http::Response->text('no', status => 403) : $next->($req) });
+    my $get = sub ($path) { $app->handle(Lyn::Http::Request->new(method => 'GET', path => $path))->status };
+    is($get->('/api/whoami'),  403, 'as written');
+    is($get->('/api/whoami/'), 403, 'with a slash at the end');
+    is($get->('/api/whoami//'), 403, 'or two');
+    is($get->($_), 404, "$_ is another path") for '//api/whoami', '/api//whoami', "/api/whoami\n", '/api/whoami ';
+    is(Lyn::Http::App->new(root => $DIR)->handle(Lyn::Http::Request->new(method => 'GET', path => '/api/whoami/'))->status, 200, 'it is still served without the middleware');
+};
+
 check 'H-52 actions are pinned and the CPAN archive leaves local files out' => sub {
     my $root = "$FindBin::Bin/..";
     SKIP: {

@@ -169,6 +169,9 @@ sub handle ($self, $req) {
     local $Lyn::Runtime::Page::CURRENT;
     Lyn::Auth->clear_cache;
     $req->trust_proxies($self->{config}->trusted_proxies);
+    # A page or endpoint also answers with a "/" at its end. Middleware sees the path they are matched by, so that a
+    # check for `$req->path eq '/admin'` can't be passed with "/admin/".
+    chop $req->{path} while length($req->{path}) > 1 && substr($req->{path}, -1) eq '/';
     my $res = $self->_respond($req);
     $self->_apply_cache_headers($res, $req);
     return $res;

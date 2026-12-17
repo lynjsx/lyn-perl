@@ -22,6 +22,7 @@ use Lyn::Http::Request;
 use Lyn::Http::Response;
 use Lyn::Runtime::BrowserRuntime;
 use Lyn::Runtime::ComponentContext;
+use Lyn::Runtime::Helpers ();    # (the error pages escape with it)
 use Lyn::Runtime::Page;
 
 my %MIME = (
@@ -580,7 +581,16 @@ sub _handle_live ($self, $req) {
     my @tokens = grep { length($_) } split /,/, ($req->query('grants') // '');
     return Lyn::Http::Response->json({ error => 'Too many grants' }, status => 400)
         if @tokens > $max;
-    my $granted = @tokens ? $hub->verify_grants(@tokens) : {};
+    # A page that stays open after a sign-out or a lost permission must not go on receiving
+    my %stale;
+    my $granted = @tokens ? $hub->verify_grants(\@tokens, user => $req->user, stale => \%stale, page_allowed => sub ($page) {
+        my $route = $self->{project}->page_route($page);
+        return $route && !defined($self->_page_guard($route, $req));
+    }) : {};
+    if (%stale) {    # (its other channels go on)
+        my @left = grep { !$stale{$_} || $hub->can_subscribe($_, user => $req->user, request => $req, granted => $granted) } @channels;
+        @channels = @left if @left;
+    }
 
     for my $ch (@channels) {
         unless ($hub->can_subscribe($ch, user => $req->user, request => $req, granted => $granted)) {

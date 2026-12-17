@@ -99,7 +99,9 @@ sub render_state_scripts ($self) {
                 my $spec = $isl->{live}{$var};
                 if (ref($spec) eq 'HASH') {
                     my %copy = %$spec;
-                    my $grant = Lyn::Runtime::LiveHub->sign_grant($spec->{channels});
+                    # (a framework embedding islands may poll without the user it rendered them for)
+                    my $grant = Lyn::Runtime::LiveHub->sign_grant($spec->{channels},
+                        $self->{request} ? (user => $self->{user}, page => $self->{page}) : ());
                     $copy{grant} = $grant if defined $grant;
                     $live{$var} = \%copy;
                 } else {

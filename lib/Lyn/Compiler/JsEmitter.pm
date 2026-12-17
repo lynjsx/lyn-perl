@@ -30,6 +30,7 @@ sub emit ($self) {
         }
     }
 
+    my %limited = map { $_->{name} => 1 } grep { defined $_->{rate_limit} } @{ $a->{functions} };
     my %comp_js;
     my %comp_meta;
 
@@ -55,6 +56,18 @@ sub emit ($self) {
 
         my %modules;
         my @def_parts;
+
+        # Markup is computed again in the browser at once, so it can't wait for the server. A rate limited function
+        # runs on the server only: say so, instead of sending code that doesn't parse.
+        my $sync_expr = sub ($code) {
+            $p2j->{needs_async} = 0;
+            my $js = $p2j->emit_expr($code);
+            if ($p2j->needs_async && (my ($fn) = grep { $limited{$_} } $code =~ /\b([a-z_]\w*)\s*\(/g)) {
+                die Lyn::CompileError->new("$fn() has a rate_limit, so it runs on the server and can't be called in reactive markup: "
+                    . 'use call(), or call it in a handler', file => $a->{file}, line => $comp->{line} // 1, col => 1);
+            }
+            return $js;
+        };
 
         # 1. Context bindings
         if (@{ $plan->{context_vars} }) {
@@ -121,7 +134,7 @@ sub emit ($self) {
         if (@{ $plan->{texts} }) {
             my @tp;
             for my $tx (@{ $plan->{texts} }) {
-                push @tp, _j("$tx->{slot}") . ': (s, p) => (' . $p2j->emit_expr($tx->{code}) . ')';
+                push @tp, _j("$tx->{slot}") . ': (s, p) => (' . $sync_expr->($tx->{code}) . ')';
             }
             push @def_parts, 'texts: { ' . join(', ', @tp) . ' }';
         }
@@ -130,7 +143,7 @@ sub emit ($self) {
         if (@{ $plan->{attrs} }) {
             my @ap;
             for my $at (@{ $plan->{attrs} }) {
-                push @ap, '{ el: ' . int($at->{el}) . ', attr: ' . _j($at->{attr}) . ', fn: (s, p) => (' . $p2j->emit_expr($at->{code}) . ') }';
+                push @ap, '{ el: ' . int($at->{el}) . ', attr: ' . _j($at->{attr}) . ', fn: (s, p) => (' . $sync_expr->($at->{code}) . ') }';
             }
             push @def_parts, 'attrs: [ ' . join(', ', @ap) . ' ]';
         }
@@ -140,7 +153,7 @@ sub emit ($self) {
             $modules{blocks} = 1;
             my @bp;
             for my $bl (@{ $plan->{blocks} }) {
-                push @bp, _j("$bl->{slot}") . ': (s, p) => (' . $p2j->emit_expr($bl->{code}) . ')';
+                push @bp, _j("$bl->{slot}") . ': (s, p) => (' . $sync_expr->($bl->{code}) . ')';
             }
             push @def_parts, 'blocks: { ' . join(', ', @bp) . ' }';
         }
@@ -149,7 +162,7 @@ sub emit ($self) {
         if (@{ $plan->{page_bindings} }) {
             my @pp;
             for my $pb (@{ $plan->{page_bindings} }) {
-                push @pp, '{ kind: ' . _j($pb->{kind}) . ', fn: (s, p) => (' . $p2j->emit_expr($pb->{expr_code}) . ') }';
+                push @pp, '{ kind: ' . _j($pb->{kind}) . ', fn: (s, p) => (' . $sync_expr->($pb->{expr_code}) . ') }';
                 $modules{nav} = 1 if $pb->{kind} eq 'redirect';
             }
             push @def_parts, 'page: [ ' . join(', ', @pp) . ' ]';

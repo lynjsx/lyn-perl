@@ -92,22 +92,46 @@ sub can_subscribe ($self, $channel, %ctx) {
 }
 
 # Signs the channel list an SSR-rendered island subscribes to; the browser sends it back when polling.
-sub sign_grant ($class_or_self, $channels) {
+# `%for`: user => who it was rendered for (undef for a guest), page => the page component it was rendered on. Such a
+# grant counts only for that user, and while they may still open that page.
+sub sign_grant ($class_or_self, $channels, %for) {
     require Lyn::Auth;
     my @ch = sort grep { length($_) } map { defined($_) ? "$_" : '' } @{ $channels // [] };
     return undef unless @ch;
-    return Lyn::Auth->sign_value(GRANT_PURPOSE, \@ch, ttl => GRANT_TTL);
+    my %bound = (
+        (defined($for{user}) ? (user => _user_key($for{user})) : ()),
+        (defined($for{page}) ? (page => "$for{page}")          : ()),
+    );
+    return Lyn::Auth->sign_value(GRANT_PURPOSE, (%bound ? { channels => \@ch, %bound } : \@ch), ttl => GRANT_TTL);
 }
 
-sub verify_grants ($class_or_self, @tokens) {
+# The channels the tokens grant. `%for`: user => the one asking now, page_allowed => sub ($page) { ... }, whether
+# they may open that page, stale => a hash that gets the channels of grants which no longer count for them.
+sub verify_grants ($class_or_self, $tokens, %for) {
     require Lyn::Auth;
     my %ok;
-    for my $t (@tokens) {
+    for my $t (@$tokens) {
         my $v = Lyn::Auth->verify_value(GRANT_PURPOSE, $t);
-        next unless ref($v) eq 'ARRAY';
-        $ok{$_} = 1 for grep { defined($_) && !ref($_) } @$v;
+        $v = { channels => $v } if ref($v) eq 'ARRAY';
+        next unless ref($v) eq 'HASH' && ref($v->{channels}) eq 'ARRAY';
+        my $valid = (!defined($v->{user}) || (defined($for{user}) && _user_key($for{user}) eq $v->{user}))
+            && (!defined($v->{page}) || ($for{page_allowed} && $for{page_allowed}->($v->{page})));
+        my $to = $valid ? \%ok : $for{stale} // next;
+        $to->{$_} = 1 for grep { defined($_) && !ref($_) } @{ $v->{channels} };
     }
     return \%ok;
+}
+
+# What tells users apart. One without an id is just "somebody signed in".
+sub _user_key ($user) {
+    require Scalar::Util;
+    return "u:$user" unless ref $user;
+    for my $col (Lyn::Auth->id_column, qw(id email)) {
+        my $v = Scalar::Util::blessed($user) && $user->can($col) ? eval { $user->$col }
+              : (Scalar::Util::reftype($user) // '') eq 'HASH'   ? $user->{$col} : undef;
+        return "$col:$v" if defined($v) && !ref($v) && length($v);
+    }
+    return 'any';
 }
 
 sub notify ($self, $channel, $payload = undef) {

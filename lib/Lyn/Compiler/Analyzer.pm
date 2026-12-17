@@ -70,6 +70,8 @@ sub analyze ($self) {
             } elsif ($cmt =~ /\A#\s*\@\[(auth|permission|admin|route|rate_?limit)\b/i) {
                 my $kw = lc($1) =~ s/ratelimit/rate_limit/r;
                 $fail->("This comment is not read as an annotation; write $kw(...); above the sub", $pos - length($cmt));
+            } elsif ($cmt =~ /\A#\s*\@\s*\[\s*([A-Za-z_]+)\s*\(/) {
+                $fail->("Unknown annotation \@[$1(...)]: there are \@[Permission(...)] and \@[Admin(...)]", $pos - length($cmt));
             } elsif (!defined($pending_doc)) {
                 my $txt = $cmt;
                 $txt =~ s/\A#+\s*//;
@@ -81,6 +83,12 @@ sub analyze ($self) {
 
         my $line = 1 + (() = substr($src, 0, $pos) =~ /\n/g);
         my $rest = substr($src, $pos);
+
+        # POD: not part of the next statement, which may be an annotation
+        if ($rest =~ /\A=[A-Za-z]/ && ($pos == 0 || substr($src, $pos - 1, 1) eq "\n")) {
+            $pos = $rest =~ /^=cut\b[^\n]*(?:\n|\z)/m ? $pos + $+[0] : $len;
+            next;
+        }
 
         # Top-level annotations right above `sub`: route(...); auth(...); rate_limit(...); admin(...); permission(...);
         if ($rest =~ /\A(route|auth|rate_limit|admin|permission)\b(?!\s*=)/) {
@@ -172,9 +180,23 @@ sub analyze ($self) {
             !defined($fn->{route})
             && !defined($fn->{auth})
             && !defined($fn->{admin})
+            && !defined($fn->{rate_limit})
             && !@{ $fn->{permissions} // [] }
             && _pure_browser_fn($fn->{body})
         ) ? 1 : 0;
+    }
+
+    # `auth('admin');` as a statement inside a sub guards nothing (Lyn::Runtime::Helpers dies when it runs)
+    for my $sub (@functions, @components) {
+        my @at;
+        my $stmts = _split_top_statements($sub->{body}, \@at);
+        for my $i (0 .. $#$stmts) {
+            my ($kw) = $stmts->[$i] =~ /\A(route|auth|rate_limit|permission|admin)\s*\(/ or next;
+            next if $fn_by_name{$kw};
+            my $before = substr($sub->{body}, 0, $at[$i]);
+            die Lyn::CompileError->new("$kw(...) has no effect inside $sub->{name}: move it directly above the sub",
+                file => $self->{file}, line => $sub->{body_line} + (() = $before =~ /\n/g), col => 1);
+        }
     }
 
     # Prop-derived locals are only browser-computable when they call no server-side function

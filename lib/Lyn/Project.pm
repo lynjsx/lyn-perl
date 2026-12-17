@@ -519,6 +519,12 @@ sub match_page ($self, $path) {
     return (undef, {});
 }
 
+# The route a page component is served on, or undef
+sub page_route ($self, $comp) {
+    my ($route) = grep { defined($_) && $_->{comp} eq $comp } @{ $self->{page_routes} }, $self->{not_found};
+    return $route;
+}
+
 sub match_endpoint ($self, $method, $path) {
     $method = uc($method // 'GET');
     $path =~ s{/\z}{} if length($path) > 1;
@@ -544,6 +550,8 @@ sub render_page ($self, $route, $params = {}, %opts) {
         user     => $opts{user},
         request  => $opts{request},
     );
+
+    $ctx->{page} = $route->{comp};    # live() grants stay tied to it
 
     Lyn::Runtime::Page->reset(
         title  => $self->{config}->title,

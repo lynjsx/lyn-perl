@@ -663,6 +663,59 @@ check 'H-36 comparing long digit strings in the browser is linear' => sub {
     }
 };
 
+check 'H-13 a guard inside a sub, after POD or in an unknown annotation is never ignored' => sub {
+    my $open = sub ($src) {    # what a visitor gets: 1 for the protected text
+        local $SIG{__WARN__} = sub { };
+        my $d = tempdir(CLEANUP => 1);
+        mkdir "$d/ui"; mkdir "$d/ui/pages";
+        open my $fh, '>', "$d/ui/pages/index.lynp" or die $!; print $fh $src; close $fh;
+        my $app = eval { Lyn::Http::App->new(root => $d, dev => 0) } // return "error: $@";
+        return $app->handle(Lyn::Http::Request->new(method => 'GET', path => '/'))->body =~ /SECRET/ ? 1 : 0;
+    };
+    my $page = "sub Index() {\n    return (<p>SECRET</p>);\n}\n";
+    like($open->("sub Index() {\n    auth('admin');\n    return (<p>SECRET</p>);\n}\n"), qr/index\.lynp:2:1: auth\(\.\.\.\) has no effect inside Index/, 'in a page');
+    like($open->("route('/', methods => ['GET']);\nsub ix() {\n    permission('x.y');\n    return 'SECRET';\n}\n"), qr/permission\(\.\.\.\) has no effect inside ix/, 'in an endpoint');
+    is($open->("=pod\n\nText\n\n=cut\n\nauth('admin');\n$page"), 0, 'after POD it counts');
+    like($open->("our \$T = <<'E';\nhello\nE\nauth('admin');\n$page"), qr/auth\(\.\.\.\) has no effect here/, 'swallowed by a heredoc');
+    like($open->("# \@[Permision('x.y')]\n$page"), qr/Unknown annotation \@\[Permision/, 'misspelled in a comment');
+    is($open->("=pod\n\nText\n\n=cut\n$page"), 1, 'POD alone changes nothing');
+};
+
+check 'H-48 a rate limited function is not compiled into the browser' => sub {
+    my $src = "rate_limit(max => 5, per => 60);\nsub price(\$x) { return \$x * 7919; }\nsub Home() {\n    my \$n = state(1);\n    return (<div><button onClick={sub { \$n++; }}>+</button><b>{%s}</b></div>);\n}\n";
+    my $c = eval { Lyn::Compiler::FileCompiler->compile_source(sprintf($src, 'price($n)'), file => 'Home.lynp') };
+    like("$@", qr/price\(\) has a rate_limit, so it runs on the server/, 'an error says what to do');
+    unlike(join('', ($c // {})->{js_browser_fn} // '', values %{ ($c // {})->{js_components} // {} }), qr/7919/, 'its body is not in the page');
+    my $ssr = eval { Lyn::Compiler::FileCompiler->compile_source(sprintf($src, 'price(2)'), file => 'Home.lynp') };
+    ok($ssr, 'rendered on the server only, it compiles') or diag $@;
+};
+
+check 'H-53 live channels end with the session and the permission' => sub {
+    my $d = tempdir(CLEANUP => 1);
+    mkdir "$d/ui"; mkdir "$d/ui/pages";
+    open my $fh, '>', "$d/ui/pages/index.lynp" or die $!;
+    print $fh "auth('admin');\nsub Index() {\n    my \$m = live('orders', 'x');\n    return (<p>{\$m}<button onClick={sub { \$m = 1; }}>b</button></p>);\n}\n";
+    close $fh;
+    my $app = Lyn::Http::App->new(root => $d, dev => 0);
+    $app->use(Lyn::Auth->session_middleware(cookie_name => 's'));
+    my $get = sub ($path, $tok, $qs = '') {
+        $app->handle(Lyn::Http::Request->new(method => 'GET', path => $path, query_string => $qs, headers => { $tok ? (cookie => "s=$tok") : () }));
+    };
+    my $tok = Lyn::Auth->encode_session({ id => 1, role => 'admin' });
+    my ($grant) = $get->('/', $tok)->body =~ /"grant":"([^"]+)"/ or die 'no grant';
+    $app->project->live_hub->notify('orders', 'ORDER9');
+    my $poll = sub ($t, $channels = 'orders') { $get->('/_lyn/live', $t, "channels=$channels&cursor=0&grants=$grant") };
+    like($poll->($tok)->body, qr/ORDER9/, 'the visitor it was made for receives');
+    is($poll->(undef)->status, 403, 'nobody without a session does');
+    is($poll->(Lyn::Auth->encode_session({ id => 2, role => 'admin' }))->status, 403, 'nor somebody else');
+    is($poll->(Lyn::Auth->encode_session({ id => 1, role => 'member' }))->status, 403, 'nor the same user without the page\'s ability');
+    $app->project->live_hub->allow('news');
+    is($poll->(undef, 'orders,news')->status, 200, 'a public channel on the same page goes on');
+    unlike($poll->(undef, 'orders,news')->body, qr/ORDER9/, 'without the other one');
+    Lyn::Auth->revoke_session($tok);
+    is($poll->($tok)->status, 403, 'a revoked session does not receive');
+};
+
 check 'H-52 actions are pinned and the CPAN archive leaves local files out' => sub {
     my $root = "$FindBin::Bin/..";
     SKIP: {

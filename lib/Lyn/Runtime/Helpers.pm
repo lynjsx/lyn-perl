@@ -232,12 +232,16 @@ sub validate ($data, $rules) {
     return \%clean;
 }
 
-# Annotation no-ops at runtime (parsed statically by Lyn::Compiler::Analyzer)
-sub route      (@) { return; }
-sub auth       (@) { return; }
-sub rate_limit (@) { return; }
-sub admin      (@) { return; }
-sub permission (@) { return; }
+# Lyn::Compiler::Analyzer reads the annotations above a sub and takes them out of the code. One that runs was
+# somewhere else (in a sub's body, say) and guards nothing: going on would serve what it was meant to protect.
+sub _misplaced ($kw) {
+    die "$kw(...) has no effect here: it must stand directly above the sub it is for, in a .lynp file\n";
+}
+sub route      (@) { _misplaced('route') }
+sub auth       (@) { _misplaced('auth') }
+sub rate_limit (@) { _misplaced('rate_limit') }
+sub admin      (@) { _misplaced('admin') }
+sub permission (@) { _misplaced('permission') }
 
 sub _lyn_bool ($v) {
     return 0 unless defined $v;

@@ -76,12 +76,12 @@ subtest 'ZIndex and Helpers wrappers' => sub {
     is(Lyn::Runtime::Helpers::sum([1, 2, 3, undef]), 6, 'sum arrayref');
     is(Lyn::Runtime::Helpers::sum(4, 5, 6), 15, 'sum list');
 
-    # Annotation no-ops
-    is(Lyn::Runtime::Helpers::route('/x'), undef, 'route no-op');
-    is(Lyn::Runtime::Helpers::auth('admin'), undef, 'auth no-op');
-    is(Lyn::Runtime::Helpers::rate_limit(10, 60), undef, 'rate_limit no-op');
-    is(Lyn::Runtime::Helpers::admin(label => 'X'), undef, 'admin no-op');
-    is(Lyn::Runtime::Helpers::permission('x.y'), undef, 'permission no-op');
+    # Annotations guard nothing when they run: they die
+    ok(!eval { Lyn::Runtime::Helpers::route('/x'); 1 }, 'route dies where it guards nothing');
+    ok(!eval { Lyn::Runtime::Helpers::auth('admin'); 1 }, 'auth dies where it guards nothing');
+    ok(!eval { Lyn::Runtime::Helpers::rate_limit(10, 60); 1 }, 'rate_limit dies where it guards nothing');
+    ok(!eval { Lyn::Runtime::Helpers::admin(label => 'X'); 1 }, 'admin dies where it guards nothing');
+    ok(!eval { Lyn::Runtime::Helpers::permission('x.y'); 1 }, 'permission dies where it guards nothing');
 
     # validate() rules
     eval {

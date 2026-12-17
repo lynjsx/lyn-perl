@@ -89,3 +89,5 @@ $app->use(sub ($req, $next) {
     return $res;
 });
 ```
+
+To protect a page or endpoint, use `auth()` or `permission()` above its `sub` rather than comparing `$req->path` in a middleware: a path is also served with a slash at its end (`/reports/`).

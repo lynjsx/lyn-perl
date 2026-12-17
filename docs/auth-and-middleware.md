@@ -66,7 +66,9 @@ sub delete_user($id) {
 }
 ```
 
-Annotations must stand directly above their `sub`, with only other annotations and comments between. One the compiler can't read is a compile error, because ignoring it would leave the function open: an annotation above something else than a `sub`, a second `auth(...)` on the same `sub`, `permission()` without a key, `rate_limit` with anything but plain numbers, or a comment such as `# @[Auth('admin')]`.
+Annotations must stand directly above their `sub`, with only other annotations and comments between. One the compiler can't read is a compile error, because ignoring it would leave the function open: an annotation above something else than a `sub`, one written inside a `sub`, a second `auth(...)` on the same `sub`, `permission()` without a key, `rate_limit` with anything but plain numbers, or a comment such as `# @[Auth('admin')]`.
+
+A function with a guard always runs on the server. One with a `rate_limit` can't be called in reactive markup; use `call()`, or call it in a handler.
 
 ### The signed-in user: `Auth->user`
 

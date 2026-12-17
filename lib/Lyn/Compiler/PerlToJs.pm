@@ -7,6 +7,7 @@ no warnings 'experimental::signatures';
 
 use JSON::PP ();
 use Lyn::Errors;
+use Lyn::Compiler::Flow;
 
 my $JSON = JSON::PP->new->utf8(0)->allow_nonref(1);
 sub _j ($v) { $JSON->encode($v) }
@@ -48,6 +49,11 @@ my $ASSIGN_LHS_RE = qr/\$[A-Za-z_][A-Za-z0-9_]*(?:->(?:(\{(?:[^{}]++|(?-1))*\})|
 sub new ($class, %opts) {
     return bless {
         jsx_nodes      => $opts{jsx_nodes}      // [],
+        # In a component's island: its variables as they are where the code stands (see Lyn::Compiler::Flow). Other
+        # browser code (a component the browser renders, a helper) gets names only: the sets below.
+        flow           => $opts{flow},
+        ctx            => $opts{ctx},
+        sent           => {},
         state_vars     => $opts{state_vars}     // {},
         derived_vars   => $opts{derived_vars}   // {},
         prop_vars      => $opts{prop_vars}      // {},
@@ -108,14 +114,14 @@ sub emit_handler ($self, $raw_code, $default_param = 'e') {
     # Bare `$callRunner` or `$localHandler` reference
     if ($code =~ /\A\$([A-Za-z_][A-Za-z0-9_]*)\z/) {
         my $vname = $1;
-        if (exists $self->{call_runners}{$vname}) {
+        if (defined(my $idx = $self->_runner($vname))) {
             $self->{used_modules}{call} = 1;
             $self->{needs_async} = $prev_async;
-            return { code => "(s, p, $default_param) => s.__call($self->{call_runners}{$vname})", async => 0 };
+            return { code => "(s, p, $default_param) => s.__call($idx)", async => 0 };
         }
-        if (exists $self->{local_handlers}{$vname}) {
+        if (my $h = $self->_handler($vname)) {
             $self->{needs_async} = $prev_async;
-            return $self->emit_handler($self->{local_handlers}{$vname}, $default_param);
+            return $h->($default_param);
         }
     }
 
@@ -156,6 +162,139 @@ sub emit_handler ($self, $raw_code, $default_param = 'e') {
         code  => "${prefix}(s, p, $param_list) => { $body_js }",
         async => $was_async,
     };
+}
+
+# The value of a variable of the component here (undef: one of the browser code's own, or none)
+sub _value_of ($self, $sname) {
+    return undef if !$self->{ctx} || ($sname =~ /\A\$(.*)/s && $self->{locals}{$1});
+    return Lyn::Compiler::Flow::value_of($self->{ctx}, $sname);
+}
+
+# The number of the call() a variable starts, or undef
+sub _runner ($self, $vn) {
+    return $self->{call_runners}{$vn} unless $self->{ctx};
+    my $v = $self->_value_of("\$$vn") // return undef;
+    return $v->{k} eq 'runner' ? $v->{idx} : undef;
+}
+
+# How a `my $save = sub { ... };` of the component compiles, or undef when the variable is none: (event parameter) => { code, async }
+sub _handler ($self, $vn) {
+    if (!$self->{ctx}) {
+        my $code = $self->{local_handlers}{$vn} // return undef;
+        return sub ($param = 'e') { $self->emit_handler($code, $param) };
+    }
+    my $v = $self->_value_of("\$$vn") // return undef;
+    return $self->_handler_value($v);
+}
+
+sub _handler_value ($self, $v) {
+    if ($v->{k} eq 'handler') {
+        return sub ($param = 'e') {
+            local $self->{ctx} = Lyn::Compiler::Flow::handler_ctx($v, $self->{ctx});
+            local @$self{qw(locals arrays hashes)} = ({}, {}, {});
+            local $self->{line} = $v->{line};
+            return $self->emit_handler($v->{code}, $param);
+        };
+    }
+    return undef unless $v->{k} eq 'tree';
+    my ($x, $y) = map { $self->_handler_value($_) } @$v{qw(then else)};
+    return undef unless $x && $y;
+    return sub ($param = 'e') {
+        my ($l, $r) = ($x->($param), $y->($param));
+        return { async => $l->{async} || $r->{async}, code => '(s, p, ...a) => (' . $self->emit_test($v->{c}) . " ? $l->{code} : $r->{code})(s, p, ...a)" };
+    };
+}
+
+# JS for a value Lyn::Compiler::Flow followed
+sub emit_value ($self, $v, $name = undef) {
+    my $k = $v->{k};
+    $self->_fail('too many branches to follow: compute this in fewer steps') if ++$self->{expanded} > 20_000;
+    return "s.$v->{name}" if $k eq 'state';
+    if ($k eq 'tree') {
+        return '(' . $self->emit_test($v->{c}) . ' ? ' . $self->emit_value($v->{then}, $name) . ' : ' . $self->emit_value($v->{else}, $name) . ')';
+    }
+    if ($k eq 'leaf' || ($k eq 'plain' && $v->{jsx} && length $v->{code})) {
+        local @$self{qw(ctx locals arrays hashes scope)} = ($v->{ctx}, {}, {}, {}, {});
+        local $self->{line} = $v->{line} // $self->{line};
+        my $kind = $v->{kind} // 'scalar';
+        my $js = $self->_note_line(sub { $kind eq 'scalar' ? $self->emit_expr($v->{code}) : $self->_emit_list($v->{code}) });
+        return "($js)" if $kind eq 'scalar' || $kind eq 'list';
+        return "($js" . "[$v->{index}] ?? null)" if $kind eq 'pick';
+        return "$js.slice($v->{index})" if $kind eq 'slice';
+        $self->{used_pl}{hash} = 1;
+        return "__pe.pl.hash($js" . ($kind eq 'slice_hash' ? ".slice($v->{index})" : '') . ')';
+    }
+    if ($k eq 'plain') {
+        $self->{sent}{ $v->{id} } = $v;
+        return 'p.' . $self->{flow}->key($v);
+    }
+    return 'p.__title' if $k eq 'before';
+    return '(' . $self->emit_value($v->{v}, $name) . ' ?? ' . $self->emit_value($v->{prev}, $name) . ')' if $k eq 'over';
+    if ($k eq 'runner') {
+        $self->{used_modules}{call} = 1;
+        return "(...__a) => s.__call($v->{idx}, ...__a)";
+    }
+    $name //= 'this value';
+    $self->_fail("$name can't be computed in the browser: $v->{why}") if $k eq 'bad';
+    if ($k eq 'late') {
+        $self->{line} = $v->{line};
+        $self->_fail("$name is computed after the return on line $v->{after}, which depends on state, so the browser has no value for it when it "
+            . "switches to markup that reads it: compute $name before that return");
+    }
+    $self->_fail("$name is markup the server rendered, so the browser can't render it again: keep {$name} outside the parts that depend on state "
+        . '(a condition, a list, a return that state chooses)') if $k eq 'children';
+    $self->_fail("$name is a handler: give it to an event (onClick={$name}), or call it in one ($name->())");
+}
+
+# (a server call in it is reported where the value is computed)
+sub _note_line ($self, $emit) {
+    my $had = defined $self->{sync_await};
+    $self->{sync_line} = undef unless $had;
+    my $js = $emit->();
+    $self->{sync_line} //= $self->{line} if !$had && defined $self->{sync_await};
+    return $js;
+}
+
+# JS for a condition Lyn::Compiler::Flow followed
+sub emit_test ($self, $c) {
+    return $c->{is} ? 'true' : 'false' if $c->{t} eq 'const';
+    if ($c->{t} eq 'k') {
+        $self->{tested}{ $c->{id} } = $c;
+        return "p.__if$c->{id}";
+    }
+    if ($c->{t} eq 'code') {
+        local @$self{qw(ctx locals arrays hashes scope)} = ($c->{ctx}, {}, {}, {}, {});
+        local $self->{line} = $c->{line} // $self->{line};
+        return $self->_note_line(sub { $self->emit_cond($c->{code}) });
+    }
+    my @list = map { $self->emit_test($_) } @{ $c->{list} };
+    return $c->{t} eq 'not' ? "!($list[0])" : '(' . join($c->{t} eq 'and' ? ' && ' : ' || ', @list) . ')';
+}
+
+# JS for what a component returns, where state chooses it
+sub emit_flow ($self, $r, $rest = undef) {
+    my $k = $r->{k};
+    if ($k eq 'site') {
+        my $s = $r->{site};
+        $self->_fail('too many returns that depend on state to follow: split the component') if ++$self->{returns} > 500;
+        return 'null' unless $s->{code} =~ /\S/;
+        local $self->{ctx} = $s->{ctx};
+        local $self->{line} = $s->{vline};
+        return $self->_note_line(sub { _has_top_comma(Lyn::Compiler::Flow::_strip($s->{code})) ? $self->_emit_list($s->{code}) : $self->emit_expr($s->{code}) });
+    }
+    return $rest ? $rest->() : 'null' if $k eq 'fall';
+    return $self->emit_flow($r->{first}, sub { $self->emit_flow($r->{rest}, $rest) }) if $k eq 'seq';
+    return '(' . $self->emit_test($r->{c}) . ' ? ' . $self->emit_flow($r->{then}, $rest) . ' : ' . $self->emit_flow($r->{else}, $rest) . ')';
+}
+
+# Every value the browser code reads must be one the server sends: anything else is a mistake of this compiler, and
+# better a compile error than a page that shows nothing there
+sub check_sent ($self) {
+    for my $v (values %{ $self->{sent} }) {
+        $self->_fail(($v->{sname} // 'a value') . ' is read here in a way this compiler does not follow: keep what it needs in a my of its own')
+            unless $self->{flow}{sent}{ $v->{id} };
+    }
+    return;
 }
 
 # `let ` for a name this block hasn't declared yet; '' when it has (Perl lets `my $x` come twice, JS not `let $x`)
@@ -470,11 +609,13 @@ sub _has_top_comma ($code) {
 
 # The JS name of `my @name` / `my %name` (a compile error when the browser code has no such variable)
 sub _array_name ($self, $name) {
+    if (!$self->{arrays}{$name} && (my $v = $self->_value_of("\@$name"))) { return $self->emit_value($v, "\@$name"); }
     $self->_fail("\@$name is not declared in this browser code (declare it with my \@$name, or use an array reference)")
         unless $self->{arrays}{$name};
     return "a\$$name";
 }
 sub _hash_name ($self, $name) {
+    if (!$self->{hashes}{$name} && (my $v = $self->_value_of("\%$name"))) { return $self->emit_value($v, "\%$name"); }
     $self->_fail("\%$name is not declared in this browser code (declare it with my \%$name, or use a hash reference)")
         unless $self->{hashes}{$name};
     return "h\$$name";
@@ -998,16 +1139,16 @@ sub _transpile_tokens ($self, $code) {
             my $vn = $1;
             my ($args_str, $end_i) = _read_parens($code, $i + length($&) - 1);
             my @a_js = map { $self->emit_expr($_) } Lyn::Compiler::Analyzer::_split_args($args_str);
-            if (exists $self->{call_runners}{$vn}) {
+            if (defined(my $idx = $self->_runner($vn))) {
                 $self->{used_modules}{call} = 1;
                 $self->{needs_async} = 1;
                 $self->{sync_await} //= "\$$vn->()" unless $self->{in_handler};
-                $out .= 'await s.__call(' . join(', ', $self->{call_runners}{$vn}, @a_js) . ')';
+                $out .= 'await s.__call(' . join(', ', $idx, @a_js) . ')';
                 $i = $end_i;
                 next;
             }
-            if (exists $self->{local_handlers}{$vn}) {
-                my $h = $self->emit_handler($self->{local_handlers}{$vn});
+            if (my $emit = $self->_handler($vn)) {
+                my $h = $emit->();
                 my $call_str = "($h->{code})(" . join(', ', 's', 'p', @a_js) . ")";
                 $out .= $h->{async} ? "await $call_str" : $call_str;
                 $i = $end_i;
@@ -1072,6 +1213,10 @@ sub _transpile_tokens ($self, $code) {
                 } else {
                     last;
                 }
+            }
+            if (!@chain && substr($code, $i) =~ /\A\s*(?:=(?![>=])|\+=|-=|\*=|\/=|\.=|\+\+|--)/ && (my $v = $self->_value_of("\$$vn"))) {
+                $self->_fail("\$$vn is computed from state, so a handler can't change it: change the state it is computed from, or make it state")
+                    if $v->{k} =~ /\A(?:leaf|tree)\z/;
             }
             my $is_lhs = (substr($code, $i) =~ /\A\s*(?:=(?![>=])|\+=|-=|\*=|\/=|\.=|\+\+|--)/) ? 1 : 0;
             for (my $ci = 0; $ci < @chain; $ci++) {
@@ -1242,7 +1387,7 @@ sub _transpile_tokens ($self, $code) {
         if ($rest =~ /\A([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_]\w*)*)\s*\(/) {
             my $fn = $1;
             my ($args_str, $end_p) = _read_parens($code, $i + length($&) - 1);
-            $self->_fail("$fn(...) is server code: the browser can't call a package's functions (call it in a server function)")
+            $self->_fail("$fn(...) is server code: the browser can't call a package's functions (call it in a server function, or, when it needs no state, in a my before the markup and any if on state)")
                 if $fn =~ /::/;
             $self->_fail("$fn(...) is not supported") if $UNSUPPORTED_FUNCS{$fn};
             my @a_js;
@@ -1460,6 +1605,9 @@ sub emit_jsx_vnode ($self, $node) {
 
 sub _var_ref ($self, $vn) {
     return "\$$vn" if $self->{locals}{$vn};
+    if (my $v = $self->_value_of("\$$vn")) {
+        return $self->emit_value($v, "\$$vn");
+    }
     return "s.$vn" if $self->{state_vars}{$vn};
     if (exists $self->{derived_vars}{$vn}) {
         return '(' . $self->emit_expr($self->{derived_vars}{$vn}) . ')';
@@ -1533,17 +1681,17 @@ sub _emit_interpolated_string ($self, $inner) {
         if ($inner =~ /\G\@([A-Za-z_]\w*)/gc) {
             my $name = $1;
             $self->_fail("\"\@$name\" in a double-quoted string is the array \@$name, which this code doesn't have: write \\\@ for an @")
-                unless $self->{arrays}{$name};
-            $join->("a\$$name");
+                unless $self->{arrays}{$name} || $self->_value_of("\@$name");
+            $join->($self->_array_name($name));
             next;
         }
         # "$name[0]" of a `my @name` array
-        if ($inner =~ /\G\$([A-Za-z_]\w*)\[/gc && $self->{arrays}{$1}) {
+        if ($inner =~ /\G\$([A-Za-z_]\w*)\[/gc && ($self->{arrays}{$1} || $self->_value_of("\@$1"))) {
             my $name = $1;
             my ($idx, $after) = _read_brackets($inner, pos($inner) - 1);
             pos($inner) = $after;
             $self->{used_pl}{at} = 1;
-            $add->("__pe.pl.at(a\$$name, " . $self->emit_expr($idx) . ')');
+            $add->('__pe.pl.at(' . $self->_array_name($name) . ', ' . $self->emit_expr($idx) . ')');
             next;
         }
         pos($inner) = $at;
@@ -2088,7 +2236,7 @@ sub emit_cond ($self, $raw) {
     my $js = $self->_emit_ops($raw, 1);
     return $js if defined $js;
     $self->{used_pl}{truthy} = 1;
-    return '__pe.pl.truthy(' . $self->emit_expr($raw) . ')';
+    return '__pe.pl.truthy(' . $self->_operand($raw) . ')';    # (`if (@$rows)`: whether it has any)
 }
 
 # The expression compiled by its loosest operator, or undef when it has none this handles. $bool: as a condition.

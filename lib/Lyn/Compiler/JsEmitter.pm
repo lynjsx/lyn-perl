@@ -57,50 +57,53 @@ sub emit ($self) {
 
         my $p2j = Lyn::Compiler::PerlToJs->new(
             jsx_nodes      => $a->{jsx_nodes},
-            state_vars     => $plan->{state_vars},
-            derived_vars   => $plan->{derived_vars},
-            prop_vars      => $plan->{prop_vars},
-            local_handlers => $plan->{local_handlers},
-            call_runners   => $plan->{call_runners},
+            flow           => $plan->{flow},
+            ctx            => { scope => {}, store => {} },
             server_fns     => \%server_fns,
             browser_fns    => { map { $_ => 1 } keys %browser_fns },
-            server_locals  => $plan->{server_locals},
-            plain_locals   => $plan->{plain_locals},
             components     => \%comp_info,
             file           => $a->{file},
             line           => $comp->{line},
         );
         # (errors in browser code point at the markup they come from)
-        my $at = sub ($item) { $p2j->{line} = $item->{line} // $comp->{line}; };
+        my $at = sub ($item) {
+            $p2j->{line} = $item->{line} // $comp->{line};
+            $p2j->{ctx} = $item->{here} ? $item->{here}{ctx} : $item->{ctx} // { scope => {}, store => {} };
+        };
 
         my %modules;
-        my @def_parts;
 
         # Markup is computed again in the browser at once, so it can't wait for the server. A rate limited function
         # runs on the server only: say so, instead of sending code that doesn't parse.
         my $sync_expr = sub ($code) {
             $p2j->{needs_async} = 0;
-            $p2j->{sync_await} = undef;
-            my $js = $p2j->emit_expr($code);
+            @$p2j{qw(sync_await sync_line)} = ();
+            my $js = ref($code) eq 'CODE' ? $code->() : $p2j->emit_expr($code);
             if (defined(my $call = $p2j->sync_await)) {
                 my ($fn) = $call =~ /\A(\w+)\(\)\z/;
-                my $line = $p2j->{line} // $comp->{line} // 1;
+                my $line = $p2j->{sync_line} // $p2j->{line} // $comp->{line} // 1;
                 die Lyn::CompileError->new("in browser code, $call has a rate_limit, so it runs on the server and can't be called in "
                     . 'reactive markup: use call(), or call it in a handler', file => $a->{file}, line => $line, col => 1)
                     if defined $fn && $limited{$fn};
                 die Lyn::CompileError->new("in browser code, $call runs on the server"
                     . (defined $fn && $p2j->extern_calls->{$fn} ? ' (a server function of another .lynp file, or a function that is not defined)' : '')
                     . ", and markup the browser renders again can't wait for it: call it in a handler and keep its answer in "
-                    . 'state, or use call()', file => $a->{file}, line => $line, col => 1);
+                    . 'state, use call(), or, when it needs no state, call it in a my before the markup and any if on state', file => $a->{file}, line => $line, col => 1);
             }
             return $js;
         };
 
+        # The definition, or the one of an island that has only a part of it ($variant: see PerlEmitter's _site_answers)
+        my $define = sub ($variant) {
+        my @def_parts;
+        my $wanted = sub ($group) { !$variant->{group} || $group == $variant->{group} };
+        my $mine = sub ($what) { grep { $wanted->($_->{here}{group}) } @{ $plan->{$what} } };
+
         # 1. Context bindings
-        if (@{ $plan->{context_vars} }) {
+        if (my @contexts = grep { !$variant->{no_context}{ $_->{name} } } @{ $plan->{context_vars} }) {
             $modules{context} = 1;
             my @cp;
-            for my $cv (@{ $plan->{context_vars} }) {
+            for my $cv (@contexts) {
                 my $key = $cv->{key_code};
                 $key =~ s/^\s+|\s+$//g;
                 $key =~ s/\A(['"])(.*)\1\z/$2/s;
@@ -119,7 +122,12 @@ sub emit ($self) {
         if (@{ $plan->{call_specs} }) {
             $modules{call} = 1;
             my @call_objs;
-            for my $spec (@{ $plan->{call_specs} }) {
+            for my $i (0 .. $#{ $plan->{call_specs} }) {
+                my $spec = $plan->{call_specs}[$i];
+                if ($variant->{no_call}{$i}) {
+                    push @call_objs, '{ vars: {}, url: () => "", lazy: true }';    # (the others keep their places)
+                    next;
+                }
                 $at->($spec);
                 my @fields;
                 my @vp;
@@ -151,9 +159,9 @@ sub emit ($self) {
         }
 
         # 4. Event handlers
-        if (@{ $plan->{events} }) {
+        if (my @items = $mine->('events')) {
             my @ev_objs;
-            for my $ev (@{ $plan->{events} }) {
+            for my $ev (@items) {
                 my $def_param = $ev->{event} eq 'mount' ? 'el' : 'e';
                 $at->($ev);
                 my $h = $p2j->emit_handler($ev->{code}, $def_param);
@@ -163,9 +171,9 @@ sub emit ($self) {
         }
 
         # 5. Text bindings
-        if (@{ $plan->{texts} }) {
+        if (my @items = $mine->('texts')) {
             my @tp;
-            for my $tx (@{ $plan->{texts} }) {
+            for my $tx (@items) {
                 $at->($tx);
                 push @tp, _j("$tx->{slot}") . ': (s, p) => (' . $sync_expr->($tx->{code}) . ')';
             }
@@ -173,9 +181,9 @@ sub emit ($self) {
         }
 
         # 6. Reactive attribute bindings
-        if (@{ $plan->{attrs} }) {
+        if (my @items = $mine->('attrs')) {
             my @ap;
-            for my $at_item (@{ $plan->{attrs} }) {
+            for my $at_item (@items) {
                 $at->($at_item);
                 my $at = $at_item;
                 push @ap, '{ el: ' . int($at->{el}) . ', attr: ' . _j($at->{attr}) . ', fn: (s, p) => (' . $sync_expr->($at->{code}) . ') }';
@@ -184,12 +192,18 @@ sub emit ($self) {
         }
 
         # 7. Dynamic JSX blocks
-        if (@{ $plan->{blocks} }) {
+        my @blocks = map { my $bl = $_; [ $bl->{slot}, $bl, sub { $p2j->emit_expr($bl->{code}) } ] } $mine->('blocks');
+        # (what is returned, when state chooses it)
+        for my $g (grep { $_->{block} && defined $_->{slot} && $wanted->($_) } @{ $plan->{flow}{groups} }) {
+            push @blocks, [ $g->{slot}, { line => $g->{sites}[0]{line} }, sub { $p2j->emit_flow($g->{flow}) } ];
+        }
+        if (@blocks) {
             $modules{blocks} = 1;
             my @bp;
-            for my $bl (@{ $plan->{blocks} }) {
-                $at->($bl);
-                push @bp, _j("$bl->{slot}") . ': (s, p) => (' . $sync_expr->($bl->{code}) . ')';
+            my %by_slot = map { $_->[0] => $_ } @blocks;
+            for my $bl (map { $by_slot{$_} // () } 1 .. $plan->{block_seq}) {
+                $at->($bl->[1]);
+                push @bp, _j("$bl->[0]") . ': (s, p) => (' . $sync_expr->($bl->[2]) . ')';
             }
             push @def_parts, 'blocks: { ' . join(', ', @bp) . ' }';
         }
@@ -199,8 +213,8 @@ sub emit ($self) {
             my @pp;
             for my $pb (@{ $plan->{page_bindings} }) {
                 $at->($pb);
-                my $external = defined($pb->{external_code}) ? ', external: (s, p) => ' . $p2j->emit_cond($pb->{external_code}) : '';
-                push @pp, '{ kind: ' . _j($pb->{kind}) . ', fn: (s, p) => (' . $sync_expr->($pb->{expr_code}) . ")$external }";
+                my $external = defined($pb->{ext}) ? ', external: (s, p) => ' . $p2j->emit_cond($pb->{ext}) : '';
+                push @pp, '{ kind: ' . _j($pb->{kind}) . ', fn: (s, p) => ' . $sync_expr->(sub { $p2j->emit_value($pb->{value}) }) . "$external }";
                 $modules{nav} = 1 if $pb->{kind} eq 'redirect';
             }
             push @def_parts, 'page: [ ' . join(', ', @pp) . ' ]';
@@ -212,6 +226,11 @@ sub emit ($self) {
             push @def_parts, 'nav: true';
         }
         $modules{nav} = 1 if $plan->{uses_nav};
+        return '{ ' . join(', ', @def_parts) . ' }';
+        };
+        my $reg_js = '__lyn.register(' . _j($name) . ', ' . $define->({}) . ");\n";
+        $reg_js .= '__lyn.register(' . _j($_->{name}) . ', ' . $define->($_) . ");\n" for @{ $plan->{variants} };
+        $p2j->check_sent;
 
         for my $m (@{ $p2j->used_modules }) {
             $modules{$m} = 1;
@@ -219,7 +238,6 @@ sub emit ($self) {
         $child_used{$_} = 1 for @{ $p2j->child_comps };
         $extern{$_} //= $p2j->extern_calls->{$_} for keys %{ $p2j->extern_calls };
 
-        my $reg_js = '__lyn.register(' . _j($name) . ', { ' . join(', ', @def_parts) . " });\n";
         $comp_js{$name} = $reg_js;
         $comp_meta{$name} = {
             interactive => 1,

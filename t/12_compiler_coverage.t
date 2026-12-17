@@ -175,7 +175,9 @@ LYNP
         type     => 'fragment',
         children => [ { type => 'expr', code => '$n' }, { type => 'element', tag => 'button', attrs => [ { name => 'onClick', kind => 'expr', value => 'sub {}' } ], children => [] } ],
     };
-    ok($pe->_jsx_reactive($frag_node, { n => 1 }), '_jsx_reactive inspects fragment');
+    $pe->{flow} = Lyn::Compiler::Flow->new;
+    my $n_is_state = { ctx => { scope => { '$n' => 1 }, store => { 1 => { k => 'state', name => 'n', react => 1 } } } };
+    ok($pe->_jsx_reactive($frag_node, $n_is_state), '_jsx_reactive inspects fragment');
     ok($pe->_jsx_has_events($frag_node), '_jsx_has_events inspects fragment');
     my ($rfn, $rargs) = Lyn::Compiler::PerlEmitter::_extract_rpc_call('123');
     is($rfn, undef, '_extract_rpc_call returns undef for non-call');

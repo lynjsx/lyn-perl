@@ -12,6 +12,7 @@ my @modules = qw(
     Lyn::Cli
     Lyn::Compiler::Analyzer
     Lyn::Compiler::FileCompiler
+    Lyn::Compiler::Flow
     Lyn::Compiler::JsEmitter
     Lyn::Compiler::JsxParser
     Lyn::Compiler::PerlEmitter

@@ -7,6 +7,7 @@ no warnings 'experimental::signatures';
 
 use Lyn::Errors;
 use Lyn::Compiler::JsxParser;
+use Lyn::Compiler::Flow;
 
 my %SERVER_ONLY_TOKENS = map { $_ => 1 } qw(
     open close sysopen unlink rename mkdir rmdir opendir readdir glob system exec
@@ -213,17 +214,6 @@ sub analyze ($self) {
         }
     }
 
-    # Prop-derived locals are only browser-computable when they call no server-side function
-    for my $comp (@components) {
-        $comp->{derived_vars} = [ grep {
-            my $dv = $_;
-            !$dv->{from_props} || !grep {
-                my $f = $fn_by_name{$_};
-                $f && !$f->{can_run_in_browser};
-            } ($dv->{expr_code} =~ /\b([a-z_][A-Za-z0-9_]*)\s*\(/g)
-        } @{ $comp->{derived_vars} } ];
-    }
-
     # Mark lowercase functions called inside handlers / call() callbacks / live() initializers as Server RPCs
     for my $comp (@components) {
         $self->_mark_server_calls($comp, \%fn_by_name);
@@ -242,152 +232,31 @@ sub analyze ($self) {
 }
 
 sub _analyze_component ($self, %args) {
-    my $body   = $args{body};
-    my @stmt_pos;
-    my $stmts  = _split_top_statements($body, \@stmt_pos);
+    my $body      = $args{body};
     my $body_line = $args{body_line} // $args{line} // 1;
-    my @stmt_lines = map { $body_line + (() = substr($body, 0, $_) =~ /\n/g) } @stmt_pos;
-
-    my (@state_vars, @context_vars, @live_vars, @call_specs, @derived_vars, @local_handlers, @page_bindings);
-    my %reactive;
-    my %prop_names = map { $_->{name} => 1 } @{ $args{params} // [] };
-    # Plain locals (`my $x = ...` that reads no state): the browser gets their value from the server, frozen, as it
-    # was when the page rendered. A local that a later statement changes and that depends on state can't be followed
-    # in the browser: the browser code that reads it is a compile error ($server_locals{name} says why).
-    my (%plain, %server_locals, %derived_at);
-
-    for my $si (0 .. $#$stmts) {
-        my $s = $stmts->[$si];
-        $s =~ s/^\s+|\s+$//g;
-        next unless length($s);
-
-        # A statement that changes an earlier local (`$acc += $_ for @{$items};`, `$x =~ s/a/b/;`, `push @$list, ...`)
-        if ($s !~ /\Amy\b/) {
-            for my $vn (grep { $plain{$_} || $derived_at{$_} } _changed_vars($s)) {
-                my $line = $stmt_lines[$si];
-                if ($derived_at{$vn} || _reads_any_var($s, \%reactive) || $s =~ /\bPage->path\b/) {
-                    $server_locals{$vn} //= "it is changed after its my, on line $line, from state; the browser "
-                        . "can't follow that: compute it in its my (my \$$vn = ...; with sum(), map, grep or join), or in a sub";
-                    $reactive{$vn} = 1;
-                    delete $plain{$vn};
-                    @derived_vars = grep { $_->{name} ne $vn } @derived_vars;
-                }
-            }
-        }
-
-        # 1. `my ($data, $status, $err, $loading, $run, $progress, $err_data, $code) = call(...);`
-        if ($s =~ /\Amy\s*\(([^)]+)\)\s*=\s*call\s*\((.*)\)\s*;?\z/s) {
-            my ($lhs, $call_args) = ($1, $2);
-            my $spec = _parse_call_spec($lhs, $call_args, $self->{file}, $args{line});
-            push @call_specs, $spec;
-            for my $v (values %{ $spec->{vars} }) {
-                $reactive{$v} = 1 if defined $v;
-            }
-            next;
-        }
-
-        # 2. `my $x = state(...);`
-        if ($s =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*state\s*\((.*)\)\s*;?\z/s) {
-            my ($vname, $init) = ($1, $2);
-            $init =~ s/^\s+|\s+$//g;
-            $init = 'undef' unless length($init);
-            push @state_vars, { name => $vname, init_code => $init };
-            $reactive{$vname} = 1;
-            next;
-        }
-
-        # 3. `my $x = context('key', default);`
-        if ($s =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*context\s*\((.*)\)\s*;?\z/s) {
-            my ($vname, $raw_args) = ($1, $2);
-            my @parts = _split_args($raw_args);
-            die Lyn::CompileError->new("context() requires a key", file => $self->{file}, line => $args{line}, col => 1)
-                unless @parts;
-            push @context_vars, {
-                name         => $vname,
-                key_code     => $parts[0],
-                default_code => $parts[1] // 'undef',
-            };
-            $reactive{$vname} = 1;
-            next;
-        }
-
-        # 4. `my $x = live('chan', expr);` or `my $x = live(list_tasks());`
-        if ($s =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*live\s*\((.*)\)\s*;?\z/s) {
-            my ($vname, $raw_args) = ($1, $2);
-            my @parts = _split_args($raw_args);
-            die Lyn::CompileError->new("live() requires at least 1 argument", file => $self->{file}, line => $args{line}, col => 1)
-                unless @parts;
-            if (@parts >= 2) {
-                push @live_vars, { name => $vname, channel_code => $parts[0], init_code => $parts[1] };
-            } else {
-                push @live_vars, { name => $vname, channel_code => undef, init_code => $parts[0] };
-            }
-            $reactive{$vname} = 1;
-            next;
-        }
-
-        # 5. Local handler closure: `my $inc = sub ($e) { ... };` or `my $inc = sub { ... };`
-        if ($s =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(sub\s*(?:\([^)]*\))?\s*\{.*\})\s*;?\z/s) {
-            push @local_handlers, { name => $1, code => $2 };
-            next;
-        }
-
-        # 6. Derived reactive local: `my $double = $count * 2;` (computed again in the browser); any other local is
-        # plain (its value is sent)
-        if ($s =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*(.+?))?\s*;?\z/s) {
-            my ($vname, $expr) = ($1, $2 // 'undef');
-            delete $server_locals{$vname};
-            if (_reads_any_var($expr, \%reactive) || $expr =~ /\bPage->path\b/) {
-                @derived_vars = grep { $_->{name} ne $vname } @derived_vars;
-                push @derived_vars, { name => $vname, expr_code => $expr };
-                $reactive{$vname} = 1;
-                $derived_at{$vname} = 1;
-                delete $plain{$vname};
-            } else {
-                delete $reactive{$vname};
-                delete $derived_at{$vname};
-                @derived_vars = grep { $_->{name} ne $vname } @derived_vars;
-                $plain{$vname} = 1;
-            }
-            next;
-        }
-
-        # 7. Reactive `Page->title(...)`, `Page->head(...)`, `Page->redirect(...)`
-        if ($s =~ /\APage->(title|head|redirect)\s*\((.*)\)\s*;?\z/s) {
-            my ($kind, $expr) = ($1, $2);
-            if (_reads_any_var($expr, \%reactive) || $expr =~ /\bPage->path\b/) {
-                my $external;
-                ($expr, $external) = _redirect_args($expr) if $kind eq 'redirect';
-                push @page_bindings, { kind => $kind, expr_code => $expr, external_code => $external };
-            }
-            next;
-        }
-    }
-
     my $uses_page_path = ($body =~ /\bPage->path\b/) ? 1 : 0;
-    my $has_events     = $self->_body_has_events($body);
     my $uses_nav       = ($uses_page_path || $body =~ /\bnavigate\s*\(/) ? 1 : 0;
+    my $is_interactive = ($uses_page_path || $self->_body_has_events($body)
+        || $body =~ /\bmy\s+\$\w+\s*=\s*(?:state|context|live)\s*\(|\bmy\s*\([^)]+\)\s*=\s*call\s*\(/) ? 1 : 0;
 
-    my $is_interactive = (@state_vars || @context_vars || @live_vars || @call_specs
-                          || @page_bindings || $has_events || $uses_page_path) ? 1 : 0;
+    # What the body computes and returns, followed through its ifs (see Lyn::Compiler::Flow)
+    my $flow = Lyn::Compiler::Flow->new(
+        file => $self->{file}, jsx => $self->{jsx}, name => $args{name}, line => $args{line}, interactive => $is_interactive,
+    )->analyze($body, $body_line, $args{params} // []);
 
     return {
         name           => $args{name},
         params         => $args{params},
         body           => $body,
-        stmts          => $stmts,
-        stmt_lines     => \@stmt_lines,
+        flow           => $flow,
         line           => $args{line},
         body_line      => $body_line,
-        state_vars     => \@state_vars,
-        context_vars   => \@context_vars,
-        live_vars      => \@live_vars,
-        call_specs     => \@call_specs,
-        derived_vars   => \@derived_vars,
-        server_locals  => \%server_locals,
-        plain_locals   => [ sort keys %plain ],
-        local_handlers => \@local_handlers,
-        page_bindings  => \@page_bindings,
+        state_vars     => $flow->{state_vars},
+        context_vars   => $flow->{context_vars},
+        live_vars      => $flow->{live_vars},
+        call_specs     => $flow->{call_specs},
+        local_handlers => $flow->{handlers},
+        page_bindings  => $flow->{effects},
         uses_page_path => $uses_page_path,
         is_interactive => $is_interactive,
         uses_blocks    => 0,
@@ -707,31 +576,6 @@ sub _unquote ($s) {
     return $s;
 }
 
-# The scalar variables a statement assigns or changes in place: `$x = ...`, `$x .= ...`, `$x++`, `$x =~ s///`,
-# `$x->{k} = ...`, `push @{$x}, ...`, `push @$x, ...`, `my ($a, $x) = ...`
-sub _changed_vars ($s) {
-    my %out;
-    my $tail = qr/(?:->\s*(?:\{[^{}]*\}|\[[^\[\]]*\]))*/;
-    $out{$1} = 1 while $s =~ /\$([A-Za-z_]\w*)$tail\s*(?:\*\*|\/\/|\|\||&&|<<|>>|[-+*\/.x%|&^])?=(?![=~>])/g;
-    $out{$1} = 1 while $s =~ /\$([A-Za-z_]\w*)$tail\s*(?:\+\+|--)/g;
-    $out{$1} = 1 while $s =~ /(?:\+\+|--)\s*\$([A-Za-z_]\w*)/g;
-    $out{$1} = 1 while $s =~ /\$([A-Za-z_]\w*)$tail\s*=~\s*(?:s|tr|y)\W/g;
-    $out{$1} = 1 while $s =~ /\b(?:push|unshift|pop|shift|splice|delete)\s*\(?\s*\@\{?\s*\$([A-Za-z_]\w*)/g;
-    $out{$1} = 1 while $s =~ /\b(?:delete)\s*\(?\s*\$([A-Za-z_]\w*)\s*->/g;
-    if ($s =~ /\A\s*(?:my\s*)?\(([^()]*)\)\s*=(?!=)/) {
-        $out{$1} = 1 for $1 =~ /\$([A-Za-z_]\w*)/g;
-    }
-    return keys %out;
-}
-
-sub _reads_any_var ($expr, $set) {
-    return 0 unless %$set;
-    while ($expr =~ /\$([A-Za-z_][A-Za-z0-9_]*)/g) {
-        return 1 if $set->{$1};
-    }
-    return 0;
-}
-
 # Where a regex or quote-like literal starting at $i ends (`/re/`, `m{re}`, `s/a/b/g`, `qr(...)`, `tr/a/b/`, `q(...)`,
 # `qw(...)`), or -1 when none starts there. A `/` is a regex where a term is expected (not after a variable, a number
 # or a closing bracket), so `#`, `;`, `,` and brackets inside it are not read as code.
@@ -822,11 +666,16 @@ sub _find_matching_brace ($src, $open_pos) {
     return -1;
 }
 
+# Set while a component's body is read: a block, a label and given/when are statements that need no `;` after them
+our $BLOCK_STATEMENTS = 0;
+
 sub _read_statement ($src, $start) {
     my $len = length($src);
     my ($pd, $bd, $sd) = (0, 0, 0);
     my $i = $start;
     my $compound = (substr($src, $start, 200) =~ /\A(?:(?:if|unless)\s*\(|(?:for|foreach|while|until)\b)/) ? 1 : 0;
+    $compound ||= 1 if $BLOCK_STATEMENTS
+        && substr($src, $start, 200) =~ /\A(?:\{|(?:given|when)\s*\(|(?:default|try)\s*\{|[A-Za-z_]\w*\s*:(?!:)\s*(?:\{|for|while|until))/;
     while ($i < $len) {
         my $c = substr($src, $i, 1);
         if ($c eq '#' && ($i == 0 || substr($src, $i - 1, 1) ne '$')) { # (`$#array` is no comment)
@@ -856,7 +705,7 @@ sub _read_statement ($src, $start) {
             # A compound `if (...) { ... } [elsif/else ...]` statement ends at its last block, without a `;`
             if ($pd == 0 && $bd == 0 && $sd == 0 && $compound) {
                 my $rest = substr($src, $i + 1);
-                if ($rest !~ /\A(?:\s|#[^\n]*)*(?:elsif|else|continue)\b/) {
+                if ($rest !~ /\A(?:\s|#[^\n]*)*(?:elsif|else|continue|catch|finally)\b/) {
                     $rest =~ /\A[ \t]*;?/;
                     my $end = $i + 1 + length($&);
                     return (substr($src, $start, $end - $start), $end);

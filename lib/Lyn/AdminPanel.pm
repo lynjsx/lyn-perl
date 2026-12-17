@@ -7,6 +7,7 @@ no warnings 'experimental::signatures';
 
 use B ();
 use B::Deparse ();
+use Digest::SHA ();
 use JSON::PP ();
 use Scalar::Util qw(blessed);
 use Time::HiRes qw(time);
@@ -29,11 +30,23 @@ use constant {
 };
 
 my $JSON = JSON::PP->new->utf8(0)->allow_nonref(1)->convert_blessed(1);
-my %LOGIN_BUCKETS;
+my %LOGIN_BUCKETS;      # client address => times of its attempts
+my %ACCOUNT_BUCKETS;    # account => times of failed attempts
 my $DUMMY_HASH;
 
+# Roles that administer everything, for the dev sign-in list and for managing roles and permissions
+my %ADMIN_ROLES = map { $_ => 1 } qw(admin super superadmin super_admin owner);
+
+use constant {
+    LOGIN_PER_ADDRESS => 10,     # attempts per client address in a minute
+    LOGIN_PER_ACCOUNT => 30,     # failed attempts per account in 15 minutes, whatever the address
+    ACCOUNT_WINDOW    => 900,
+    MAX_LOGIN_BODY    => 65_536,
+};
+
 sub reset_rate_limits ($class = __PACKAGE__) {
-    %LOGIN_BUCKETS = ();
+    %LOGIN_BUCKETS   = ();
+    %ACCOUNT_BUCKETS = ();
     return 1;
 }
 
@@ -56,6 +69,7 @@ sub new ($class, %opts) {
         title              => $opts{title} // 'Lyn Admin',
         guard              => $opts{guard},
         ability            => $opts{ability},
+        rbac_ability       => $opts{rbac_ability},
         authenticate       => $opts{authenticate},
         built_in_login     => exists($opts{built_in_login}) ? ($opts{built_in_login} ? 1 : 0) : 1,
         require_login      => exists($opts{require_login}) ? (defined($opts{require_login}) ? ($opts{require_login} ? 1 : 0) : undef) : undef,
@@ -80,10 +94,53 @@ sub decode_admin_cookie ($class_or_self, $req) {
     my $hdr = $req->header('cookie') // '';
     my $cname = COOKIE_NAME;
     if ($hdr =~ /(?:^|;\s*)\Q$cname\E=([^;]+)/) {
-        my $data = Lyn::Auth->decode_session($1, purpose => 'lyn.admin');
-        return $data if ref($data) eq 'HASH' && $data->{_lyn_admin};
+        my $token = $1;
+        my $seen  = $req->{_lyn_admin_session};    # the account is read once per request
+        return $seen->{data} if $seen && $seen->{token} eq $token;
+        my $data = Lyn::Auth->decode_session($token, purpose => 'lyn.admin');
+        $data = (ref($data) eq 'HASH' && $data->{_lyn_admin}) ? _current_account($data) : undef;
+        $req->{_lyn_admin_session} = { token => $token, data => $data };
+        return $data;
     }
     return undef;
+}
+
+# The signed-in account as it is now, or undef when it may no longer use this session. The token alone would keep
+# a removed or demoted administrator in for as long as it lasts, and survive a password change.
+#   _src db:  the users row, read again: it must exist and have the password it had at login
+#   _src env: LYN_ADMIN_PASSWORD(_HASH) must be unchanged
+#   _src dev: the localhost picker: never in production, and the account must still have an admin role
+# Accounts from an `authenticate` callback are the app's own: Lyn::Auth->revoke_user_sessions($id) ends theirs.
+sub _current_account ($data) {
+    my $src = $data->{_src} // 'app';
+    return $data if $src eq 'app';
+    if ($src eq 'db') {
+        my $row = eval { Lyn::Db->table(Lyn::Auth->table_name)->where(Lyn::Auth->id_column, $data->{id})->first };
+        return undef unless ref($row) eq 'HASH'
+            && Lyn::Auth->secure_compare(_fingerprint('db', _stored_password($row)), $data->{_fp} // '');
+        return { %$data, %{ _normalize_user($row) } };
+    }
+    if ($src eq 'env') {
+        return Lyn::Auth->secure_compare(_env_fingerprint(), $data->{_fp} // '') ? $data : undef;
+    }
+    return undef if $src ne 'dev' || Lyn::Env->is_production;
+    my $acc = Lyn::Auth->find_account(id => $data->{id}) // return undef;
+    return undef unless $ADMIN_ROLES{ lc(_trim($acc->{role} // '')) };
+    return { %$data, %{ _normalize_user($acc) } };
+}
+
+sub _stored_password ($row) {
+    return $row->{ Lyn::Auth->password_column } // $row->{password_hash} // $row->{password};
+}
+
+sub _fingerprint ($kind, @parts) {
+    my $text = join("\0", 'lyn.admin.fp', $kind, map { $_ // '' } @parts);
+    utf8::encode($text);
+    return substr(Digest::SHA::hmac_sha256_hex($text, Lyn::Auth->secret), 0, 32);
+}
+
+sub _env_fingerprint () {
+    return _fingerprint('env', map { Lyn::Env->get($_) } qw(LYN_ADMIN_EMAIL LYN_ADMIN_USER LYN_ADMIN_PASSWORD_HASH LYN_ADMIN_PASSWORD));
 }
 
 sub handle ($self, $req, $raw_peer = undef) {
@@ -944,7 +1001,40 @@ sub _bind_invoke_args ($params, $args, $req, $is_registered) {
 # -----------------------------------------------------------------------------
 # RBAC APIs
 
+# Managing roles and groups hands out access, so being let into the console is not enough. With `rbac_ability` set,
+# its holders manage everything and nobody else anything. Without it, administrators (an admin role, or the `*`
+# permission) manage everything; any other account can only touch roles and groups whose permissions it holds
+# itself, before and after the change, so it can neither raise its own access nor change a role above its own.
+sub _may_manage ($self, $req, @permissions) {
+    my $user = $self->_active_admin_user($req);
+    if (defined $self->{rbac_ability}) {
+        return 1 if !defined($user) && $self->{allow_loopback_dev} && !$self->_has_explicit_security;
+        return Lyn::Auth->allows($self->{rbac_ability}, $user) ? 1 : 0;
+    }
+    return 1 unless defined $user;    # no account to measure: the guard, or localhost in development, decided
+    return 1 if $ADMIN_ROLES{ lc(_trim($user->{role} // '')) } || Lyn::Permissions::allowed('*', $user);
+    # split_keys: a stored "a|b" grants both, while allowed("a|b") asks for either
+    return (grep { !Lyn::Permissions::allowed($_, $user) } map { @{ Lyn::Permissions::split_keys($_) } } @permissions) ? 0 : 1;
+}
+
+sub _rbac_refused ($self) {
+    return Lyn::Http::Response->json({
+        ok    => JSON::PP::false,
+        error => defined($self->{rbac_ability})
+            ? "Managing roles and permissions requires '$self->{rbac_ability}'."
+            : 'You can only manage roles, groups and permissions within the access you have yourself.',
+    }, status => 403);
+}
+
+# Every permission the given roles grant; dies for a role that doesn't exist (a group holding the id of a role
+# created later would silently get that role)
+sub _permissions_of_roles ($self, @ids) {
+    my %roles = map { $_->{id} => $_ } @{ Lyn::Permissions->list_roles };
+    return map { @{ ($roles{$_} // die "Role #$_ not found.\n")->{permissions} // [] } } @ids;
+}
+
 sub _api_rbac_state ($self, $req) {
+    return $self->_rbac_refused if defined($self->{rbac_ability}) && !$self->_may_manage($req);
     if ($req->method ne 'GET') {
         return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Method Not Allowed' }, status => 405, headers => { 'Allow' => 'GET' });
     }
@@ -973,6 +1063,7 @@ sub _api_rbac_permissions ($self, $req) {
         my $body = $req->json;
         return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'JSON payload required' }, status => 400)
             unless ref($body) eq 'HASH';
+        return $self->_rbac_refused unless $self->_may_manage($req, $body->{key} // '');
         my $saved = Lyn::Permissions->save_custom_permission(
             $body->{key} // '',
             label       => $body->{label}       // '',
@@ -984,6 +1075,7 @@ sub _api_rbac_permissions ($self, $req) {
     if ($req->method eq 'DELETE') {
         my $body = $req->json;
         my $key  = ref($body) eq 'HASH' ? ($body->{key} // '') : ($req->query('key') // '');
+        return $self->_rbac_refused unless $self->_may_manage($req, $key);    # (it is taken from every role)
         my $del  = Lyn::Permissions->delete_custom_permission($key);
         return Lyn::Http::Response->json({ ok => JSON::PP::true, deleted => $del ? JSON::PP::true : JSON::PP::false });
     }
@@ -1001,6 +1093,8 @@ sub _api_rbac_roles ($self, $req) {
         my $desc  = $body->{description} // '';
         my $perms = ref($body->{permissions}) eq 'ARRAY' ? [ map { "$_" } @{ $body->{permissions} } ] : [];
 
+        return $self->_rbac_refused
+            unless $self->_may_manage($req, @$perms, (defined($id) ? $self->_permissions_of_roles($id) : ()));
         my $role = defined($id)
             ? Lyn::Permissions->update_role($id, name => $name, description => $desc, permissions => $perms, slug => $slug)
             : Lyn::Permissions->create_role($name, slug => $slug, description => $desc, permissions => $perms);
@@ -1011,6 +1105,8 @@ sub _api_rbac_roles ($self, $req) {
         my $id   = int((ref($body) eq 'HASH' ? $body->{id} : $req->query('id')) // 0);
         return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Role id is required' }, status => 400)
             unless $id > 0;
+        my $had = Lyn::Permissions->get_role($id);
+        return $self->_rbac_refused unless $self->_may_manage($req, $had ? @{ $had->{permissions} } : ());
         my $del = Lyn::Permissions->delete_role($id);
         return Lyn::Http::Response->json({ ok => JSON::PP::true, deleted => $del ? JSON::PP::true : JSON::PP::false });
     }
@@ -1029,6 +1125,9 @@ sub _api_rbac_groups ($self, $req) {
         my $role_ids   = ref($body->{roleIds})   eq 'ARRAY' ? [ map { int($_) } @{ $body->{roleIds} } ]   : [];
         my $member_ids = ref($body->{memberIds}) eq 'ARRAY' ? [ map { "$_" }    @{ $body->{memberIds} } ] : [];
 
+        my $old = defined($id) ? Lyn::Permissions->get_user_group($id) : undef;
+        return $self->_rbac_refused
+            unless $self->_may_manage($req, $self->_permissions_of_roles(@$role_ids), $old ? @{ $old->{effectivePermissions} } : ());
         my $group = defined($id)
             ? Lyn::Permissions->update_user_group($id, name => $name, description => $desc, role_ids => $role_ids, member_ids => $member_ids, slug => $slug)
             : Lyn::Permissions->create_user_group($name, slug => $slug, description => $desc, role_ids => $role_ids, member_ids => $member_ids);
@@ -1039,6 +1138,8 @@ sub _api_rbac_groups ($self, $req) {
         my $id   = int((ref($body) eq 'HASH' ? $body->{id} : $req->query('id')) // 0);
         return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'User group id is required' }, status => 400)
             unless $id > 0;
+        my $old = Lyn::Permissions->get_user_group($id);
+        return $self->_rbac_refused unless $self->_may_manage($req, $old ? @{ $old->{effectivePermissions} } : ());
         my $del = Lyn::Permissions->delete_user_group($id);
         return Lyn::Http::Response->json({ ok => JSON::PP::true, deleted => $del ? JSON::PP::true : JSON::PP::false });
     }
@@ -1049,6 +1150,7 @@ sub _api_rbac_inspect ($self, $req) {
     if ($req->method ne 'GET') {
         return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Method Not Allowed' }, status => 405, headers => { 'Allow' => 'GET' });
     }
+    return $self->_rbac_refused if defined($self->{rbac_ability}) && !$self->_may_manage($req);
     my $uid_raw = _trim($req->query('userId') // '');
     return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Specify userId' }, status => 400)
         unless length($uid_raw);
@@ -1061,6 +1163,8 @@ sub _api_rbac_inspect ($self, $req) {
             allowed => Lyn::Permissions->allowed($chk, $info->{user}) ? JSON::PP::true : JSON::PP::false,
         };
     }
+    # Only who it is: the users row may hold API tokens, reset codes and the like
+    $info->{user} = _normalize_user($info->{user});
     return Lyn::Http::Response->json({ ok => JSON::PP::true, %$info });
 }
 
@@ -1206,21 +1310,13 @@ sub _access_error ($self, $req, $is_api, $raw_peer) {
     return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Forbidden' }, status => 403);
 }
 
-sub _login_rate_attempt ($ip) {
+# Counts a sign-in attempt. Returns (1, 0), or (0, seconds to wait) when there were $max within $window seconds.
+sub _count_attempt ($buckets, $key, $max, $window) {
     my $now = time();
-    my $key = 'lyn_admin_login:' . ($ip // '127.0.0.1');
-    # Bounded memory: drop idle buckets once the table grows; under a flood of new IPs, refuse new ones
-    if (!$LOGIN_BUCKETS{$key} && keys(%LOGIN_BUCKETS) >= 10_000) {
-        for my $k (keys %LOGIN_BUCKETS) {
-            my $b = $LOGIN_BUCKETS{$k};
-            delete $LOGIN_BUCKETS{$k} if !@$b || $b->[-1] <= $now - 60;
-        }
-        return (0, 60) if keys(%LOGIN_BUCKETS) >= 10_000;
-    }
-    my $bucket = $LOGIN_BUCKETS{$key} //= [];
-    @$bucket = grep { $_ > $now - 60 } @$bucket;
-    if (@$bucket >= 10) {
-        my $retry = int(60 - ($now - $bucket->[0])) + 1;
+    my $bucket = $buckets->{$key} //= [];
+    @$bucket = grep { $_ > $now - $window } @$bucket;
+    if (@$bucket >= $max) {
+        my $retry = int($window - ($now - $bucket->[0])) + 1;
         $retry = 1 if $retry < 1;
         return (0, $retry);
     }
@@ -1228,28 +1324,58 @@ sub _login_rate_attempt ($ip) {
     return (1, 0);
 }
 
+sub _login_rate_attempt ($ip) {
+    my $key = $ip // '127.0.0.1';
+    # Bounded memory: drop idle buckets once the table grows; under a flood of new IPs, refuse new ones
+    if (!$LOGIN_BUCKETS{$key} && keys(%LOGIN_BUCKETS) >= 10_000) {
+        my $old = time() - 60;
+        delete @LOGIN_BUCKETS{ grep { my $b = $LOGIN_BUCKETS{$_}; !@$b || $b->[-1] <= $old } keys %LOGIN_BUCKETS };
+        return (0, 60) if keys(%LOGIN_BUCKETS) >= 10_000;
+    }
+    return _count_attempt(\%LOGIN_BUCKETS, $key, LOGIN_PER_ADDRESS, 60);
+}
+
+sub _account_attempt ($key) {
+    # Bounded too, but made-up account names must not lock anybody out: the least used buckets go
+    if (!$ACCOUNT_BUCKETS{$key} && keys(%ACCOUNT_BUCKETS) >= 10_000) {
+        my $old = time() - ACCOUNT_WINDOW;
+        delete @ACCOUNT_BUCKETS{ grep { my $b = $ACCOUNT_BUCKETS{$_}; @$b < 3 || $b->[-1] <= $old } keys %ACCOUNT_BUCKETS };
+    }
+    return _count_attempt(\%ACCOUNT_BUCKETS, $key, LOGIN_PER_ACCOUNT, ACCOUNT_WINDOW);
+}
+
 sub _api_login ($self, $req) {
     if ($req->method ne 'POST') {
         return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Method Not Allowed' }, status => 405, headers => { 'Allow' => 'POST' });
     }
 
-    my ($allowed, $retry) = _login_rate_attempt($req->remote_addr);
-    unless ($allowed) {
+    my $too_many = sub ($retry) {
         return Lyn::Http::Response->json(
             { ok => JSON::PP::false, error => "Too many login attempts. Try again in ${retry}s." },
             status  => 429,
             headers => { 'Retry-After' => "$retry" },
         );
-    }
+    };
+    my ($allowed, $retry) = _login_rate_attempt($req->remote_addr);
+    return $too_many->($retry) unless $allowed;
 
+    return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Request body too large' }, status => 413)
+        if length($req->raw_body // '') > MAX_LOGIN_BODY;
     my $payload  = $req->json;
-    my $identity = ref($payload) eq 'HASH' ? _trim($payload->{email} // $payload->{username} // '') : '';
-    my $password = ref($payload) eq 'HASH' ? ($payload->{password} // '') : '';
-    if ($identity eq '' || $password eq '') {
+    my $identity = ref($payload) eq 'HASH' ? $payload->{email} // $payload->{username} // '' : '';
+    my $password = ref($payload) eq 'HASH' ? $payload->{password} // '' : '';
+    $identity = ref($identity) ? '' : _trim($identity);
+    if ($identity eq '' || ref($password) || $password eq '') {
         return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Email/username and password are required.' }, status => 422);
     }
 
+    # The account too: guesses for one account can come from any number of addresses
+    my $account_key = Digest::SHA::sha1_hex(do { my $k = lc($identity); utf8::encode($k); $k });
+    ($allowed, $retry) = _account_attempt($account_key);
+    return $too_many->($retry) unless $allowed;
+
     my $user;
+    my %session = (_src => 'app');
     if (ref($self->{authenticate}) eq 'CODE') {
         my $res = $self->{authenticate}->($identity, $password, $req);
         if (ref($res) eq 'HASH') {
@@ -1270,6 +1396,7 @@ sub _api_login ($self, $req) {
         }
         if ($user_ok && $pass_ok) {
             $user = { id => 'env-admin', name => $env_user, email => $env_user, role => 'admin' };
+            %session = (_src => 'env', _fp => _env_fingerprint());
         }
     } elsif ($self->_has_db_users_table) {
         my $table  = Lyn::Auth->table_name;
@@ -1283,7 +1410,7 @@ sub _api_login ($self, $req) {
         if (!defined($row) && $cols{username}) {
             $row = Lyn::Db->table($table)->where($cols{username}, $identity)->first;
         }
-        my $stored = defined($row) ? ($row->{$pw_col} // $row->{password_hash} // $row->{password}) : undef;
+        my $stored = defined($row) ? _stored_password($row) : undef;
         if (!defined($row) || !defined($stored) || !length("$stored")) {
             # Unknown account: spend the same work as a real check (default cost), so response time does not
             # reveal which emails exist. The dummy never matches (its digest is not derived from a password).
@@ -1292,13 +1419,15 @@ sub _api_login ($self, $req) {
             Lyn::Auth->verify_password($password, $DUMMY_HASH);
         } elsif (Lyn::Auth->verify_password($password, "$stored")) {
             $user = _normalize_user($row);
+            %session = (_src => 'db', _fp => _fingerprint('db', "$stored"));
             # Rehash on login when the stored hash uses older (cheaper) parameters
             my $col = exists($row->{$pw_col}) ? $pw_col : exists($row->{password_hash}) ? 'password_hash' : 'password';
             my $id_col = Lyn::Auth->id_column;
             if (Lyn::Auth->needs_rehash("$stored") && defined($row->{$id_col})) {
                 eval {
-                    Lyn::Db->table($table)->where($id_col, $row->{$id_col})
-                        ->update({ $col => Lyn::Auth->hash_password($password) });
+                    my $fresh = Lyn::Auth->hash_password($password);
+                    Lyn::Db->table($table)->where($id_col, $row->{$id_col})->update({ $col => $fresh });
+                    $session{_fp} = _fingerprint('db', $fresh);
                     1;
                 } or warn "[lyn] admin login: password rehash failed: $@";
             }
@@ -1322,8 +1451,11 @@ sub _api_login ($self, $req) {
         );
     }
 
-    delete $LOGIN_BUCKETS{ 'lyn_admin_login:' . ($req->remote_addr // '127.0.0.1') };
-    my $tok    = Lyn::Auth->encode_session({ %$user, _lyn_admin => 1 }, purpose => 'lyn.admin');
+    # Only this attempt is forgiven: somebody with an account of their own could otherwise reset the address count
+    # between guesses at another one
+    delete $ACCOUNT_BUCKETS{$account_key};
+    pop @{ $LOGIN_BUCKETS{ $req->remote_addr // '127.0.0.1' } // [] };
+    my $tok    = Lyn::Auth->encode_session({ %$user, %session, _lyn_admin => 1 }, purpose => 'lyn.admin');
     my $cookie = Lyn::Auth->session_cookie($tok, cookie_name => COOKIE_NAME);
 
     return Lyn::Http::Response->json(
@@ -1374,7 +1506,7 @@ sub _api_dev_login ($self, $req, $raw_peer) {
     }
 
     my $user   = _normalize_user($picked);
-    my $tok    = Lyn::Auth->encode_session({ %$user, _lyn_admin => 1 }, purpose => 'lyn.admin');
+    my $tok    = Lyn::Auth->encode_session({ %$user, _src => 'dev', _lyn_admin => 1 }, purpose => 'lyn.admin');
     my $cookie = Lyn::Auth->session_cookie($tok, cookie_name => COOKIE_NAME);
     Lyn::Auth->clear_cache;
 
@@ -1388,18 +1520,21 @@ sub _is_local_dev_quick_login_allowed ($self, $req, $raw_peer) {
     return 0 unless $self->{allow_loopback_dev};
     return 0 if Lyn::Env->is_production;
     return 0 if _is_proxied($req);
+    # A web page under a name that resolves to 127.0.0.1 (DNS rebinding) sends its own name as Host. The general
+    # check (_host_error) lets any Host through once an ability or login is configured.
+    my $host = _host_name($req->header('host'));
+    return 0 if defined($host) && $host ne 'localhost' && $host !~ /\.localhost\z/ && !_is_loopback_ip($host);
     return _is_loopback_ip($raw_peer // $req->remote_addr // '');
 }
 
 sub _dev_admin_accounts ($self, $req, $raw_peer) {
     return [] unless $self->_is_local_dev_quick_login_allowed($req, $raw_peer);
     my $all = Lyn::Auth->impersonatable_accounts(50);
-    my %ok_roles = map { $_ => 1 } qw(admin super superadmin super_admin owner);
     my @admins;
     for my $acc (@$all) {
         next unless ref($acc) eq 'HASH';
         my $role = lc(_trim($acc->{role} // ''));
-        next unless $ok_roles{$role};
+        next unless $ADMIN_ROLES{$role};
         push @admins, $acc;
     }
     return \@admins;
@@ -1478,7 +1613,7 @@ sub _expects_json ($req) {
 }
 
 sub _is_proxied ($req) {
-    return (defined($req->header('x-forwarded-for')) || defined($req->header('forwarded')) || defined($req->header('x-real-ip'))) ? 1 : 0;
+    return $req->is_proxied;
 }
 
 sub _is_loopback_ip ($ip) {
@@ -4523,7 +4658,13 @@ function exportCsv(id) {
   const rows = extractRows(stOf(id).result);
   if (!rows || !rows.length || typeof rows[0] !== 'object') return;
   const cols = Object.keys(rows[0]);
-  const escCsv = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  // Spreadsheets run a cell that starts with = + - @ (or a tab or CR before one) as a formula, quoted or not. A
+  // leading ' makes it text; plain numbers keep their sign.
+  const escCsv = v => {
+    let s = String(v ?? '');
+    if (/^[=+\-@\t\r\n]/.test(s) && !/^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(s)) s = "'" + s;
+    return '"' + s.replace(/"/g, '""') + '"';
+  };
   const lines = [cols.map(escCsv).join(','), ...rows.map(r => cols.map(c => escCsv(typeof r[c] === 'object' && r[c] !== null ? JSON.stringify(r[c]) : r[c])).join(','))];
   const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
   const a = document.createElement('a');

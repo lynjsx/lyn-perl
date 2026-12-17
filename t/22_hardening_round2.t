@@ -1,0 +1,491 @@
+use v5.34;
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+use Test::More;
+use File::Temp qw(tempdir);
+use JSON::PP qw(decode_json encode_json);
+use Time::HiRes qw(time sleep);
+
+use Lyn::AdminPanel;
+use Lyn::Auth;
+use Lyn::Cache;
+use Lyn::Config;
+use Lyn::Db;
+use Lyn::Env;
+use Lyn::Http::App;
+use Lyn::Http::Request;
+use Lyn::Http::Response;
+use Lyn::Mail;
+use Lyn::Permissions;
+use Lyn::Queue;
+use Lyn::Service;
+use Lyn::Testing::AppTester;
+
+# Second hardening round (feedback/hardening-round2.md). Each subtest failed on v0.7.0.
+
+delete @ENV{qw(LYN_ENV APP_ENV PLACK_ENV MOJO_MODE LYN_SPLIT_ROLE LYN_SERVICE_SECRET LYN_ADMIN_PASSWORD
+    LYN_ADMIN_PASSWORD_HASH LYN_ADMIN_EMAIL LYN_ADMIN_USER LYN_ADMIN_HOSTS)};
+$ENV{LYN_APP_SECRET} = 'round2-test-secret-0123456789abcdef0123';
+
+sub project_dir (%files) {
+    my $dir = tempdir(CLEANUP => 1);
+    mkdir "$dir/ui"; mkdir "$dir/ui/pages";
+    for my $name (keys %files) {
+        open my $fh, '>:encoding(UTF-8)', "$dir/$name" or die "$name: $!";
+        print $fh $files{$name};
+        close $fh;
+    }
+    return $dir;
+}
+
+sub fresh_state () {
+    Lyn::Auth->reset;
+    Lyn::Permissions->reset;
+    Lyn::Db->reset;
+    Lyn::Cache->reset;
+    Lyn::AdminPanel->reset_rate_limits;
+}
+
+# A subtest that reports a die as a failure, so the rest of the file still runs
+sub check ($name, $cb) {
+    subtest $name => sub {
+        fresh_state();
+        eval { $cb->(); 1 } or fail("died: $@");
+        fresh_state();
+    };
+}
+
+my $DIR = project_dir('ui/pages/index.lynp' => <<'LYNP');
+route('/api/sign-in', methods => ['POST']);
+sub sign_in() { Auth->login({ id => 7, name => 'Ada', role => 'admin' }); return { ok => 1 }; }
+
+route('/api/whoami');
+sub whoami() { my $u = Auth->user; return { name => $u ? $u->{name} : undef }; }
+
+route('/api/two-cookies', methods => ['POST']);
+sub two_cookies() {
+    my $res = Lyn::Http::Response->json({ ok => 1 });
+    $res->set_header('Set-Cookie', Lyn::Auth->clear_session_cookie);
+    $res->set_header('Set-Cookie', 'notice=bye; Path=/');
+    return $res;
+}
+
+route('/api/boom');
+sub boom($msg = '') { die "bad value: $msg\n"; }
+
+permission('reports.view');
+sub report() { return 'report'; }
+
+sub Home() {
+    my $n = 0;
+    return (<div><p>Hello {Auth->user ? Auth->user->{name} : 'guest'}</p><button onClick={sub { report(); }}>r</button></div>);
+}
+LYNP
+
+sub tester (%opts) { Lyn::Testing::AppTester->new(app => Lyn::Http::App->new(root => $DIR, %opts)) }
+
+# ------------------------------------------------------------------------------------------------ sessions
+
+check 'H-45 a login in one request is not the user of the next request' => sub {
+    my $t = tester(dev => 1);
+    $t->post_json('/api/sign-in', {});
+    is($t->get('/api/whoami')->json_body->{name}, undef, 'the next visitor is a guest');
+    Lyn::Auth->login({ id => 1, name => 'Cli' });
+    is($t->get('/api/whoami')->json_body->{name}, 'Cli', 'a login made outside a request (tests, scripts) still counts');
+};
+
+check 'H-36 a long password costs no more than a short one' => sub {
+    my $hash = Lyn::Auth->hash_password('x', iterations => 1000);
+    my $t0 = time;
+    ok(!Lyn::Auth->verify_password('a' x 1_000_000, $hash), '1 MB password is refused');
+    cmp_ok(time - $t0, '<', 0.5, 'quickly (1.7 s for 1,000 iterations before, 600 times that with the default cost)');
+    is(Lyn::Auth::_pbkdf2_sha256('x' x 100, 'salt', 1000), 'afc5c595f05f2cd6c1ddd7bc2628ea4c5df74508996952bb4864d4047eae2500',
+        'the hash of a long password is unchanged (PBKDF2 as elsewhere)');
+    my $emoji = "p\x{1F600}ss";
+    ok(Lyn::Auth->verify_password($emoji, Lyn::Auth->hash_password($emoji, iterations => 1000)), 'any Unicode password works');
+};
+
+check 'H-53 emptying the cache keeps sign-outs and used nonces' => sub {
+    for my $store (Lyn::Cache::MemoryStore->new, Lyn::Cache::FileStore->new(tempdir(CLEANUP => 1))) {
+        Lyn::Cache->use_store($store);
+        my $one  = Lyn::Auth->encode_session({ id => 1 });
+        my $long = Lyn::Auth->encode_session({ id => 2 }, ttl => 90 * 86_400);
+        Lyn::Auth->revoke_session($one);
+        Lyn::Auth->revoke_user_sessions(2);
+        Lyn::Cache->put('page', 'x');
+        Lyn::Cache->flush;
+        is(Lyn::Cache->get('page'), undef, ref($store) . ': flush empties the cache');
+        is(Lyn::Auth->decode_session($one),  undef, 'a signed-out token stays signed out');
+        is(Lyn::Auth->decode_session($long), undef, '"sign out everywhere" too');
+    }
+};
+
+check 'H-53 "sign out everywhere" outlives a 90 day session' => sub {
+    my $tok = Lyn::Auth->encode_session({ id => 2 }, ttl => 90 * 86_400);
+    Lyn::Auth->revoke_user_sessions(2);
+    my ($e) = values %{ Lyn::Cache->store->{data} };
+    cmp_ok($e->{exp} - time, '>', 90 * 86_400, 'the revocation is remembered longer than the session lasts');
+};
+
+check 'H-38 two cookies in one response are both sent' => sub {
+    my $res = tester(dev => 1)->post_json('/api/two-cookies', {})->{response} // Lyn::Http::App->new(root => $DIR, dev => 1)->handle(
+        Lyn::Http::Request->new(method => 'POST', path => '/api/two-cookies'));
+    my @h = @{ $res->to_psgi->[1] };
+    my @c = map { $h[$_ * 2 + 1] } grep { $h[$_ * 2] eq 'Set-Cookie' } 0 .. $#h / 2;
+    is(scalar(grep { /\Alyn_session=;/ } @c), 1, 'the cookie that ends the session');
+    is(scalar(grep { /\Anotice=bye/ } @c), 1, 'and the other one');
+    $res->set_header('Set-Cookie', 'notice=2');
+    is(scalar(grep { /\Anotice=/ } $res->cookies), 1, 'the same name replaces');
+};
+
+# ------------------------------------------------------------------------------------------------ caching, logs
+
+check 'H-39 what is made for one visitor is not for shared caches' => sub {
+    my $app = Lyn::Http::App->new(root => $DIR, dev => 1);
+    my $cc = sub (%o) { $app->handle(Lyn::Http::Request->new(%o))->header('Cache-Control') };
+    is($cc->(path => '/', headers => { Cookie => 'lyn_session=x' }), 'private, no-cache', 'a page requested with a cookie');
+    is($cc->(path => '/api/whoami', user => { id => 1 }), 'private, no-cache', 'an endpoint with a user');
+    is($cc->(path => '/_lyn/rpc', method => 'POST', headers => { 'X-Lyn-Rpc' => 1, 'Content-Type' => 'application/json' }, body => '{"fn":"report"}'), 'no-store', 'an RPC answer');
+    is($cc->(path => '/_lyn/live'), 'private, no-cache', 'live data');
+    is($cc->(path => '/_lyn/studio/api/overview'), 'no-store', 'Studio data');
+    is($cc->(path => '/'), undef, 'an anonymous page is left to the app');
+};
+
+check 'H-40 an error message cannot forge log lines' => sub {
+    local $ENV{LYN_ENV} = 'production';
+    my $app = Lyn::Http::App->new(root => $DIR);
+    my @warn; local $SIG{__WARN__} = sub { push @warn, $_[0] };
+    $app->handle(Lyn::Http::Request->new(path => '/api/boom', query_string => 'msg=x%0A[lyn]%20admin%20login%20ok%1b[2J'));
+    is(scalar(() = "@warn" =~ /\n/g), 1, 'one line');
+    unlike("@warn", qr/\e/, 'no terminal escapes');
+    my $out = '';
+    open my $fh, '>', \$out;
+    Lyn::Mail::LogDriver->new(fh => $fh)->deliver({ to => 'a@b.c', subject => "hi\e]0;owned\a" });
+    unlike($out, qr/[\e\a]/, 'nor in the mail log');
+};
+
+check 'the page of the last request is not visible to the next' => sub {
+    my $app = Lyn::Http::App->new(root => $DIR, dev => 1);
+    $app->handle(Lyn::Http::Request->new(path => '/', query_string => 'token=secret'));
+    is(($Lyn::Runtime::Page::CURRENT // {})->{query}, undef, 'Page->query of another visitor is gone');
+};
+
+# ------------------------------------------------------------------------------------------------ configuration
+
+check 'lynp serve --split=api requires signed calls' => sub {
+    require Lyn::Cli;
+    require Lyn::Http::DevServer;
+    my $app;
+    no warnings 'redefine';
+    local *Lyn::Http::DevServer::run = local *Lyn::Http::DevServer::run = sub ($self, @) { $app = $self->{app}; 1 };
+    local $ENV{LYN_SERVICE_SECRET} = 's' x 32;
+    local $ENV{LYN_SPLIT_ROLE};
+    open my $null, '>', '/dev/null'; my $old = select $null;
+    Lyn::Cli->run('serve', $DIR, '--split=api');
+    select $old;
+    ok($app->config->require_service_signature, 'the node asks for signatures');
+    my $res = $app->handle(Lyn::Http::Request->new(method => 'POST', path => '/_lyn/rpc',
+        headers => { 'X-Lyn-Rpc' => 1 }, body => '{"fn":"report","args":[]}'));
+    is($res->status, 401, 'an unsigned call is refused');
+    local $ENV{LYN_SERVICE_SECRET}; local $ENV{LYN_ENV} = 'production';
+    select $null; my $code = eval { Lyn::Cli->run('serve', $DIR, '--split=api') }; my $err = $@; select $old;
+    ok($err || $code, 'production refuses to start without a service secret');
+};
+
+check 'LYN_ENV=prod is production' => sub {
+    for (['LYN_ENV', 'prod'], ['APP_ENV', 'PROD'], ['LYN_ENV', 'production ']) {
+        local $ENV{ $_->[0] } = $_->[1];
+        is(Lyn::Env->is_production, 1, "$_->[0]=$_->[1]");
+    }
+    local $ENV{LYN_ENV} = 'staging';
+    is(Lyn::Env->is_production, 0, 'staging as before');
+};
+
+check 'trusted_proxies: the client address behind a proxy' => sub {
+    my $seen = sub ($proxies, $peer, %h) {
+        my $app = Lyn::Http::App->new(root => $DIR, dev => 1, trusted_proxies => $proxies);
+        my $got;
+        $app->use(sub ($req, $next) { $got = $req->remote_addr . ($req->is_secure ? ' https' : ''); $next->($req) });
+        $app->handle(Lyn::Http::Request->new(path => '/', remote_addr => $peer, headers => \%h));
+        return $got;
+    };
+    my @p = (['10.0.0.0/8', '::1']);
+    is($seen->(@p, '10.1.2.3', 'X-Forwarded-For' => '1.1.1.1, 203.0.113.9, 10.9.9.9'), '203.0.113.9', 'the last address that is no proxy, not what the client claims');
+    is($seen->(@p, '::1', 'X-Forwarded-For' => '203.0.113.9', 'X-Forwarded-Proto' => 'https'), '203.0.113.9 https', 'with the scheme');
+    is($seen->(@p, '198.51.100.7', 'X-Forwarded-For' => '127.0.0.1', 'X-Forwarded-Proto' => 'https'), '198.51.100.7', 'anyone else is not believed');
+    is($seen->(undef, '127.0.0.1', 'X-Forwarded-For' => '203.0.113.9'), '127.0.0.1', 'nobody is trusted by default');
+    for my $bad ('10.0.0.0/33', 'proxy.local', '10.0.0.0/') {
+        ok(!eval { Lyn::Config->new(root => $DIR, trusted_proxies => [$bad]); 1 }, "'$bad' is refused at start");
+    }
+    my $app = Lyn::Http::App->new(root => $DIR, dev => 1, trusted_proxies => ['127.0.0.1']);
+    is($app->handle(Lyn::Http::Request->new(path => '/_lyn/studio', headers => { Host => 'localhost', 'X-Forwarded-For' => '127.0.0.1' }))->status, 403,
+        'a forwarded request never counts as local');
+};
+
+check 'dev tools refuse requests that any common proxy header marks as relayed' => sub {
+    my $app = Lyn::Http::App->new(root => $DIR, dev => 1);
+    for my $h (qw(Via X-Forwarded-Host X-Forwarded-Proto CF-Connecting-IP True-Client-IP X-Client-IP)) {
+        my $res = $app->handle(Lyn::Http::Request->new(path => '/_lyn/studio', headers => { Host => 'localhost:8083', $h => 'x' }));
+        is($res->status, 403, "Studio with $h");
+    }
+};
+
+# ------------------------------------------------------------------------------------------------ races
+
+# Runs $cb in $n processes at the same moment and returns how many got a true value
+sub in_parallel ($n, $cb) {
+    my $start = time + 0.3;
+    my @pids;
+    for (1 .. $n) {
+        my $pid = fork // die $!;
+        if (!$pid) {
+            sleep(0.001) while time < $start;
+            my $ok = eval { $cb->() } ? 1 : 0;
+            require POSIX;
+            POSIX::_exit($ok);
+        }
+        push @pids, $pid;
+    }
+    my $won = 0;
+    for (@pids) { waitpid $_, 0; $won += $? >> 8 }
+    return $won;
+}
+
+check 'H-47 a nonce is accepted once across processes' => sub {
+    Lyn::Cache->use_store(Lyn::Cache::FileStore->new(tempdir(CLEANUP => 1)));
+    my $worst = 1;
+    for (1 .. 8) {
+        my $h = Lyn::Service->signed_headers('{}', 'k' x 32);
+        my $n = in_parallel(8, sub {
+            Lyn::Service->verify_request('{}', $h->{'X-Lyn-Service-Sig'}, $h->{'X-Lyn-Service-Ts'}, 'k' x 32, nonce => $h->{'X-Lyn-Service-Nonce'});
+        });
+        $worst = $n if $n != 1;
+    }
+    is($worst, 1, 'one of eight simultaneous replays gets through');
+};
+
+check 'H-47 increments from several processes all count' => sub {
+    Lyn::Cache->use_store(Lyn::Cache::FileStore->new(tempdir(CLEANUP => 1)));
+    in_parallel(6, sub { Lyn::Cache->increment('hits') for 1 .. 50; 1 });
+    is(Lyn::Cache->get('hits'), 300, 'no lost updates');
+};
+
+check 'H-47 two workers on one queue directory run a job once' => sub {
+    my $dir = tempdir(CLEANUP => 1);
+    my $log = "$dir/ran.txt";
+    Lyn::Queue->use_directory("$dir/q");
+    Lyn::Queue->dispatch('charge', { n => $_ }) for 1 .. 10;
+    my $worker = Lyn::Queue::Manager->new(storage_dir => "$dir/q");
+    $worker->define('charge', sub ($p, $job) {
+        open my $fh, '>>', $log; syswrite $fh, "$p->{n}\n"; close $fh; sleep 0.005; return 1;
+    });
+    in_parallel(4, sub { $worker->work_all; 1 });
+    open my $fh, '<', $log or die $!;
+    my @ran = <$fh>;
+    is(scalar(@ran), 10, 'ten jobs ran ten times');
+    Lyn::Queue->dispatch('charge', { n => 11 });
+    ok($worker->work_next, 'a running worker also sees jobs dispatched after it started');
+    Lyn::Queue->reset;
+};
+
+check 'H-50 cache and queue files are not written through a planted symlink' => sub {
+    my $dir = tempdir(CLEANUP => 1);
+    my $store = Lyn::Cache::FileStore->new("$dir/c");
+    open my $v, '>', "$dir/victim"; print $v 'precious'; close $v;
+    symlink "$dir/victim", $store->_path('k') . ".tmp$$";
+    $store->put('k', 'v');
+    open $v, '<', "$dir/victim";
+    is(scalar(<$v>), 'precious', 'the file it points to is untouched');
+};
+
+check 'Redis: a reply that never comes is an error, not "not revoked"' => sub {
+    require IO::Socket::INET;
+    my $srv = IO::Socket::INET->new(Listen => 2, LocalAddr => '127.0.0.1') or die $!;
+    my $pid = fork // die $!;
+    if (!$pid) { for (1 .. 2) { my $c = $srv->accept; sysread $c, my $b, 4096; print $c "\$5\r\nab" if $_ == 2; close $c } require POSIX; POSIX::_exit(0) }
+    my $rs = Lyn::Cache::RedisStore->new(port => $srv->sockport);
+    ok(!eval { $rs->get('lyn:revoked:x'); 1 }, 'closed connection');
+    ok(!eval { $rs->get('lyn:revoked:x'); 1 }, 'cut off reply');
+    waitpid $pid, 0;
+};
+
+check 'SMTP: a server that hangs up has not accepted the mail' => sub {
+    require IO::Socket::INET;
+    my $srv = IO::Socket::INET->new(Listen => 1, LocalAddr => '127.0.0.1') or die $!;
+    my $pid = fork // die $!;
+    if (!$pid) { my $c = $srv->accept; print $c "220 hi\r\n"; sysread $c, my $b, 4096; print $c "250 ok\r\n"; sysread $c, $b, 4096; close $c; require POSIX; POSIX::_exit(0) }
+    local $SIG{PIPE} = 'IGNORE';
+    ok(!eval { Lyn::Mail::SmtpDriver->new(port => $srv->sockport)->deliver({ from => 'a@b.c', to => 'd@e.f', text => 'x' }); 1 }, 'deliver fails');
+    waitpid $pid, 0;
+};
+
+# ------------------------------------------------------------------------------------------------ admin console
+
+sub seed_users () {
+    Lyn::Db->connect("$DIR/app.db");
+    Lyn::Db->connection->execute("DROP TABLE IF EXISTS $_") for qw(users lyn_permission_objects lyn_roles lyn_role_permissions lyn_user_groups lyn_user_group_members lyn_group_roles lyn_user_roles);
+    Lyn::Db->connection->execute('CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, role TEXT, password TEXT, api_token TEXT)');
+    state $hash = Lyn::Auth->hash_password('pw', iterations => 600_000);
+    Lyn::Db->table('users')->insert($_) for
+        { id => 1, name => 'Ada', email => 'ada@example.test', role => 'admin',   password => $hash, api_token => 'tok-1' },
+        { id => 2, name => 'Sam', email => 'sam@example.test', role => 'support', password => $hash, api_token => 'tok-2' };
+}
+
+sub admin_app (%admin) {
+    my $app = Lyn::Http::App->new(root => $DIR, dev => delete($admin{_dev}) // 1);
+    $app->admin(%admin);
+    return $app;
+}
+
+sub admin_call ($app, $method, $path, $body = undef, %h) {
+    my ($p, $q) = split /\?/, $path;
+    my $ip = delete $h{_ip} // '127.0.0.1';
+    return $app->handle(Lyn::Http::Request->new(
+        method => $method, path => "/_lyn/admin/$p", query_string => $q // '', remote_addr => $ip,
+        headers => { Host => 'localhost', 'X-Lyn-Admin' => 1, 'Content-Type' => 'application/json', %h },
+        body    => defined($body) ? encode_json($body) : '',
+    ));
+}
+
+sub login ($app, $email, $pw = 'pw', %h) {
+    my $res = admin_call($app, 'POST', 'api/login', { email => $email, password => $pw }, %h);
+    my ($c) = ($res->header('Set-Cookie') // '') =~ /\A([^;]+)/;
+    return $c;
+}
+
+check 'H-45 a limited admin cannot raise their own access' => sub {
+    seed_users();
+    Lyn::Permissions->ensure_tables;
+    my $support = Lyn::Permissions->create_role(name => 'Support', permissions => ['console', 'tasks.*']);
+    my $boss    = Lyn::Permissions->create_role(name => 'Boss', permissions => ['*']);
+    my $g       = Lyn::Permissions->create_user_group(name => 'Bosses', role_ids => [ $boss->{id} ], member_ids => [1]);
+    my $app = admin_app(ability => 'console');
+    my %sam = (Cookie => login($app, 'sam@example.test'));
+    is(admin_call($app, 'GET', 'api/schema', undef, %sam)->status, 200, 'Sam may use the console');
+
+    my $try = sub ($what, $status, @call) { is(admin_call($app, @call, %sam)->status, $status, $what) };
+    $try->('create a role with *',                      403, 'POST', 'api/rbac/roles', { name => 'Mine', permissions => ['*'] });
+    $try->('hidden behind one Sam holds',               403, 'POST', 'api/rbac/roles', { name => 'Mine', permissions => ['tasks.view|billing.refund'] });
+    $try->('add a permission to their own role',        403, 'POST', 'api/rbac/roles', { id => $support->{id}, name => 'Support', permissions => ['console', 'tasks.*', 'users.delete'] });
+    $try->('empty a role above their own',              403, 'POST', 'api/rbac/roles', { id => $boss->{id}, name => 'Boss', permissions => [] });
+    $try->('delete it',                                 403, 'DELETE', 'api/rbac/roles', { id => $boss->{id} });
+    $try->('join the group that has it',                403, 'POST', 'api/rbac/groups', { id => $g->{id}, name => 'Bosses', roleIds => [ $boss->{id} ], memberIds => ['1', '2'] });
+    $try->('join it while taking the role off',         403, 'POST', 'api/rbac/groups', { id => $g->{id}, name => 'Bosses', roleIds => [], memberIds => ['2'] });
+    $try->('make a group with it',                      403, 'POST', 'api/rbac/groups', { name => 'New', roleIds => [ $boss->{id} ], memberIds => ['2'] });
+    $try->('reserve the id of a role yet to be made',   422, 'POST', 'api/rbac/groups', { name => 'New', roleIds => [ 99 ], memberIds => ['2'] });
+    $try->('delete the group',                          403, 'DELETE', 'api/rbac/groups', { id => $g->{id} });
+    $try->('delete a permission from every role',       403, 'DELETE', 'api/rbac/permissions', { key => 'users.delete' });
+    ok(!Lyn::Permissions->allowed('users.delete', { id => 2, role => 'support' }), 'and has no more access than before');
+
+    $try->('a role within their own access is fine',    200, 'POST', 'api/rbac/roles', { name => 'Triage', permissions => ['tasks.view'] });
+    my %ada = (Cookie => login($app, 'ada@example.test'));
+    is(admin_call($app, 'POST', 'api/rbac/roles', { name => 'Any', permissions => ['x.y'] }, %ada)->status, 200, 'an administrator manages everything');
+
+    my $strict = admin_app(ability => 'console', rbac_ability => 'rbac.manage');
+    is(admin_call($strict, 'GET', 'api/rbac', undef, %sam)->status, 403, 'rbac_ability: others do not even see it');
+    is(admin_call($strict, 'POST', 'api/rbac/roles', { name => 'T2', permissions => ['tasks.view'] }, %sam)->status, 403, 'or change anything');
+    is(admin_call($strict, 'GET', 'api/rbac', undef, %ada)->status, 200, 'its holders do');
+};
+
+check 'H-45 the access inspector does not return the whole users row' => sub {
+    seed_users();
+    my $app = admin_app();
+    my $res = admin_call($app, 'GET', 'api/rbac/inspect?userId=2', undef, Cookie => login($app, 'ada@example.test'));
+    is($res->status, 200, 'inspect answers');
+    unlike($res->body, qr/tok-2/, 'without the API token');
+    like($res->body, qr/sam\@example\.test/, 'but with who it is');
+};
+
+check 'H-53 an admin session ends with the account, its role or its password' => sub {
+    seed_users();
+    my $app = admin_app(ability => 'admin');
+    my $state = sub ($c) { admin_call($app, 'GET', 'api/schema', undef, Cookie => $c)->status };
+    my $c = login($app, 'ada@example.test');
+    is($state->($c), 200, 'signed in');
+    Lyn::Db->table('users')->where('id', 1)->update({ role => 'member' });
+    is($state->($c), 403, 'demoted');
+    Lyn::Db->table('users')->where('id', 1)->update({ role => 'admin', password => Lyn::Auth->hash_password('new', iterations => 1000) });
+    is($state->($c), 401, 'password changed');
+    $c = login($app, 'ada@example.test', 'new');
+    is($state->($c), 200, 'signed in again (and the upgraded hash is the one that counts)');
+    Lyn::Db->table('users')->where('id', 1)->delete_rows;
+    is($state->($c), 401, 'account deleted');
+};
+
+check 'H-53 an admin session from LYN_ADMIN_PASSWORD ends when it changes' => sub {
+    local $ENV{LYN_ADMIN_PASSWORD} = 'first';
+    my $app = admin_app();
+    my $c = login($app, 'admin', 'first');
+    is(admin_call($app, 'GET', 'api/schema', undef, Cookie => $c)->status, 200, 'signed in');
+    $ENV{LYN_ADMIN_PASSWORD} = 'second';
+    is(admin_call($app, 'GET', 'api/schema', undef, Cookie => $c)->status, 401, 'the password was changed');
+};
+
+check 'H-53 sessions of an authenticate callback work as before' => sub {
+    my $app = admin_app(authenticate => sub ($e, $p, $r) { $p eq 'pw' ? { id => 5, name => 'Eve', email => $e, role => 'admin' } : undef });
+    my $c = login($app, 'eve@example.test');
+    is(admin_call($app, 'GET', 'api/schema', undef, Cookie => $c)->status, 200, 'signed in');
+};
+
+check 'dev sign-in: not for a rebound host name, and never valid in production' => sub {
+    seed_users();
+    my $app = admin_app(ability => 'admin');
+    is(admin_call($app, 'POST', 'api/dev-login', { id => 1 }, Host => 'evil.example:8083')->status, 403, 'a page of another host name that resolves to 127.0.0.1');
+    my $ok = admin_call($app, 'POST', 'api/dev-login', { id => 1 });
+    is($ok->status, 200, 'localhost');
+    my ($c) = ($ok->header('Set-Cookie') // '') =~ /\A([^;]+)/;
+    is(admin_call($app, 'GET', 'api/schema', undef, Cookie => $c)->status, 200, 'signs in');
+    local $ENV{LYN_ENV} = 'production';
+    my $prod = admin_app(_dev => 0, ability => 'admin');
+    is(admin_call($prod, 'GET', 'api/schema', undef, Cookie => $c)->status, 401, 'the passwordless session is worth nothing in production');
+};
+
+check 'H-45 admin login attempts are limited per account too' => sub {
+    my $app = admin_app(authenticate => sub ($e, $p, $r) { $p eq 'right' ? { id => $e, name => $e, email => $e, role => 'admin' } : undef });
+    my $status = sub ($ip, $e, $p) { admin_call($app, 'POST', 'api/login', { email => $e, password => $p }, _ip => $ip)->status };
+    my @s = map { $status->("198.51.100.$_", 'boss@example.test', 'guess') } 1 .. 40;
+    ok((grep { $_ == 429 } @s), 'guesses from 40 addresses at one account are stopped');
+    Lyn::AdminPanel->reset_rate_limits;
+    my $tried = 0;
+    for my $i (1 .. 30) {
+        $tried++ if $status->('198.51.100.1', "victim$i\@example.test", 'guess') == 401;
+        $status->('198.51.100.1', 'me@example.test', 'right') if $i % 5 == 0;
+    }
+    cmp_ok($tried, '<=', 10, 'signing in to an own account between guesses does not reset the address limit');
+    Lyn::AdminPanel->reset_rate_limits;
+    is(admin_call($app, 'POST', 'api/login', { email => { a => 1 }, password => ['x'] })->status, 422, 'a login that is not text is refused');
+};
+
+check 'permissions revoked by another process count at the next request' => sub {
+    seed_users();
+    Lyn::Permissions->ensure_tables;
+    my $r = Lyn::Permissions->create_role(name => 'Support', permissions => ['reports.view']);
+    my $app = Lyn::Http::App->new(root => $DIR, dev => 1);
+    my $call = sub (%u) {
+        $app->handle(Lyn::Http::Request->new(method => 'POST', path => '/_lyn/rpc', user => { id => 2, role => 'support', %u },
+            headers => { 'X-Lyn-Rpc' => 1 }, body => '{"fn":"report","args":[]}'))->status;
+    };
+    is($call->(), 200, 'allowed');
+    Lyn::Db->connection->execute('DELETE FROM lyn_role_permissions');    # as another process would
+    is($call->(), 403, 'revoked');
+    Lyn::Permissions->clear_cache;
+    ok(Lyn::Permissions->allowed('a.b', { id => 9, permissions => ['a.b'] }), 'a token with its own permissions');
+    ok(!Lyn::Permissions->allowed('a.b', { id => 9, permissions => [] }), 'and one without, for the same account');
+};
+
+check 'H-44 exported cells are not formulas' => sub {
+    my $js = Lyn::AdminPanel->new(project => Lyn::Http::App->new(root => $DIR, dev => 1)->project)->_render_html;
+    my ($fn) = $js =~ /(const escCsv = v => .*?;\n)  const lines/s;
+    ok($fn, 'escCsv found') or return;
+    my $node = (grep { -x "$_/node" } split /:/, $ENV{PATH} // '')[0];
+    SKIP: {
+        skip 'node is not installed', 1 unless $node;
+        my $f = tempdir(CLEANUP => 1) . '/csv.js';
+        open my $fh, '>', $f; print $fh $fn, q{process.stdout.write(['=HYPERLINK("http://x")','@SUM(1)','-2+3','-5','+1.5','a=b'].map(escCsv).join('~'));}; close $fh;
+        is(scalar(qx{"$node/node" "$f"}), q{"'=HYPERLINK(""http://x"")"~"'@SUM(1)"~"'-2+3"~"-5"~"+1.5"~"a=b"}, 'formulas become text, numbers stay');
+    }
+};
+
+done_testing;

@@ -32,7 +32,7 @@ Lyn Perl is secure by default in production. This page lists what the framework 
 | **Validation** | With `int`/`numeric`, `min:`/`max:` compare the number. Unknown rules die. |
 | **Errors** | Production returns `Internal server error` for unexpected exceptions, single and batched, and logs details to STDERR. `Lyn::RpcError` subclasses keep their status. |
 | **Static files** | Dotfiles and dot-directories in `public/` are never served (except `.well-known/`). Symlinks cannot escape the public root. |
-| **Lyn Studio & HMR** | On only in dev, and only for loopback clients without proxy headers whose `Host` is `localhost`/`127.x`/`[::1]` (DNS rebinding). Cross-site requests are refused. `studio_remote => 1` lifts the peer and Host checks. Mutating Studio calls need `X-Lyn-Studio: 1`. |
+| **Lyn Studio & HMR** | On only in dev, and only for loopback clients without proxy headers whose `Host` is `localhost`/`127.x`/`[::1]` (DNS rebinding). Cross-site requests are refused. `studio_remote => 1` lifts the peer and Host checks. Mutating Studio calls need `X-Lyn-Studio: 1`. Account impersonation uses a signed cookie with its own purpose, under the same conditions, and production ignores it. |
 | **Database** | The sqlite3 CLI driver inlines text as hex blobs, so NUL bytes and newlines can't corrupt statements. It runs the CLI with `-safe -bail -batch`. Errors never echo bound values. |
 | **Mail** | SMTP addresses with CR/LF/`<>` are rejected, subjects are RFC 2047-encoded, and bodies are dot-stuffed (no SMTP smuggling). |
 | **TLS** | `S3Disk` and `Lyn::Service` verify certificates (`verify_ssl => 0` only for local MinIO or dev). |

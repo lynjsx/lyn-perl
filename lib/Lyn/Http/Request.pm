@@ -120,8 +120,17 @@ sub content_type ($self) {
 
 sub user ($self, @val) {
     $self->{user} = $val[0] if @val;    # user(undef) clears it, so arity matters
-    return $self->{user};
+    return $self->{impersonated} // $self->{user};
 }
+
+# Studio impersonation (dev only): user() answers with this account for the whole request, whatever the session
+# middleware sets. real_user() is who is signed in underneath.
+sub impersonate ($self, $account) {
+    $self->{impersonated} = $account;
+    return $self;
+}
+sub is_impersonating ($self) { defined($self->{impersonated}) ? 1 : 0 }
+sub real_user ($self)        { $self->{user} }
 
 sub route_params ($self, @val) {
     $self->{route_params} = $val[0] if @val;

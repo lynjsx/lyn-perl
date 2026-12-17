@@ -27,6 +27,7 @@ my %CONFIG = (
 );
 my %GATES;
 my $USER_RESOLVER;
+my $ACCOUNTS_RESOLVER;
 my $CURRENT_USER;
 my $HAS_CURRENT_USER = 0;
 
@@ -181,6 +182,7 @@ sub configure ($class, %opts) {
     } elsif (exists $opts{current_user_resolver}) {
         $USER_RESOLVER = $opts{current_user_resolver};
     }
+    $ACCOUNTS_RESOLVER = $opts{accounts_resolver} if exists $opts{accounts_resolver};
     $class->clear_cache;
     return 1;
 }
@@ -227,6 +229,7 @@ sub reset ($class = __PACKAGE__) {
     );
     %GATES            = ();
     $USER_RESOLVER    = undef;
+    $ACCOUNTS_RESOLVER = undef;
     $CURRENT_USER     = undef;
     $HAS_CURRENT_USER = 0;
     $class->clear_cache;
@@ -285,24 +288,86 @@ sub can {
     return allows(@_);
 }
 
+# The accounts Studio and the dev Admin sign-in offer: what `accounts_resolver` returns, or the first rows of the
+# users table. Password columns are always removed.
 sub impersonatable_accounts ($class, $limit = 50) {
+    if (ref($ACCOUNTS_RESOLVER) eq 'CODE') {
+        my $list = $ACCOUNTS_RESOLVER->();
+        my @rows = map { $class->_without_password($_) } grep { ref($_) eq 'HASH' } @{ ref($list) eq 'ARRAY' ? $list : [] };
+        splice(@rows, int($limit)) if @rows > int($limit);
+        return \@rows;
+    }
     require Lyn::Db;
     my $table = $class->table_name;
     return [] unless Lyn::Db->has_connection && Lyn::Db->has_table($table);
     my $id_col = $class->id_column;
-    my $pw_col = $class->password_column;
     my $rows = eval {
         Lyn::Db->table($table)->order_by($id_col, 'ASC')->limit(int($limit))->get;
     };
     return [] unless ref($rows) eq 'ARRAY';
-    my @out;
-    for my $r (@$rows) {
-        next unless ref($r) eq 'HASH';
-        my %copy = %$r;
-        delete @copy{ $pw_col, 'password', 'password_hash' };
-        push @out, \%copy;
+    return [ map { $class->_without_password($_) } grep { ref($_) eq 'HASH' } @$rows ];
+}
+
+sub _without_password ($class, $row) {
+    my %copy = %$row;
+    delete @copy{ $class->password_column, 'password', 'password_hash' };
+    return \%copy;
+}
+
+# One account by id, or by email when no id is given (`id => 7`, `email => 'a@example.com'`), or undef.
+sub find_account ($class, %by) {
+    my ($col, $val) = defined($by{id}) ? ($class->id_column, $by{id}) : ('email', $by{email});
+    return undef if !defined($val) || ref($val) || !length($val) || length($val) > 255;
+    if (ref($ACCOUNTS_RESOLVER) eq 'CODE') {
+        my $want = defined($by{id}) ? "$val" : lc($val);
+        for my $acc (@{ $class->impersonatable_accounts(1_000_000) }) {
+            my $have = $acc->{$col} // '';
+            return $acc if (defined($by{id}) ? "$have" : lc($have)) eq $want;
+        }
+        return undef;
     }
-    return \@out;
+    require Lyn::Db;
+    my $row = eval {
+        Lyn::Db->has_connection && Lyn::Db->has_table($class->table_name)
+            ? Lyn::Db->table($class->table_name)->where($col, $val)->first
+            : undef;
+    };
+    return ref($row) eq 'HASH' ? $class->_without_password($row) : undef;
+}
+
+# ---- Impersonation (development only) ------------------------------------------------------------------------
+# Studio's "view the app as this account". It is a cookie of its own next to the session, which is never changed:
+# it affects one browser, and removing it brings the real user back. It holds only the signed account id. The
+# account is read again on every request, so a role change shows at once. Lyn::Http::App honours it only where
+# Studio itself is available; production refuses to make or read one.
+use constant {
+    IMPERSONATE_COOKIE  => 'lyn_impersonate',
+    IMPERSONATE_PURPOSE => 'lyn.impersonate',
+    IMPERSONATE_TTL     => 8 * 3600,
+};
+
+# The Set-Cookie value that makes this browser act as account $id.
+sub impersonation_cookie ($class, $id) {
+    die "Lyn::Auth: impersonation is not available in production\n" if Lyn::Env->is_production;
+    die "Lyn::Auth: impersonation needs an account id\n" unless defined($id) && !ref($id) && length($id);
+    my $token = $class->encode_session({ account => "$id" }, purpose => IMPERSONATE_PURPOSE, ttl => IMPERSONATE_TTL);
+    return $class->session_cookie($token, cookie_name => IMPERSONATE_COOKIE, max_age => IMPERSONATE_TTL);
+}
+
+# The Set-Cookie value that ends it.
+sub clear_impersonation_cookie ($class) {
+    return $class->clear_session_cookie(cookie_name => IMPERSONATE_COOKIE);
+}
+
+# The account this request asks to act as, or undef. Callers decide whether the client may do so.
+sub impersonated_account ($class, $req) {
+    return undef if Lyn::Env->is_production;
+    my $name = IMPERSONATE_COOKIE;
+    my ($token) = ($req->header('cookie') // '') =~ /(?:^|;\s*)\Q$name\E=([^;]+)/;
+    return undef unless defined $token;
+    my $data = $class->decode_session($token, purpose => IMPERSONATE_PURPOSE);
+    return undef unless ref($data) eq 'HASH' && defined($data->{account});
+    return $class->find_account(id => $data->{account});
 }
 
 # Session tokens carry a purpose (`_p`, default 'session'), an id (`_jti`), the issue time (`_iat`) and an

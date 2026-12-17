@@ -9,9 +9,11 @@ use POSIX qw(strftime);
 use JSON::PP qw(encode_json);
 use Cwd qw(realpath);
 use File::Spec;
+use Scalar::Util ();
 use Lyn;
 use Lyn::Http::Response;
 use Lyn::Ui::UiKit;
+use Lyn::Auth;
 
 my $SECRET_ENV_RE = qr/(?:SECRET|TOKEN|PASSWORD|PASSWD|KEY|CREDENTIAL|AUTH|PRIVATE|DSN|DATABASE_URL)/i;
 
@@ -72,6 +74,23 @@ sub handle ($self, $req) {
     if ($m eq 'GET' && $sub eq '/api/queue') {
         return Lyn::Http::Response->json(Lyn::Queue->stats);
     }
+    if ($m eq 'GET' && $sub eq '/api/impersonation') {
+        return Lyn::Http::Response->json(
+            { $self->_identity_payload($req), accounts => [ map { _account_summary($_) } @{ Lyn::Auth->impersonatable_accounts(50) } ] },
+            headers => { 'Cache-Control' => 'no-store' },
+        );
+    }
+    if ($m eq 'POST' && $sub eq '/api/impersonation/start') {
+        return $self->_impersonate_start($req);
+    }
+    if ($m eq 'POST' && $sub eq '/api/impersonation/stop') {
+        $req->impersonate(undef);
+        Lyn::Auth->clear_cache;
+        return Lyn::Http::Response->json(
+            { ok => JSON::PP::true, $self->_identity_payload($req) },
+            headers => { 'Set-Cookie' => Lyn::Auth->clear_impersonation_cookie },
+        );
+    }
     if ($m eq 'GET' && $sub eq '/api/ui') {
         return Lyn::Http::Response->json($self->_ui_payload);
     }
@@ -88,6 +107,50 @@ sub handle ($self, $req) {
         return Lyn::Http::Response->json({ ok => JSON::PP::true, %$res });
     }
     return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Studio endpoint not found' }, status => 404);
+}
+
+# Who this browser is: the user the app sees, and who is signed in underneath while impersonating
+sub _identity_payload ($self, $req) {
+    my $real = $req->real_user // Lyn::Auth->user;
+    my $on   = $req->is_impersonating;
+    return (
+        currentUser     => _account_summary($on ? $req->user : $real),
+        isImpersonating => $on ? JSON::PP::true : JSON::PP::false,
+        impersonatorId  => $on ? (_account_summary($real) // {})->{id} : undef,
+    );
+}
+
+# Only what the page shows: a users row can hold tokens and other columns that don't belong in a dev tool's output
+sub _account_summary ($user) {
+    return undef unless defined $user;
+    my $get = sub (@keys) {
+        for my $k (@keys) {
+            my $v = (Scalar::Util::reftype($user) // '') eq 'HASH' ? $user->{$k} : undef;
+            return $v if defined($v) && !ref($v) && length($v);
+        }
+        return undef;
+    };
+    return {
+        id    => $get->(Lyn::Auth->id_column, 'id'),
+        name  => $get->(qw(name full_name fullName display_name username)),
+        email => $get->('email'),
+        role  => $get->('role'),
+    };
+}
+
+sub _impersonate_start ($self, $req) {
+    my $data = $req->json;
+    $data = {} unless ref($data) eq 'HASH';
+    my ($id, $email) = map { defined($_) && !ref($_) && length($_) ? "$_" : undef } @{$data}{qw(id email)};
+    return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Give the id or email of the account to impersonate' }, status => 400)
+        unless defined($id) || defined($email);
+    my $account = Lyn::Auth->find_account(defined($id) ? (id => $id) : (email => $email));
+    return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'No account with ' . (defined($id) ? "id $id" : "email $email") }, status => 404)
+        unless defined $account;
+    my $cookie = Lyn::Auth->impersonation_cookie($account->{ Lyn::Auth->id_column });
+    $req->impersonate($account);
+    Lyn::Auth->clear_cache;
+    return Lyn::Http::Response->json({ ok => JSON::PP::true, $self->_identity_payload($req) }, headers => { 'Set-Cookie' => $cookie });
 }
 
 sub _redacted_env ($self) {
@@ -365,6 +428,7 @@ sub _render_html ($self, $base) {
   <nav class="tb-center" aria-label="Primary sections">
     <button class="top-nav active" data-tab="overview">Overview</button>
     <button class="top-nav" data-tab="routes">Routes &amp; RPC</button>
+    <button class="top-nav" data-tab="auth">Auth</button>
     <button class="top-nav" data-tab="live">Live Hub</button>
     <button class="top-nav" data-tab="queue">Jobs &amp; Queue</button>
     <button class="top-nav" data-tab="profiler">Profiler</button>
@@ -373,6 +437,7 @@ sub _render_html ($self, $base) {
   </nav>
   <div class="tb-right">
     <button class="pill" id="tb-perl" onclick="switchTab('overview','summary')" title="Perl runtime">Perl __PERL_VER__</button>
+    <button class="pill" id="tb-user" onclick="switchTab('auth','impersonation')" title="Account impersonation">Guest</button>
     <button class="pill" id="tb-live" onclick="switchTab('live','channels')" title="Live Hub cursor">Live: —</button>
     <button class="icon-btn" id="toggle-theme" title="Switch theme" aria-label="Switch theme">☀</button>
     <button class="icon-btn" onclick="loadTab(activeTab, activeSub)" title="Refresh active view" aria-label="Refresh">↻</button>
@@ -433,9 +498,13 @@ syncThemeBtn();
 const setSidebar = html => { document.getElementById('sidebar').innerHTML = html; };
 const setMain = html => { document.getElementById('studio-main').innerHTML = html; };
 
+const userName = u => u.name || u.email || ('#' + (u.id ?? '?'));
+
 async function refreshChrome() {
   try {
-    const ov = await api('overview');
+    const [ov, imp] = await Promise.all([api('overview'), api('impersonation')]);
+    const u = imp.currentUser;
+    document.getElementById('tb-user').textContent = u ? (imp.isImpersonating ? 'Impersonating: ' : '') + userName(u) : 'Guest';
     document.getElementById('tb-perl').textContent = `Perl ${ov.perlVersion} · lyn-perl`;
     document.getElementById('tb-live').textContent = `Live: ${ov.liveChannelsCount} ch · #${ov.liveCursor}`;
   } catch (_) {}
@@ -445,6 +514,7 @@ async function loadTab(tab, sub = null) {
   refreshChrome();
   if (tab === 'overview') return renderOverview(sub || 'summary');
   if (tab === 'routes') return renderRoutes(sub || 'pages');
+  if (tab === 'auth') return renderAuth();
   if (tab === 'live') return renderLive(sub || 'channels');
   if (tab === 'queue') return renderQueue(sub || 'all');
   if (tab === 'profiler') return renderProfiler(sub || 'all');
@@ -598,6 +668,57 @@ async function renderRoutes(sub) {
       </table>
     </div>
   `);
+}
+
+async function renderAuth(error = '') {
+  activeSub = 'impersonation';
+  const imp = await api('impersonation');
+  const user = imp.currentUser;
+  const accounts = imp.accounts || [];
+  setSidebar(`
+    <div class="side-group">Auth &amp; Identity</div>
+    <button class="nav active" onclick="renderAuth()"><span>Account Impersonation</span><span class="nav-count">${accounts.length}</span></button>
+  `);
+  const badge = imp.isImpersonating ? '<span class="badge b-warn">IMPERSONATING</span>'
+    : user ? '<span class="badge b-get">SIGNED IN</span>' : '<span class="badge b-attr">GUEST</span>';
+  const rows = accounts.map(a => {
+    const current = user && a.id != null && String(user.id) === String(a.id);
+    return `<tr>
+      <td><code>${esc(a.id)}</code></td>
+      <td><strong>${esc(userName(a))}</strong>${a.email ? `<div class="muted" style="font-size:12px">${esc(a.email)}</div>` : ''}</td>
+      <td>${a.role ? `<span class="badge b-attr">${esc(a.role)}</span>` : '<span class="muted">—</span>'}</td>
+      <td style="text-align:right">${current ? '<span class="badge b-get">Active</span>'
+        : `<button class="btn sec" data-impersonate="${esc(a.id)}">Impersonate</button>`}</td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="4" class="muted">No accounts found. Connect a database with a <code>users</code> table, or set <code>Lyn::Auth-&gt;configure(accounts_resolver =&gt; sub { ... })</code>.</td></tr>';
+  setMain(`
+    <h1>Account Impersonation (Dev Only) <div class="row">${badge}${imp.isImpersonating ? '<button class="btn" id="imp-stop">Stop Impersonating</button>' : ''}</div></h1>
+    <div class="card">
+      <div class="card-head"><span>The app sees you as: ${user ? esc(userName(user)) : 'Guest (not signed in)'}</span></div>
+      <form class="pad row" id="imp-form">
+        <input id="imp-id" placeholder="User ID or email" aria-label="User ID or email" style="width:220px">
+        <button class="btn">Impersonate</button>
+        <span id="imp-error" role="alert" style="color:var(--err-text)">${esc(error)}</span>
+      </form>
+      <table>
+        <thead><tr><th>ID</th><th>Account</th><th>Role</th><th></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  `);
+  const send = async (path, body) => {
+    const res = await api('impersonation/' + path, { method: 'POST', body: JSON.stringify(body) });
+    await renderAuth(res.ok ? '' : (res.error || 'Request failed'));
+    refreshChrome();
+  };
+  document.querySelectorAll('[data-impersonate]').forEach(b => { b.onclick = () => send('start', { id: b.dataset.impersonate }); });
+  document.getElementById('imp-form').onsubmit = e => {
+    e.preventDefault();
+    const v = document.getElementById('imp-id').value.trim();
+    if (v) send('start', v.includes('@') ? { email: v } : { id: v });
+  };
+  const stop = document.getElementById('imp-stop');
+  if (stop) stop.onclick = () => send('stop', {});
 }
 
 async function renderLive(sub) {

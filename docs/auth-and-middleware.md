@@ -80,6 +80,8 @@ sub Greeting() {
 }
 ```
 
+To see the app as another account during development, use [Account Impersonation](studio-lsp-testing.md#account-impersonation) in Lyn Studio.
+
 `Auth->user` is server-only: a function that uses it always runs on the server. Behind `auth()` it is never `undef`.
 
 Customize authorization logic with `$app->project->server_registry->set_auth_check(sub ($user, $ability, $req) { ... })`. `$ability` is `undef` for a plain `auth()`.

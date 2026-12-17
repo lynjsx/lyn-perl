@@ -56,6 +56,8 @@ lynp queue:work . --once
 lynp queue:work .
 ```
 
+Several workers can share one queue directory: each job is reserved under a lock, so one worker runs it. In production `job_progress` and the live channels only say that a job failed; `failed_jobs` has the error text.
+
 Monitor queued, running, completed, and failed jobs live inside **Lyn Studio → Jobs & Queue** (`/_lyn/studio`).
 
 ## Cron Task Scheduler (`Lyn::Schedule`)

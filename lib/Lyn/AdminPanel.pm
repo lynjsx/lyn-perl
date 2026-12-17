@@ -3103,7 +3103,7 @@ sub purge_old() {
           <ol style="margin:4px 0 14px;padding-left:20px;line-height:1.8">
             <li><strong>Custom <code>authenticate =&gt;</code> coderef</strong> passed to <code>$app-&gt;admin(authenticate =&gt; sub ($email, $pw, $req) { ... })</code></li>
             <li><strong>Environment credentials</strong>: <code>LYN_ADMIN_PASSWORD_HASH</code> (PBKDF2-HMAC-SHA256 via <code>Lyn::Auth-&gt;hash_password</code>) or <code>LYN_ADMIN_PASSWORD</code> + optional <code>LYN_ADMIN_EMAIL</code> / <code>LYN_ADMIN_USER</code> (defaults to <code>admin</code>)</li>
-            <li><strong>Database <code>users</code> table via <code>Lyn::Auth</code></strong>: queries <code>Lyn::Auth-&gt;table_name</code> and verifies against <code>Lyn::Auth-&gt;password_column</code> with constant-time dummy-hash protection</li>
+            <li><strong>Database <code>users</code> table via <code>Lyn::Auth</code></strong>: queries <code>Lyn::Auth-&gt;table_name</code> and verifies against <code>Lyn::Auth-&gt;password_column</code> with constant-time dummy-hash protection. Without an <code>ability</code> only administrators get in: an admin <code>role</code> (below) or the <code>admin</code> ability</li>
           </ol>
 
           <div class="doc-callout warn">
@@ -3146,6 +3146,7 @@ $app->admin(title => 'Ops Console');`)}
             <tr><td><strong>Item visible in dev but missing in production</strong></td><td>Current signed-in user does not satisfy the item's <code>ability</code>, <code>auth()</code>, or <code>permission()</code> gate.</td><td>Ensure the user passes <code>Lyn::Auth-&gt;can($ability)</code>; per-item gates hide restricted items from <code>/api/schema</code> and block <code>/api/invoke</code> with 403.</td></tr>
             <tr><td><strong>CSV Import button missing on Table toolbar</strong></td><td>No <code>type =&gt; 'import'</code> item exists in the same <code>group</code> as the <code>table</code>.</td><td>Add a <code>POST</code> endpoint with <code>type =&gt; 'import'</code> in the exact same <code>group</code> name.</td></tr>
             <tr><td><strong><code>$app-&gt;admin()</code> dies in production</strong></td><td>Fail-closed guard prevents unauthenticated admin consoles in production.</td><td>Pass <code>ability =&gt;</code>, <code>authenticate =&gt;</code>, or <code>guard =&gt;</code>, or set <code>LYN_ADMIN_PASSWORD_HASH</code> in env.</td></tr>
+            <tr><td><strong>403 when changing roles or groups, or no Access Control tab</strong></td><td>Only administrators manage access control.</td><td>Grant <code>admin.rbac</code>: its holders can hand out the permissions they hold themselves.</td></tr>
             <tr><td><strong>403 "Untrusted Host" on custom domain</strong></td><td>Host header isn't in <code>allowed_hosts</code> or <code>LYN_ADMIN_HOSTS</code>.</td><td>Pass <code>allowed_hosts =&gt; ['staging.example.com']</code> or set <code>LYN_ADMIN_HOSTS</code>.</td></tr>
           </tbody>
         </table></div>

@@ -5,13 +5,15 @@
  * markers. A page brings this module with its components when one of them has such markup (see
  * Lyn\Runtime\BrowserRuntime).
  */
-__lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPlainObject, raw, writes, mount, unmount }) => {
+__lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPlainObject, raw, writes, mount, unmount, closestOf, parentElementOf }) => {
   const VOID_TAGS = new Set([
     'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
     'link', 'meta', 'param', 'source', 'track', 'wbr'
   ]);
 
   const EVENT_ALIASES = { doubleclick: 'dblclick' };
+  // An element's attributes are the map's own keys: never ones every object inherits (see hasOwn in lyn.js)
+  const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
   // The island whose block is rendering: elements described now call their handlers with its state
   let activeContext = null;
@@ -178,7 +180,7 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
     const ns = svg || tag === 'svg';
     const el = ns ? document.createElementNS(SVG_NS, tag) : document.createElement(tag);
     const attrs = node[1];
-    for (const name in attrs) applyAttr(el, name, attrs[name]);
+    for (const name of Object.keys(attrs)) applyAttr(el, name, attrs[name]);
     for (let i = 2; i < node.length; i++) el.appendChild(build(node[i], ns && tag !== 'foreignObject'));
     return el;
   }
@@ -358,8 +360,8 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
     const attrs = v.attrs;
     let selectValue;
     if (attrs) {
-      if ('data-pe-id' in attrs || 'html' in attrs) sawNewDom = true;
-      for (const name in attrs) {
+      if (own(attrs, 'data-pe-id') || own(attrs, 'html')) sawNewDom = true;
+      for (const name of Object.keys(attrs)) {
         const val = attrs[name];
         if (name === 'key') continue;
         if (isEvent(name, val)) setHandler(el, name, val, v.ctx);
@@ -430,10 +432,11 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
     }
     const attrs = v.attrs || {};
     for (const { name } of Array.from(node.attributes)) {
-      if (!(name in attrs)) node.removeAttribute(name);
+      // (data-pe-html: the server's mark of html={...}, as applyAttr makes it)
+      if (!own(attrs, name) && !(name === 'data-pe-html' && own(attrs, 'html'))) node.removeAttribute(name);
     }
     let selectValue;
-    for (const name in attrs) {
+    for (const name of Object.keys(attrs)) {
       const val = attrs[name];
       if (name === 'key') continue;
       if (isEvent(name, val)) {
@@ -516,8 +519,8 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
     let selectValue;
     let props = false;
     if (b) {
-      if ('data-pe-id' in b || 'html' in b) sawNewDom = true;
-      for (const name in b) {
+      if (own(b, 'data-pe-id') || own(b, 'html')) sawNewDom = true;
+      for (const name of Object.keys(b)) {
         const val = b[name];
         if (name === 'key') continue;
         if (isEvent(name, val)) {
@@ -533,8 +536,8 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
       }
     }
     if (a) {
-      for (const name in a) {
-        if (name === 'key' || (b && name in b)) continue;
+      for (const name of Object.keys(a)) {
+        if (name === 'key' || (b && own(b, name))) continue;
         if (isEvent(name, a[name])) dropHandler(el, name);
         else applyAttr(el, name, null);
       }
@@ -544,14 +547,14 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
     if (props) {
       if (selectValue !== undefined) {
         applyAttr(el, 'value', selectValue);
-      } else if ('value' in b) {
+      } else if (own(b, 'value')) {
         applyAttr(el, 'value', b.value);
         if (el.__lynAttr_value) {
           const next = b.value === null || b.value === undefined || b.value === false ? '' : php.strval(b.value);
           if (el.getAttribute('value') !== next) el.setAttribute('value', next);
         }
       }
-      if ('checked' in b) {
+      if (own(b, 'checked')) {
         applyAttr(el, 'checked', b.checked);
         if (el.__lynAttr_checked && !php.bool(b.checked)) el.removeAttribute('checked');
       }
@@ -861,11 +864,18 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
     'scroll', 'load', 'error'
   ]);
 
-  // The listener is only added with its map, and an event's target and the nodes above it are elements
+  // The listener is only added with its map, and an event's target and the nodes above it are elements.
+  // data-pe-re inside html={...} content came with that HTML, which sanitizers keep, not from Lyn: the walk starts at
+  // the outermost element that holds such content, or a click there could run any handler of the row (its delete)
   function delegatedDispatch(e) {
     const parent = e.currentTarget;
     const map = parent.__lynDel.get(e.type);
     let cur = e.target;
+    for (let up = closestOf(cur, '[data-pe-html]'); up && up !== parent && parent.contains(up);) {
+      cur = up;
+      const above = parentElementOf(up);
+      up = above ? closestOf(above, '[data-pe-html]') : null;
+    }
     while (cur && cur !== parent && !e.cancelBubble) {
       const attr = cur.getAttribute('data-pe-re');
       if (attr) {
@@ -887,14 +897,14 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
           }
         }
       }
-      cur = cur.parentNode;
+      cur = parentElementOf(cur);
     }
   }
 
   /** Runs the handler of the row targetEl is in: of the list (slots showing this template here) that has it. */
   function invokeRowHandler(parent, targetEl, slots, hIdx, e) {
     let rowEl = targetEl;
-    while (rowEl.parentNode !== parent) rowEl = rowEl.parentNode;
+    while (parentElementOf(rowEl) !== parent) rowEl = parentElementOf(rowEl);
     for (let i = 0; i < slots.length; i++) {
       const slot = slots[i];
       const idx = slot.els ? slot.els.indexOf(rowEl) : -1; // els is null once the block shows something else

@@ -460,10 +460,15 @@ sub _transpile_tokens ($self, $code) {
         if ($rest =~ /\APage->(title|head|redirect)\s*\(/) {
             my $m = $1;
             my ($args_str, $end_i) = _read_parens($code, $i + length($&) - 1);
+            my $external;
+            ($args_str, $external) = Lyn::Compiler::Analyzer::_redirect_args($args_str) if $m eq 'redirect';
             my $arg_js = $self->emit_expr($args_str);
             if ($m eq 'title')    { $out .= "(document.title = $arg_js)"; }
             elsif ($m eq 'head')  { $out .= "__lyn.head($arg_js)"; }
-            else                  { $out .= "__lyn.navigate($arg_js, { replace: true })"; }
+            else {
+                my $same = defined($external) ? '!' . $self->emit_cond($external) : 'true';
+                $out .= "__lyn.navigate($arg_js, { replace: true, sameOrigin: $same })";
+            }
             $i = $end_i;
             next;
         }

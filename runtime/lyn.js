@@ -94,9 +94,17 @@
   // ---------------------------------------------------------------------------------------------
   // Attributes
 
-  /** The URL navigate() may go to, or null (reported) when its scheme could run script (javascript:, data:...). */
-  function pageUrl(href) {
+  /**
+   * The URL navigate() may go to, or null (reported) when its scheme could run script (javascript:, data:...). With
+   * sameOrigin (what Page->redirect() asks for unless allow_external => 1), only one on this page's origin: a
+   * Page->redirect($next) with a next= from a link someone sent is no open redirect, as on the server.
+   */
+  function pageUrl(href, sameOrigin) {
     const url = new URL(href, global.location.href);
+    if (sameOrigin && url.origin !== global.location.origin) {
+      report(new Error('Page->redirect: refusing external URL (' + url.origin + '); pass allow_external => 1 to allow it'), null, 'navigate()');
+      return null;
+    }
     if (safeUrl(url.href) === url.href) return url;
     report(new Error('a ' + url.protocol + ' URL is not a page to go to'), null, 'navigate()');
     return null;
@@ -111,22 +119,51 @@
     if (/^data:/.test(probe) && !/^data:image\/(?:png|gif|jpe?g|webp|avif|bmp|x-icon);/.test(probe)) return 'about:blank#blocked';
     return s;
   }
-  // srcset: each "url [descriptor]" candidate gets the same check
+  // srcset: each "url [descriptor]" candidate gets the same check. Split as the server does (_lyn_safe_srcset) and as
+  // browsers do: a URL runs to the next space (a data: URL has commas of its own) unless it ends in a comma.
   function safeSrcset(value) {
-    return String(value).split(',').map((c) => c.trim()).filter(Boolean).map((c) => {
-      const m = /^(\S+)(\s+.*)?$/.exec(c);
-      return safeUrl(m[1]) + (m[2] || '');
-    }).join(', ');
+    const s = String(value);
+    const out = [];
+    const next = /[\s,]*([^\s,]\S*)/y;
+    const descriptor = /\s+([^,\s][^,]*)/y;
+    let m;
+    while ((m = next.exec(s))) {
+      let url = m[1];
+      let d = '';
+      const first = /^data:/i.test(url) ? null : /^([^,]+),/.exec(url);
+      if (first) { // a.png,b.png 2x: browsers read one URL there, people mean two
+        next.lastIndex -= url.length - first[1].length;
+        url = first[1];
+      } else if (url.endsWith(',')) {
+        url = url.replace(/,+$/, '');
+      } else {
+        descriptor.lastIndex = next.lastIndex;
+        const dm = descriptor.exec(s);
+        if (dm) {
+          d = ' ' + dm[1].trim();
+          next.lastIndex = descriptor.lastIndex;
+        }
+      }
+      out.push(safeUrl(url) + d);
+    }
+    return out.join(', ');
+  }
+
+  /** A ; { or } in a style value stays part of it (as Lyn::Runtime::Helpers::_lyn_css_escape). */
+  function cssEscape(css) {
+    return css.replace(/\\[\s\S]?|[;{}]/g, (m) => (m.length === 2 ? m : '\\' + m));
   }
 
   function applyAttr(el, name, val) {
     const attrName = name === 'className' ? 'class' : (name === 'htmlFor' ? 'for' : name);
     const lower = attrName.toLowerCase();
 
-    // html={...}: trusted HTML as the element's content
+    // html={...}: trusted HTML as the element's content. data-pe-html marks it, so that island markers inside it
+    // are never taken for the page's own (see hydrateIsland)
     if (attrName === 'html') {
       const next = val === null || val === undefined || val === false ? '' : php.strval(val);
       if (el.__lynHtml !== next) {
+        el.setAttribute('data-pe-html', '');
         el.innerHTML = next;
         el.__lynHtml = next;
       }
@@ -166,7 +203,7 @@
         const r = raw(val);
         el.setAttribute('style', ownKeys(r).sort().map((k) => [k, r[k]])
           .filter(([, v]) => v !== null && v !== undefined && v !== false)
-          .map(([k, v]) => k.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase()) + ': ' + php.strval(v)).join('; '));
+          .map(([k, v]) => cssEscape(k.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase())) + ': ' + cssEscape(php.strval(v))).join('; '));
       } else if (val === null || val === undefined || val === false) {
         el.removeAttribute('style');
       } else {
@@ -929,6 +966,27 @@
     return v !== null && typeof v === 'object' && isArrayLike(v) ? valuesOf(v).map(textOf).join('') : php.strval(v);
   }
 
+  /**
+   * el.closest(selector) and node.parentElement as the browser defines them. A <form> answers el.closest or
+   * el.parentElement with the control of that name, so <form><input name="closest"></form> in html={...} content
+   * would otherwise throw here, or send a walk up the tree round in circles.
+   */
+  const nativeClosest = global.Element && global.Element.prototype.closest;
+  const nativeParent = global.Node && (Object.getOwnPropertyDescriptor(global.Node.prototype, 'parentElement') || {}).get;
+
+  const closestOf = (el, selector) => (nativeClosest ? nativeClosest.call(el, selector) : el.closest(selector));
+  const parentElementOf = (node) => (nativeParent ? nativeParent.call(node) : node.parentElement);
+
+  /**
+   * Whether node is inside html={...} content. Island markers there (data-pe-id, data-pe-e, data-pe-h, comments) came
+   * with that HTML, which sanitizers keep, not from Lyn: taken for real ones, they would hydrate a component or attach
+   * a handler wherever the HTML's author put them.
+   */
+  function inHtml(node) {
+    const parent = parentElementOf(node);
+    return !!parent && closestOf(parent, '[data-pe-html]') !== null;
+  }
+
   function findStateScript(id) {
     const sel = 'script[type="application/json"][data-pe-state="' + escCss(id) + '"]';
     return document.querySelector(sel);
@@ -987,7 +1045,7 @@
       elementsById.set(rootEl.getAttribute('data-pe-e'), rootEl);
     }
     rootEl.querySelectorAll('[data-pe-e]').forEach((el) => {
-      if (el.closest('[data-pe-id]') === rootEl) {
+      if (!inHtml(el) && closestOf(el, '[data-pe-id]') === rootEl) {
         elementsById.set(el.getAttribute('data-pe-e'), el);
       }
     });
@@ -1006,7 +1064,7 @@
     // Handlers this island passed to child components as props: the children mark the elements they
     // attach to with data-pe-h="<island id>:<handler id>:<event>"
     if (def.handlers) {
-      const marked = Array.from(rootEl.querySelectorAll('[data-pe-h]'));
+      const marked = Array.from(rootEl.querySelectorAll('[data-pe-h]')).filter((el) => !inHtml(el));
       if (rootEl.hasAttribute('data-pe-h')) marked.push(rootEl);
       for (const el of marked) {
         for (const token of el.getAttribute('data-pe-h').split(/\s+/)) {
@@ -1027,8 +1085,8 @@
     const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_COMMENT);
     let comment;
     while ((comment = walker.nextNode())) {
-      const parentEl = comment.parentElement;
-      if (parentEl && parentEl.closest('[data-pe-id]') !== rootEl) {
+      const parentEl = parentElementOf(comment);
+      if (parentEl && (inHtml(comment) || closestOf(parentEl, '[data-pe-id]') !== rootEl)) {
         continue;
       }
       const text = comment.nodeValue;
@@ -1069,19 +1127,16 @@
     }
 
     function updateAttrs() {
-      if (!def.attrs) return false;
-      let mayHaveIslands = false;
+      if (!def.attrs) return;
       for (const item of def.attrs) {
         const el = elementsById.get(String(item.el));
         if (!el) continue;
         try {
           applyAttr(el, item.attr, item.fn(state, props));
-          if (item.attr === 'html') mayHaveIslands = true;
         } catch (err) {
           report(err, compName, 'updating attribute ' + item.attr);
         }
       }
-      return mayHaveIslands;
     }
 
     const blocks = def.blocks && Object.keys(def.blocks).length > 0 ? need('blocks', compName) : null;
@@ -1113,7 +1168,7 @@
               const dest = php.strval(val);
               if (slot.last !== dest) {
                 slot.last = dest;
-                lyn.navigate(dest, { replace: true });
+                lyn.navigate(dest, { replace: true, sameOrigin: !(item.external && item.external(state, props)) });
               }
             } else {
               slot.last = undefined;
@@ -1139,12 +1194,13 @@
     }
 
     function update() {
-      const [htmlChanged, blocksChanged] = rendering(() => {
+      const blocksChanged = rendering(() => {
         updateTexts();
         updatePage();
-        return [updateAttrs(), updateBlocks()];
+        updateAttrs();
+        return updateBlocks();
       });
-      if (htmlChanged || blocksChanged) hydrateAll();
+      if (blocksChanged) hydrateAll();
     }
 
     rootEl.__peUpdate = update;
@@ -1176,6 +1232,7 @@
   function hydrateAll() {
     const roots = document.querySelectorAll('[data-pe-id]');
     roots.forEach((root) => {
+      if (inHtml(root)) return;
       const compName = root.getAttribute('data-pe-comp');
       if (compName && registry.has(compName)) {
         hydrateIsland(root, registry.get(compName), compName);
@@ -1230,14 +1287,14 @@
      */
     extend(name, factory) {
       if (modules[name]) return;
-      modules[name] = factory({ global, lyn, php, modules, report, runHandler, applyAttr, isPlainObject, reactive, raw, writes, hydrateAll, rpcUrl, whenReady, mount, unmount }) || {};
+      modules[name] = factory({ global, lyn, php, modules, report, runHandler, applyAttr, isPlainObject, reactive, raw, writes, hydrateAll, rpcUrl, pageUrl, whenReady, mount, unmount, inHtml, closestOf, parentElementOf }) || {};
     },
     // Shows another page of the app: a normal page load, done in place by the nav module on 'spa' pages.
     // With { shallow: true } on the same origin, updates the URL via the History API without loading.
     navigate(href, options) {
       const opts = options || {};
       const here = new URL(global.location.href);
-      const url = pageUrl(href);
+      const url = pageUrl(href, opts.sameOrigin);
       if (!url) return;
       if (opts.shallow && !opts.reload && url.origin === here.origin && global.history) {
         const state = Object.assign({}, global.history.state || {}, { lyn: true, shallow: true });

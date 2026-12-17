@@ -203,14 +203,14 @@ sub _emit_component ($self, $comp) {
         next if exists($perm->{enforce}) && !$perm->{enforce};
         my $pkey = _perl_sq($perm->{key} // '');
         my $fb   = _perl_sq($perm->{fallback} // '');
-        push @header, "    return raw_html($fb) unless Lyn::Permissions::allowed($pkey);";
+        push @header, "    return _lyn_html($fb) unless Lyn::Permissions::allowed($pkey);";
     }
 
     # The same for `auth(...)`. Pages and layouts are refused before they render (Lyn::Http::App): this is for the
     # components inside them.
     if (defined $comp->{auth}) {
         my $ability = defined($comp->{auth}{ability}) ? _perl_sq($comp->{auth}{ability}) : 'undef';
-        push @header, "    return raw_html('') unless Lyn::Runtime::Helpers::_lyn_authorized($ability);";
+        push @header, "    return _lyn_html('') unless Lyn::Runtime::Helpers::_lyn_authorized($ability);";
     }
 
     if ($is_interactive) {
@@ -301,7 +301,7 @@ sub _emit_component ($self, $comp) {
             if ($is_interactive) {
                 push @body_lines, "    return \$__lyn_finish->($compiled_ret);";
             } else {
-                push @body_lines, "    return raw_html(_lyn_render_child($compiled_ret));";
+                push @body_lines, "    return _lyn_html(_lyn_render_child($compiled_ret));";
             }
             next;
         }
@@ -313,7 +313,7 @@ sub _emit_component ($self, $comp) {
             if ($is_interactive) {
                 push @body_lines, "    return \$__lyn_finish->($compiled_ret);";
             } else {
-                push @body_lines, "    return raw_html(_lyn_render_child($compiled_ret));";
+                push @body_lines, "    return _lyn_html(_lyn_render_child($compiled_ret));";
             }
             next;
         }
@@ -347,7 +347,7 @@ sub _emit_component ($self, $comp) {
         push @header, "                pl      => \$__meta->{pl}      || [],";
         push @header, "            );";
         push @header, "        }";
-        push @header, "        return raw_html(\$__html);";
+        push @header, "        return _lyn_html(\$__html);";
         push @header, "    };";
     }
 
@@ -364,11 +364,11 @@ sub _replace_jsx ($self, $code, $plan, $reactive, $is_interactive, $is_root) {
 }
 
 sub _emit_static_jsx ($self, $node) {
-    return "raw_html('')" unless ref($node) eq 'HASH';
+    return "_lyn_html('')" unless ref($node) eq 'HASH';
     my $t = $node->{type};
 
     if ($t eq 'text') {
-        return "raw_html(" . _perl_sq(_escape_static_text($node->{text})) . ")";
+        return "_lyn_html(" . _perl_sq(_escape_static_text($node->{text})) . ")";
     }
     if ($t eq 'expr') {
         my $c = $self->_static_jsx_in($node->{code});
@@ -376,7 +376,7 @@ sub _emit_static_jsx ($self, $node) {
     }
     if ($t eq 'fragment') {
         my @parts = map { $self->_emit_static_jsx($_) } @{ $node->{children} };
-        return "raw_html(" . (@parts ? join(' . ', @parts) : "''") . ")";
+        return "_lyn_html(" . (@parts ? join(' . ', @parts) : "''") . ")";
     }
     if ($t eq 'element') {
         my $tag = $node->{tag};
@@ -390,6 +390,9 @@ sub _emit_static_jsx ($self, $node) {
                 $html_attr_expr = $a->{kind} eq 'string'
                     ? _perl_sq($a->{value})
                     : $self->_do_block($self->_static_jsx_in($a->{value}), $a->{code_line} // $a->{line});
+                # Marks the content, so that the browser never takes island markers inside it for the page's own
+                # (sanitized HTML keeps data-* attributes); applyAttr in runtime/lyn.js does the same
+                push @parts, _perl_sq(' data-pe-html');
                 next;
             }
             if ($a->{kind} eq 'bool') {
@@ -415,25 +418,25 @@ sub _emit_static_jsx ($self, $node) {
             }
             push @parts, _perl_sq("</$tag>");
         }
-        my $el_expr = "raw_html(" . join(' . ', @parts) . ")";
+        my $el_expr = "_lyn_html(" . join(' . ', @parts) . ")";
         return $self->_wrap_permission_guard($perm_attr, $el_expr);
     }
     if ($t eq 'component') {
         return $self->_emit_component_call($node, undef, undef, 0);
     }
-    return "raw_html('')";
+    return "_lyn_html('')";
 }
 
 sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
-    return "raw_html('')" unless ref($node) eq 'HASH';
+    return "_lyn_html('')" unless ref($node) eq 'HASH';
     my $t = $node->{type};
 
     if ($t eq 'text') {
-        return "raw_html(" . _perl_sq(_escape_static_text($node->{text})) . ")";
+        return "_lyn_html(" . _perl_sq(_escape_static_text($node->{text})) . ")";
     }
     if ($t eq 'fragment') {
         my @parts = map { $self->_emit_interactive_jsx($_, $plan, $reactive, 0) } @{ $node->{children} };
-        return "raw_html(" . (@parts ? join(' . ', @parts) : "''") . ")";
+        return "_lyn_html(" . (@parts ? join(' . ', @parts) : "''") . ")";
     }
     if ($t eq 'expr') {
         my $code = $node->{code};
@@ -448,7 +451,7 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
                 my $bid = ++$plan->{block_seq};
                 push @{ $plan->{blocks} }, { slot => $bid, code => $code };
                 my $ssr_code = $self->_static_jsx_in($code);
-                return "raw_html(" . _perl_sq("<!--pe:b:$bid-->") . " . _lyn_render_child([ " . $self->_do_block($ssr_code, $src_line) . " ]) . " . _perl_sq("<!--/pe:b:$bid-->") . ")";
+                return "_lyn_html(" . _perl_sq("<!--pe:b:$bid-->") . " . _lyn_render_child([ " . $self->_do_block($ssr_code, $src_line) . " ]) . " . _perl_sq("<!--/pe:b:$bid-->") . ")";
             }
             my $ssr_code = $self->_expand_jsx($code, sub ($n) { $self->_emit_interactive_jsx($n, $plan, $reactive, 0) });
             return "_lyn_render_child([ " . $self->_do_block($ssr_code, $src_line) . " ])";
@@ -459,7 +462,7 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
             push @{ $plan->{texts} }, { slot => $tid, code => $code };
             # The closing marker keeps the slot its own text node: static text after it would otherwise merge into it
             # and be overwritten by the first browser update
-            return "raw_html(" . _perl_sq("<!--pe:t:$tid-->") . " . _lyn_render_child(scalar(" . $self->_do_block($code, $src_line) . ")) . " . _perl_sq("<!--/pe:t:$tid-->") . ")";
+            return "_lyn_html(" . _perl_sq("<!--pe:t:$tid-->") . " . _lyn_render_child(scalar(" . $self->_do_block($code, $src_line) . ")) . " . _perl_sq("<!--/pe:t:$tid-->") . ")";
         }
 
         return "_lyn_render_child(scalar(" . $self->_do_block($code, $src_line) . "))";
@@ -505,6 +508,9 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
                 $html_attr_expr = $a->{kind} eq 'string'
                     ? _perl_sq($a->{value})
                     : $self->_do_block($self->_static_jsx_in($a->{value}), $a->{code_line} // $a->{line});
+                # Marks the content, so that the browser never takes island markers inside it for the page's own
+                # (sanitized HTML keeps data-* attributes); applyAttr in runtime/lyn.js does the same
+                push @parts, _perl_sq(' data-pe-html');
                 next;
             }
             if ($a->{kind} eq 'bool') {
@@ -530,13 +536,13 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
             }
             push @parts, _perl_sq("</$tag>");
         }
-        my $el_expr = "raw_html(" . join(' . ', @parts) . ")";
+        my $el_expr = "_lyn_html(" . join(' . ', @parts) . ")";
         return $self->_wrap_permission_guard($perm_attr, $el_expr);
     }
     if ($t eq 'component') {
         return $self->_emit_component_call($node, $plan, $reactive, 1);
     }
-    return "raw_html('')";
+    return "_lyn_html('')";
 }
 
 sub _emit_component_call ($self, $node, $plan, $reactive, $is_interactive) {
@@ -562,7 +568,7 @@ sub _emit_component_call ($self, $node, $plan, $reactive, $is_interactive) {
                 ? $self->_emit_interactive_jsx($_, $plan, $reactive, 0)
                 : $self->_emit_static_jsx($_)
         } @{ $node->{children} };
-        push @pairs, "'children' => raw_html(" . join(' . ', @kids) . ")";
+        push @pairs, "'children' => _lyn_html(" . join(' . ', @kids) . ")";
     }
     my $call = "Lyn::Project::render_component(" . _perl_sq($cname) . ", { " . join(', ', @pairs) . " })";
     return $self->_wrap_permission_guard($perm_attr, $call);
@@ -591,7 +597,7 @@ sub _wrap_permission_guard ($self, $perm_attr, $expr) {
     } else {
         return $expr;
     }
-    return "(Lyn::Permissions::allowed($key_expr) ? ($expr) : raw_html(''))";
+    return "(Lyn::Permissions::allowed($key_expr) ? ($expr) : _lyn_html(''))";
 }
 
 sub _expr_reactive ($self, $code, $reactive) {

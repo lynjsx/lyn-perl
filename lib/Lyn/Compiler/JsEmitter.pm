@@ -162,7 +162,8 @@ sub emit ($self) {
         if (@{ $plan->{page_bindings} }) {
             my @pp;
             for my $pb (@{ $plan->{page_bindings} }) {
-                push @pp, '{ kind: ' . _j($pb->{kind}) . ', fn: (s, p) => (' . $sync_expr->($pb->{expr_code}) . ') }';
+                my $external = defined($pb->{external_code}) ? ', external: (s, p) => ' . $p2j->emit_cond($pb->{external_code}) : '';
+                push @pp, '{ kind: ' . _j($pb->{kind}) . ', fn: (s, p) => (' . $sync_expr->($pb->{expr_code}) . ")$external }";
                 $modules{nav} = 1 if $pb->{kind} eq 'redirect';
             }
             push @def_parts, 'page: [ ' . join(', ', @pp) . ' ]';

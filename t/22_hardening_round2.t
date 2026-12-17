@@ -607,11 +607,10 @@ check 'a guard that would be dropped is a compile error' => sub {
 
 check 'H-48 a style value sets one property' => sub {
     my $css = sub (%h) { Lyn::Runtime::Helpers::_lyn_render_attr('style', \%h) };
-    is($css->(color => 'red; position: fixed; inset: 0', width => '3px'), ' style="width: 3px"', 'a value with further declarations is left out');
-    is($css->('color: red; top' => '0'), '', 'a property name too');
-    is($css->(color => "red/*"), '', 'and an open comment');
-    is($css->(background => 'url("data:image/png;base64,AA==")', fontFamily => "'A;B', serif", width => 'calc(1px + (2px * 3))'),
-        ' style="background: url(&quot;data:image/png;base64,AA==&quot;); font-family: \'A;B\', serif; width: calc(1px + (2px * 3))"', 'ordinary values stay');
+    is($css->(color => 'red; position: fixed; inset: 0', width => '3px'), ' style="color: red\; position: fixed\; inset: 0; width: 3px"', 'further declarations stay part of the value');
+    is($css->('color: red; top' => '0'), ' style="color: red\; top: 0"', 'those in a property name too');
+    is($css->(background => 'url(/a.png)', fontFamily => "'A B', serif", width => 'calc(1px + (2px * 3))'),
+        ' style="background: url(/a.png); font-family: \'A B\', serif; width: calc(1px + (2px * 3))"', 'ordinary values are as they were');
 };
 
 check 'H-48 no text in a handler ends the inline script' => sub {

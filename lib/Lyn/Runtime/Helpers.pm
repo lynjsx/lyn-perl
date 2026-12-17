@@ -34,7 +34,7 @@ our @EXPORT = qw(
     is_allowed isAllowed
     trim validate min max sum sort_by slice
     route auth rate_limit admin permission
-    _lyn_esc _lyn_attr _lyn_render_child _lyn_render_attr _lyn_bool _lyn_safe_url
+    _lyn_html _lyn_esc _lyn_attr _lyn_render_child _lyn_render_attr _lyn_bool _lyn_safe_url
 );
 
 sub Page ()        { 'Lyn::Runtime::Page' }
@@ -64,7 +64,21 @@ sub dispatch_job ($name, $p = {}, %opts)    { Lyn::Queue->dispatch($name, $p, %o
 sub job_progress ($id)                      { Lyn::Queue->progress($id) }
 sub emit_event ($name, $payload = {})       { Lyn::Events->emit($name, $payload) }
 
+# Trusted HTML as it is, except for the markers the browser finds islands, their elements and their text by:
+# sanitizers keep data-* attributes, so HTML somebody wrote could otherwise put a component or one of the page's
+# handlers where they like. No element holds only this HTML, so it can't be marked as html={...} content is
+# (data-pe-html). `&#45;` reads as `-` in text and in attribute values, but not in an attribute's name.
+# Markup of the page itself (a component's, a page's children) is a RawHtml already and keeps its markers.
 sub raw_html ($html = '') {
+    return $html if blessed($html) && $html->isa('Lyn::Runtime::RawHtml');
+    my $s = defined($html) ? "$html" : '';
+    $s =~ s/(data-pe)-/$1&#45;/gi;
+    $s =~ s{<(!(?:--)?(?=/?pe:)|/(?=/pe:))}{<$1 }g;
+    return Lyn::Runtime::RawHtml->new($s);
+}
+
+# Markup the compiler wrote
+sub _lyn_html ($html = '') {
     return Lyn::Runtime::RawHtml->new($html);
 }
 
@@ -323,17 +337,12 @@ my %BOOL_ATTRS = map { $_ => 1 } qw(
     disabled checked selected readonly required multiple hidden open autofocus novalidate
 );
 
-# False for a value that would end its declaration and begin others ("red; position: fixed; inset: 0"): one value
-# from data sets one property, not the element's whole style. A `;` inside quotes or url(...) is part of the value.
-sub _lyn_css_value_ok ($v) {
-    return 1 unless $v =~ /[;{}"'()\\]|\/\*/;
-    my $depth = 0;
-    while ($v =~ /\G(?:("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|(\()|(\))|(\/\*|[;{}"'\\])|[^;{}"'()\\\/]+|\/)/gcs) {
-        if    (defined $2) { $depth++ }
-        elsif (defined $3) { return 0 if --$depth < 0 }
-        elsif (defined $4) { return 0 unless $4 eq ';' && $depth }
-    }
-    return $depth == 0 && (pos($v) // 0) == length($v) ? 1 : 0;
+# Puts a backslash before ; { } in a style map's property or value, and before a backslash that ends it: "red; position:
+# fixed" stays one (invalid) value and adds no declaration. A string or url(...) with an escaped `;` reads the same.
+# cssEscape in runtime/lyn.js writes the same text.
+sub _lyn_css_escape ($css) {
+    $css =~ s/(\\.?|[;{}])/length($1) == 2 ? $1 : "\\$1"/gse;
+    return $css;
 }
 
 sub _lyn_render_attr ($name, $val) {
@@ -348,10 +357,11 @@ sub _lyn_render_attr ($name, $val) {
     if ($attr eq 'style' && ref($val) eq 'HASH') {
         my @css;
         for my $k (sort keys %$val) {
-            next unless defined $val->{$k};
+            my $v = $val->{$k};
+            next if !defined($v) || (ref($v) eq 'JSON::PP::Boolean' && !$v);
             my $prop = $k;
             $prop =~ s/([A-Z])/-\L$1/g;
-            push @css, "$prop: $val->{$k}" if $prop =~ /\A-{0,2}[A-Za-z_][A-Za-z0-9_-]*\z/ && _lyn_css_value_ok("$val->{$k}");
+            push @css, _lyn_css_escape($prop) . ': ' . _lyn_css_escape("$v");
         }
         return @css ? ' style="' . _lyn_attr(join('; ', @css)) . '"' : '';
     }

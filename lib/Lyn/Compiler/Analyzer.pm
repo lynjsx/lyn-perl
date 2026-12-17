@@ -333,7 +333,9 @@ sub _analyze_component ($self, %args) {
         if ($s =~ /\APage->(title|head|redirect)\s*\((.*)\)\s*;?\z/s) {
             my ($kind, $expr) = ($1, $2);
             if (_reads_any_var($expr, \%reactive) || $expr =~ /\bPage->path\b/) {
-                push @page_bindings, { kind => $kind, expr_code => $expr };
+                my $external;
+                ($expr, $external) = _redirect_args($expr) if $kind eq 'redirect';
+                push @page_bindings, { kind => $kind, expr_code => $expr, external_code => $external };
             }
             next;
         }
@@ -782,6 +784,13 @@ sub _split_top_statements ($body, $positions = undef) {
         $pos = $end > $pos ? $end : $pos + 1;
     }
     return \@stmts;
+}
+
+# The URL of `Page->redirect($url, 302, allow_external => ...)` and the value of allow_external (undef without it)
+sub _redirect_args ($args) {
+    my ($url, @rest) = _split_args($args);
+    my ($external) = map { /\A\s*(?:allow_external|'allow_external'|"allow_external")\s*(?:=>|,)\s*(.+)\z/s ? $1 : () } @rest;
+    return ($url // '', $external);
 }
 
 sub _split_args ($raw) {

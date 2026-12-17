@@ -31,6 +31,18 @@ sub emit ($self) {
     }
 
     my %limited = map { $_->{name} => 1 } grep { defined $_->{rate_limit} } @{ $a->{functions} };
+    my %comp_info = map {
+        $_->{name} => { stateful => (@{ $_->{state_vars} } || @{ $_->{context_vars} } || @{ $_->{live_vars} } || @{ $_->{call_specs} }) ? 1 : 0 }
+    } @{ $a->{components} };
+    my %comp_by_name = map { $_->{name} => $_ } @{ $a->{components} };
+    my %child_used;
+    my %extern;    # name => line: calls of other files' server functions (see PerlToJs::extern_calls)
+    # A helper or a component the browser renders again runs at once: it can't wait for the server
+    my $no_server = sub ($p2j, $what, $line) {
+        my $call = $p2j->sync_await // return;
+        die Lyn::CompileError->new("in browser code, $what calls $call, which runs on the server, so the browser can't wait for "
+            . 'it there: call it in a handler and keep its answer in state', file => $a->{file}, line => $line // 1, col => 1);
+    };
     my %comp_js;
     my %comp_meta;
 
@@ -52,7 +64,14 @@ sub emit ($self) {
             call_runners   => $plan->{call_runners},
             server_fns     => \%server_fns,
             browser_fns    => { map { $_ => 1 } keys %browser_fns },
+            server_locals  => $plan->{server_locals},
+            plain_locals   => $plan->{plain_locals},
+            components     => \%comp_info,
+            file           => $a->{file},
+            line           => $comp->{line},
         );
+        # (errors in browser code point at the markup they come from)
+        my $at = sub ($item) { $p2j->{line} = $item->{line} // $comp->{line}; };
 
         my %modules;
         my @def_parts;
@@ -61,10 +80,18 @@ sub emit ($self) {
         # runs on the server only: say so, instead of sending code that doesn't parse.
         my $sync_expr = sub ($code) {
             $p2j->{needs_async} = 0;
+            $p2j->{sync_await} = undef;
             my $js = $p2j->emit_expr($code);
-            if ($p2j->needs_async && (my ($fn) = grep { $limited{$_} } $code =~ /\b([a-z_]\w*)\s*\(/g)) {
-                die Lyn::CompileError->new("$fn() has a rate_limit, so it runs on the server and can't be called in reactive markup: "
-                    . 'use call(), or call it in a handler', file => $a->{file}, line => $comp->{line} // 1, col => 1);
+            if (defined(my $call = $p2j->sync_await)) {
+                my ($fn) = $call =~ /\A(\w+)\(\)\z/;
+                my $line = $p2j->{line} // $comp->{line} // 1;
+                die Lyn::CompileError->new("in browser code, $call has a rate_limit, so it runs on the server and can't be called in "
+                    . 'reactive markup: use call(), or call it in a handler', file => $a->{file}, line => $line, col => 1)
+                    if defined $fn && $limited{$fn};
+                die Lyn::CompileError->new("in browser code, $call runs on the server"
+                    . (defined $fn && $p2j->extern_calls->{$fn} ? ' (a server function of another .lynp file, or a function that is not defined)' : '')
+                    . ", and markup the browser renders again can't wait for it: call it in a handler and keep its answer in "
+                    . 'state, or use call()', file => $a->{file}, line => $line, col => 1);
             }
             return $js;
         };
@@ -93,6 +120,7 @@ sub emit ($self) {
             $modules{call} = 1;
             my @call_objs;
             for my $spec (@{ $plan->{call_specs} }) {
+                $at->($spec);
                 my @fields;
                 my @vp;
                 for my $slot (qw(data status error loading progress)) {
@@ -108,10 +136,10 @@ sub emit ($self) {
                     $fn_code = "async $fn_code" unless $fn_code =~ /\Aasync\s/;
                     push @fields, "fn: $fn_code";
                 } else {
-                    push @fields, 'url: (s, p) => (' . $p2j->emit_expr($spec->{target}) . ')';
+                    push @fields, 'url: (s, p) => (' . $sync_expr->($spec->{target}) . ')';
                     for my $opt (qw(method body headers credentials lazy)) {
                         next unless exists $spec->{options}{$opt};
-                        push @fields, "$opt: (s, p) => (" . $p2j->emit_expr($spec->{options}{$opt}) . ')';
+                        push @fields, "$opt: (s, p) => (" . $sync_expr->($spec->{options}{$opt}) . ')';
                     }
                 }
                 push @call_objs, '{ ' . join(', ', @fields) . ' }';
@@ -124,6 +152,7 @@ sub emit ($self) {
             my @ev_objs;
             for my $ev (@{ $plan->{events} }) {
                 my $def_param = $ev->{event} eq 'mount' ? 'el' : 'e';
+                $at->($ev);
                 my $h = $p2j->emit_handler($ev->{code}, $def_param);
                 push @ev_objs, '{ el: ' . int($ev->{el}) . ', event: ' . _j($ev->{event}) . ', fn: ' . $h->{code} . ' }';
             }
@@ -134,6 +163,7 @@ sub emit ($self) {
         if (@{ $plan->{texts} }) {
             my @tp;
             for my $tx (@{ $plan->{texts} }) {
+                $at->($tx);
                 push @tp, _j("$tx->{slot}") . ': (s, p) => (' . $sync_expr->($tx->{code}) . ')';
             }
             push @def_parts, 'texts: { ' . join(', ', @tp) . ' }';
@@ -142,7 +172,9 @@ sub emit ($self) {
         # 6. Reactive attribute bindings
         if (@{ $plan->{attrs} }) {
             my @ap;
-            for my $at (@{ $plan->{attrs} }) {
+            for my $at_item (@{ $plan->{attrs} }) {
+                $at->($at_item);
+                my $at = $at_item;
                 push @ap, '{ el: ' . int($at->{el}) . ', attr: ' . _j($at->{attr}) . ', fn: (s, p) => (' . $sync_expr->($at->{code}) . ') }';
             }
             push @def_parts, 'attrs: [ ' . join(', ', @ap) . ' ]';
@@ -153,6 +185,7 @@ sub emit ($self) {
             $modules{blocks} = 1;
             my @bp;
             for my $bl (@{ $plan->{blocks} }) {
+                $at->($bl);
                 push @bp, _j("$bl->{slot}") . ': (s, p) => (' . $sync_expr->($bl->{code}) . ')';
             }
             push @def_parts, 'blocks: { ' . join(', ', @bp) . ' }';
@@ -162,6 +195,7 @@ sub emit ($self) {
         if (@{ $plan->{page_bindings} }) {
             my @pp;
             for my $pb (@{ $plan->{page_bindings} }) {
+                $at->($pb);
                 my $external = defined($pb->{external_code}) ? ', external: (s, p) => ' . $p2j->emit_cond($pb->{external_code}) : '';
                 push @pp, '{ kind: ' . _j($pb->{kind}) . ', fn: (s, p) => (' . $sync_expr->($pb->{expr_code}) . ")$external }";
                 $modules{nav} = 1 if $pb->{kind} eq 'redirect';
@@ -179,6 +213,8 @@ sub emit ($self) {
         for my $m (@{ $p2j->used_modules }) {
             $modules{$m} = 1;
         }
+        $child_used{$_} = 1 for @{ $p2j->child_comps };
+        $extern{$_} //= $p2j->extern_calls->{$_} for keys %{ $p2j->extern_calls };
 
         my $reg_js = '__lyn.register(' . _j($name) . ', { ' . join(', ', @def_parts) . " });\n";
         $comp_js{$name} = $reg_js;
@@ -204,14 +240,75 @@ sub emit ($self) {
             jsx_nodes   => $a->{jsx_nodes},
             locals      => { map { $_->{name} => 1 } @{ $fn->{params} } },
             browser_fns => { map { $_ => 1 } keys %browser_fns },
+            server_fns  => \%server_fns,
+            file        => $a->{file},
+            line        => $fn->{line},
         );
         my $params_js = join(', ', map { "\$$_->{name}" } @{ $fn->{params} });
         my $body_js   = $p2j->emit_block_body($fn->{body}, return_last => 1);
+        $no_server->($p2j, "$fname()", $fn->{line});
+        $emitted{$fname} = "__pe.fn.$fname = ($params_js) => { $body_js };\n";
+        push @todo, $body_js =~ /__pe\.fn\.(\w+)/g;
+        $fn_pl{$_} = 1 for @{ $p2j->used_pl };
+    }
+    # The components that markup the browser renders again shows, compiled to their render, as
+    # `__pe.cmp.Name = { name, d: defaults, render: (s, p) => VNodes }` for __pe.c() (runtime/components.js)
+    my %cmp_emitted;
+    my %cmp_modules;
+    my @cmp_todo = sort keys %child_used;
+    while (defined(my $cname = shift @cmp_todo)) {
+        next if exists $cmp_emitted{$cname};
+        my $comp = $comp_by_name{$cname} or next;
+        my $p2j = Lyn::Compiler::PerlToJs->new(
+            jsx_nodes   => $a->{jsx_nodes},
+            prop_vars   => { map { $_->{name} => 1 } @{ $comp->{params} } },
+            browser_fns => { map { $_ => 1 } keys %browser_fns },
+            server_fns  => \%server_fns,
+            components  => \%comp_info,
+            file        => $a->{file},
+            line        => $comp->{line},
+        );
+        my @defaults;
+        for my $prm (@{ $comp->{params} }) {
+            next unless defined $prm->{default};
+            push @defaults, _j($prm->{name}) . ': ' . $p2j->emit_expr($prm->{default});
+        }
+        my $body_js = $p2j->emit_block_body($comp->{body}, return_last => 1);
+        $no_server->($p2j, "<$cname>", $comp->{line});
+        $cmp_emitted{$cname} = "(__pe.cmp = __pe.cmp || {}).$cname = { name: " . _j($cname)
+            . ', d: () => ({ ' . join(', ', @defaults) . " }), render: (s, p) => { $body_js } };\n";
+        $fn_pl{$_} = 1 for @{ $p2j->used_pl };
+        $cmp_modules{$_} = 1 for @{ $p2j->used_modules };
+        push @cmp_todo, @{ $p2j->child_comps };
+        push @todo, $body_js =~ /__pe\.fn\.(\w+)/g;
+    }
+    # (and the file functions those call)
+    while (defined(my $fname = shift @todo)) {
+        my $fn = $browser_fns{$fname};
+        next if !$fn || exists $emitted{$fname};
+        my $p2j = Lyn::Compiler::PerlToJs->new(
+            jsx_nodes   => $a->{jsx_nodes},
+            locals      => { map { $_->{name} => 1 } @{ $fn->{params} } },
+            browser_fns => { map { $_ => 1 } keys %browser_fns },
+            server_fns  => \%server_fns,
+            file        => $a->{file},
+            line        => $fn->{line},
+        );
+        my $params_js = join(', ', map { "\$$_->{name}" } @{ $fn->{params} });
+        my $body_js   = $p2j->emit_block_body($fn->{body}, return_last => 1);
+        $no_server->($p2j, "$fname()", $fn->{line});
         $emitted{$fname} = "__pe.fn.$fname = ($params_js) => { $body_js };\n";
         push @todo, $body_js =~ /__pe\.fn\.(\w+)/g;
         $fn_pl{$_} = 1 for @{ $p2j->used_pl };
     }
     $fn_js .= $emitted{$_} for sort keys %emitted;
+    $fn_js .= $cmp_emitted{$_} for sort keys %cmp_emitted;
+    if (%cmp_modules) {
+        for my $m (grep { $_->{interactive} } values %comp_meta) {
+            my %all = map { $_ => 1 } @{ $m->{modules} }, keys %cmp_modules;
+            $m->{modules} = [ sort keys %all ];
+        }
+    }
 
     # The helpers ship with the file's interactive components, so those components need the helpers' `pl` functions
     if (%fn_pl) {
@@ -222,9 +319,10 @@ sub emit ($self) {
     }
 
     return {
-        components => \%comp_js,
-        meta       => \%comp_meta,
-        browser_fn => $fn_js,
+        components   => \%comp_js,
+        meta         => \%comp_meta,
+        browser_fn   => $fn_js,
+        extern_calls => \%extern,
     };
 }
 

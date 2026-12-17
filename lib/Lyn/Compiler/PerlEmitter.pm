@@ -10,6 +10,7 @@ use Lyn::Compiler::Analyzer;
 my %VOID_TAGS = map { $_ => 1 } qw(
     area base br col embed hr img input link meta param source track wbr
 );
+my %RAW_TEXT_TAGS = map { $_ => 1 } qw(script style textarea title);    # (see _raw_text_children)
 
 sub new ($class, $analysis, %opts) {
     return bless {
@@ -160,6 +161,9 @@ sub _emit_component ($self, $comp) {
     for my $lh (@{ $comp->{local_handlers} }) {
         $local_handlers{ $lh->{name} } = $lh->{code};
     }
+    # (a local the browser can't follow still makes the markup that reads it reactive: its browser code is then a
+    # compile error, rather than markup that silently stays as the server rendered it)
+    $reactive{$_} = 1 for keys %{ $comp->{server_locals} // {} };
 
     my $plan = {
         name           => $name,
@@ -171,6 +175,8 @@ sub _emit_component ($self, $comp) {
         call_runners   => \%call_runners,
         derived_vars   => \%derived_map,
         prop_vars      => \%prop_set,
+        server_locals  => $comp->{server_locals} // {},
+        plain_locals   => {},
         local_handlers => \%local_handlers,
         page_bindings  => $comp->{page_bindings},
         uses_page_path => $comp->{uses_page_path},
@@ -299,7 +305,7 @@ sub _emit_component ($self, $comp) {
             my $ret_expr = $1;
             my $compiled_ret = $self->_replace_jsx($ret_expr, $plan, \%reactive, $is_interactive, 1);
             if ($is_interactive) {
-                push @body_lines, "    return \$__lyn_finish->($compiled_ret);";
+                push @body_lines, "    return \$__lyn_finish->($compiled_ret, __LYN_PLAIN__);";
             } else {
                 push @body_lines, "    return _lyn_html(_lyn_render_child($compiled_ret));";
             }
@@ -311,7 +317,7 @@ sub _emit_component ($self, $comp) {
             $expr =~ s/;\z//;
             my $compiled_ret = $self->_replace_jsx($expr, $plan, \%reactive, $is_interactive, 1);
             if ($is_interactive) {
-                push @body_lines, "    return \$__lyn_finish->($compiled_ret);";
+                push @body_lines, "    return \$__lyn_finish->($compiled_ret, __LYN_PLAIN__);";
             } else {
                 push @body_lines, "    return _lyn_html(_lyn_render_child($compiled_ret));";
             }
@@ -324,12 +330,32 @@ sub _emit_component ($self, $comp) {
         push @body_lines, "    $stmt_out";
     }
 
+    # The plain locals the browser code reads (a name in it: a few more is harmless) go to the browser with the
+    # props, as they are when the component renders
+    if ($is_interactive) {
+        my $browser_code = join("\n",
+            (map { $_->{code} } @{ $plan->{events} }, @{ $plan->{texts} }, @{ $plan->{attrs} }, @{ $plan->{blocks} }),
+            (map { $_->{expr_code}, $_->{external_code} // '' } @{ $plan->{page_bindings} }),
+            (map { $_->{target}, values %{ $_->{options} // {} } } @{ $plan->{call_specs} }),
+            values %derived_map, values %local_handlers);
+        # (with the markup inside it: `map { <li>{$_ . $suffix}</li> } ...`)
+        my %seen_jsx;
+        while ($browser_code =~ /__lyn_jsx__\((\d+)\)/ && keys(%seen_jsx) < 10000) {
+            $browser_code =~ s/__lyn_jsx__\((\d+)\)/$seen_jsx{$1}++ ? '' : _jsx_code_text($self->{jsx}[$1])/ge;
+        }
+        my %used = map { $_ => 1 } $browser_code =~ /\$\{?([A-Za-z_]\w*)/g;
+        my @frozen = grep { $used{$_} && !$state_set{$_} && !$derived_map{$_} } @{ $comp->{plain_locals} // [] };
+        $plan->{plain_locals} = { map { $_ => 1 } @frozen };
+        my $pairs = @frozen ? '{ ' . join(', ', map { "'$_' => \$$_" } @frozen) . ' }' : 'undef';
+        s/__LYN_PLAIN__/$pairs/ for @body_lines;
+    }
+
     # Build $__lyn_finish right after header for interactive components
     if ($is_interactive) {
         my $state_pairs = join(', ', map { "'$_' => \$$_" } @state_names);
         my $prop_pairs  = join(', ', map { "'$_' => \$$_" } grep { $_ ne 'children' } sort keys %prop_set);
         my $pkg_escaped = $self->{pkg};
-        push @header, "    my \$__lyn_finish = sub (\$__out) {";
+        push @header, "    my \$__lyn_finish = sub (\$__out, \$__plain = undef) {";
         push @header, "        my \$__html = _lyn_render_child(\$__out);";
         if (!$plan->{root_tagged}) {
             # Root was a fragment or expression: wrap in island root div
@@ -341,7 +367,7 @@ sub _emit_component ($self, $comp) {
         push @header, "                id      => \$__lyn_id,";
         push @header, "                comp    => '$name',";
         push @header, "                state   => { $state_pairs },";
-        push @header, "                props   => { $prop_pairs },";
+        push @header, "                props   => { $prop_pairs" . (length $prop_pairs ? ', ' : '') . "\%{ \$__plain // {} } },";
         push @header, "                live    => \\%__lyn_live,";
         push @header, "                modules => \$__meta->{modules} || [],";
         push @header, "                pl      => \$__meta->{pl}      || [],";
@@ -411,6 +437,8 @@ sub _emit_static_jsx ($self, $node) {
         if (!$VOID_TAGS{ lc($tag) }) {
             if (defined $html_attr_expr) {
                 push @parts, "(scalar($html_attr_expr) // '')";
+            } elsif ($RAW_TEXT_TAGS{ lc $tag }) {
+                push @parts, $self->_raw_text_children($node);
             } else {
                 for my $ch (@{ $node->{children} }) {
                     push @parts, $self->_emit_static_jsx($ch);
@@ -449,7 +477,7 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
             # Dynamic JSX block (e.g. map/grep/ternary rendering elements)
             if ($is_react || $self->_expr_has_events($code)) {
                 my $bid = ++$plan->{block_seq};
-                push @{ $plan->{blocks} }, { slot => $bid, code => $code };
+                push @{ $plan->{blocks} }, { slot => $bid, code => $code, line => $src_line };
                 my $ssr_code = $self->_static_jsx_in($code);
                 return "_lyn_html(" . _perl_sq("<!--pe:b:$bid-->") . " . _lyn_render_child([ " . $self->_do_block($ssr_code, $src_line) . " ]) . " . _perl_sq("<!--/pe:b:$bid-->") . ")";
             }
@@ -459,7 +487,7 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
 
         if ($is_react) {
             my $tid = ++$plan->{text_seq};
-            push @{ $plan->{texts} }, { slot => $tid, code => $code };
+            push @{ $plan->{texts} }, { slot => $tid, code => $code, line => $src_line };
             # The closing marker keeps the slot its own text node: static text after it would otherwise merge into it
             # and be overwritten by the first browser update
             return "_lyn_html(" . _perl_sq("<!--pe:t:$tid-->") . " . _lyn_render_child(scalar(" . $self->_do_block($code, $src_line) . ")) . " . _perl_sq("<!--/pe:t:$tid-->") . ")";
@@ -488,16 +516,24 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
             }
         }
 
+        # A <textarea> whose text reads state: the browser sets its value (its text is only the initial value)
+        if (lc($tag) eq 'textarea' && grep { $_->{type} eq 'expr' && $self->_expr_reactive($_->{code}, $reactive) } @{ $node->{children} }) {
+            my $code = join(' . ', map {
+                $_->{type} eq 'expr' ? "($_->{code})" : $_->{type} eq 'text' ? _perl_sq(_decode_text_entities($_->{text})) : "''"
+            } @{ $node->{children} });
+            push @react_attrs, { name => 'value', kind => 'expr', value => $code, line => $node->{line} };
+        }
+
         my $el_id;
         if (@ev_attrs || @react_attrs) {
             $el_id = ++$plan->{el_seq};
             push @parts, _perl_sq(qq{ data-pe-e="$el_id"});
             for my $ev (@ev_attrs) {
                 my ($ev_name, $attr) = @$ev;
-                push @{ $plan->{events} }, { el => $el_id, event => $ev_name, code => $attr->{value} };
+                push @{ $plan->{events} }, { el => $el_id, event => $ev_name, code => $attr->{value}, line => $attr->{code_line} // $attr->{line} // $node->{line} };
             }
             for my $ra (@react_attrs) {
-                push @{ $plan->{attrs} }, { el => $el_id, attr => $ra->{name}, code => $ra->{value} };
+                push @{ $plan->{attrs} }, { el => $el_id, attr => $ra->{name}, code => $ra->{value}, line => $ra->{code_line} // $ra->{line} // $node->{line} };
             }
         }
 
@@ -529,6 +565,8 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
         if (!$VOID_TAGS{ lc($tag) }) {
             if (defined $html_attr_expr) {
                 push @parts, "(scalar($html_attr_expr) // '')";
+            } elsif ($RAW_TEXT_TAGS{ lc $tag }) {
+                push @parts, $self->_raw_text_children($node);
             } else {
                 for my $ch (@{ $node->{children} }) {
                     push @parts, $self->_emit_interactive_jsx($ch, $plan, $reactive, 0);
@@ -540,6 +578,15 @@ sub _emit_interactive_jsx ($self, $node, $plan, $reactive, $is_root) {
         return $self->_wrap_permission_guard($perm_attr, $el_expr);
     }
     if ($t eq 'component') {
+        # A component given state (`<Badge label={$n . ' items'} />`) is rendered again by the browser when it
+        # changes: a block of its own
+        if (!$is_root && $self->_stateless_here($node->{name}) && $self->_jsx_reactive($node, $reactive)) {
+            push @{ $self->{jsx} }, $node;
+            my $bid = ++$plan->{block_seq};
+            push @{ $plan->{blocks} }, { slot => $bid, code => '__lyn_jsx__(' . $#{ $self->{jsx} } . ')', line => $node->{line} };
+            return "_lyn_html(" . _perl_sq("<!--pe:b:$bid-->") . " . " . $self->_emit_component_call($node, $plan, $reactive, 0)
+                . " . " . _perl_sq("<!--/pe:b:$bid-->") . ")";
+        }
         return $self->_emit_component_call($node, $plan, $reactive, 1);
     }
     return "_lyn_html('')";
@@ -598,6 +645,49 @@ sub _wrap_permission_guard ($self, $perm_attr, $expr) {
         return $expr;
     }
     return "(Lyn::Permissions::allowed($key_expr) ? ($expr) : _lyn_html(''))";
+}
+
+# Elements whose content is text, not markup: <script> and <style> (raw: not escaped, with </ written <\/), <textarea>
+# and <title> (escaped). No island markers go inside them: the browser would show or run them.
+sub _raw_text_children ($self, $node) {
+    my $raw = lc($node->{tag}) =~ /\A(?:script|style)\z/ ? 1 : 0;
+    my @parts;
+    for my $ch (@{ $node->{children} }) {
+        my $t = $ch->{type} // '';
+        if ($t eq 'text') {
+            push @parts, _perl_sq($raw ? $ch->{text} : _escape_static_text($ch->{text}));
+        } elsif ($t eq 'expr') {
+            my $code = $self->_do_block($self->_static_jsx_in($ch->{code}), $ch->{code_line} // $ch->{line});
+            push @parts, $raw ? "Lyn::Runtime::Helpers::_lyn_raw_text(scalar($code))" : "_lyn_render_child(scalar($code))";
+        } else {
+            push @parts, $self->_emit_static_jsx($ch);
+        }
+    }
+    return @parts ? '(' . join(' . ', @parts) . ')' : "''";
+}
+
+sub _decode_text_entities ($s) {
+    my %e = (amp => '&', lt => '<', gt => '>', quot => '"', apos => "'", nbsp => "\x{A0}");
+    $s =~ s/&#(\d+);/chr($1)/ge;
+    $s =~ s/&#x([0-9a-fA-F]+);/chr(hex $1)/ge;
+    $s =~ s/&([a-z]+);/exists $e{$1} ? $e{$1} : "&$1;"/ge;
+    return $s;
+}
+
+# Whether a component of this file, without state of its own (the browser can render it again in a block)
+sub _stateless_here ($self, $name) {
+    my ($c) = grep { $_->{name} eq $name } @{ $self->{analysis}{components} // [] } or return 0;
+    return (@{ $c->{state_vars} } || @{ $c->{context_vars} } || @{ $c->{live_vars} } || @{ $c->{call_specs} }) ? 0 : 1;
+}
+
+# The Perl code in a JSX node (its attributes' and expressions' code, its children's), as one text
+sub _jsx_code_text ($node) {
+    return '' unless ref($node) eq 'HASH';
+    my $t = $node->{type} // '';
+    return $node->{code} // '' if $t eq 'expr';
+    my @out = map { ($_->{kind} // '') eq 'expr' ? $_->{value} : () } @{ $node->{attrs} // [] };
+    push @out, map { _jsx_code_text($_) } @{ $node->{children} // [] };
+    return join("\n", @out);
 }
 
 sub _expr_reactive ($self, $code, $reactive) {

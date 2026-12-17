@@ -12,6 +12,18 @@ Any `.lynp` file under `ui/pages/` becomes an HTTP GET route automatically:
 | `ui/pages/docs/[...slug].lynp` | `/docs/*slug` | `$slug` |
 | `ui/pages/not_found.lynp` | 404 fallback | `$path` |
 
+A page file may hold several PascalCase subs (small components it uses): **the last PascalCase sub in the file is the
+page**. Put the page's own sub at the end:
+
+```perl
+sub Row($item = {}) { return <li>{$item->{name}}</li>; }
+
+sub Products() {                       # the last one: the page
+    my $items = Catalog->all;
+    return <ul>{map { <Row item={$_} /> } @{$items}}</ul>;
+}
+```
+
 ## Explicit `route()` Annotations
 
 ```perl
@@ -24,7 +36,7 @@ sub ArticleShow($slug = '') {
 
 ## Persistent Layouts (`layout.lynp`)
 
-Create `ui/pages/layout.lynp` (and optional nested `layout.lynp` files in subdirectories). Lyn wraps `{$children}` in `<lyn-slot data-pe-slot="Layout">` so SPA navigation swaps only inner page markup while keeping layout island state alive:
+Create `ui/pages/layout.lynp` (and optional nested `layout.lynp` files in subdirectories). Lyn wraps `{$children}` in `<lyn-slot data-pe-slot="Layout">` so SPA navigation swaps only inner page markup while keeping layout island state alive (the new page's islands start from the state its server render gave them):
 
 ```perl
 sub Layout($children = '') {
@@ -47,6 +59,9 @@ sub Layout($children = '') {
     );
 }
 ```
+
+The layout's `<title>` element is always replaced: by `Page->title(...)` when the page sets one, otherwise by `"title"`
+in `lyn.json` (default `"Lyn Perl App"`). Set the site's title in `lyn.json`, not in the layout's `<title>` text.
 
 ## SPA vs MPA & Shallow URL Navigation
 

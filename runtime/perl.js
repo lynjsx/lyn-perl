@@ -56,7 +56,7 @@
     return x.length < y.length ? -1 : x.length > y.length ? 1 : 0;
   }
   function looksNum(v) {
-    return (typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && /^\s*-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*$/.test(v));
+    return (typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && /^\s*-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?\s*$/.test(v));
   }
 
   const pl = {

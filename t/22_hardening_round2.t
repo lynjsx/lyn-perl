@@ -5,6 +5,7 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 use Test::More;
 use File::Temp qw(tempdir);
+use FindBin;
 use JSON::PP qw(decode_json encode_json);
 use Time::HiRes qw(time sleep);
 
@@ -22,6 +23,7 @@ use Lyn::Permissions;
 use Lyn::Queue;
 use Lyn::Runtime::Helpers;
 use Lyn::Compiler::Analyzer;
+use Lyn::Compiler::FileCompiler;
 use Lyn::Service;
 use Lyn::Testing::AppTester;
 
@@ -632,6 +634,53 @@ check 'H-44 exported cells are not formulas' => sub {
         my $f = tempdir(CLEANUP => 1) . '/csv.js';
         open my $fh, '>', $f; print $fh $fn, q{process.stdout.write(['=HYPERLINK("http://x")','@SUM(1)','-2+3','-5','+1.5','a=b'].map(escCsv).join('~'));}; close $fh;
         is(scalar(qx{"$node/node" "$f"}), q{"'=HYPERLINK(""http://x"")"~"'@SUM(1)"~"'-2+3"~"-5"~"+1.5"~"a=b"}, 'formulas become text, numbers stay');
+    }
+};
+
+check 'H-48 nested subscripts without an arrow in browser code' => sub {
+    my $js = Lyn::Compiler::FileCompiler->compile_source(<<'LYNP', file => 'Home.lynp')->{js_components}{Home};
+sub Home() {
+    my $h = state({ a => { b => 1 }, rows => [{ name => 'n' }] });
+    my $s = state('');
+    return (<button onClick={sub { $s = $h->{a}{b}; $s = $h->{rows}[0]{name}; $h->{a}{b} = 5; $s = "v: $h->{a}{b}, $h->{rows}->[0]{name}."; }}>{$s}</button>);
+}
+LYNP
+    like($js, qr/s\.s = \(\(s\.h\?\.\["a"\] \?\? null\)\?\.\["b"\] \?\? null\)/, 'read');
+    like($js, qr/\?\.\["rows"\] \?\? null\)\?\.\[0\] \?\? null\)\?\.\["name"\]/, 'through a list');
+    unlike($js, qr/\(\{/, 'no subscript became a call');
+    unlike($js, qr/\{b\}|\{name\}/, 'nor text in a string');
+};
+
+check 'H-36 comparing long digit strings in the browser is linear' => sub {
+    open my $fh, '<', "$FindBin::Bin/../runtime/dist/perl.json" or die $!;
+    my $fn = JSON::PP->new->decode(do { local $/; <$fh> })->{helpers}{looksNum} or die 'no looksNum';
+    my $node = (grep { -x "$_/node" } split /:/, $ENV{PATH} // '')[0];
+    SKIP: {
+        skip 'node is not installed', 1 unless $node;
+        my $f = tempdir(CLEANUP => 1) . '/num.js';
+        open my $out, '>', $f; print $out $fn, q{const t = Date.now(); looksNum('1'.repeat(60000) + 'x'); process.stdout.write([Date.now() - t < 1000, looksNum('1.'), looksNum('1.5e3'), looksNum('.5'), looksNum('1.5.')].join());}; close $out;
+        is(scalar(qx{"$node/node" "$f"}), 'true,true,true,true,false', 'fast, with the same answers');
+    }
+};
+
+check 'H-52 actions are pinned and the CPAN archive leaves local files out' => sub {
+    my $root = "$FindBin::Bin/..";
+    SKIP: {
+        skip 'not a checkout of the repository', 1 unless -d "$root/.github/workflows";
+        my @loose;
+        for my $f (glob "$root/.github/workflows/*.yml") {
+            open my $fh, '<', $f or die $!;
+            while (<$fh>) { push @loose, $_ if /\buses:/ && !/\@[0-9a-f]{40} # v\d/; }
+        }
+        is("@loose", '', 'every action names a full commit');
+    }
+    SKIP: {
+        skip 'MANIFEST.SKIP is not in the archive itself', 1 if -f "$root/MANIFEST" && !-f "$root/MANIFEST.SKIP";
+        require ExtUtils::Manifest;
+        my $skip = ExtUtils::Manifest::maniskip("$root/MANIFEST.SKIP");
+        is(join(' ', grep { !$skip->($_) } '.env', '.env.production', 'examples/a/.env', 'examples/a/data/app.sqlite', 'examples/a/storage/dev-secret',
+            'server.key', 'examples/a/.lyn-cache/x.json', 'node_modules/terser/index.js'), '', 'no local or secret file');
+        ok(!$skip->($_), "$_ is in") for 'lib/Lyn.pm', 'runtime/dist/lyn.js', '.env.example', 'bin/lynp', 'lib/Lyn/Db.pm';
     }
 };
 

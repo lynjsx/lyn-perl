@@ -7,7 +7,7 @@
   "numPrefix": "function numPrefix(n){return/^\\s*([+-]?)\\s*(inf(?:inity)?|nan|(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?)/i.exec(n)}",
   "toNum": "function toNum(r){if(\"number\"==typeof r)return r;if(null==r||!1===r)return 0;if(!0===r)return 1;if(\"string\"==typeof r){const e=numPrefix(r);if(!e)return 0;const n=e[2].toLowerCase(),t=\"i\"===n[0]?1/0:\"n\"===n[0]?NaN:Number(e[2]);return\"-\"===e[1]?-t:t}return Array.isArray(r)?r.length:isHash(r)?Object.keys(r).length:NaN}",
   "strCmp": "function strCmp(t,n){if(t===n)return 0;const r=Array.from(t),e=Array.from(n),o=Math.min(r.length,e.length);for(let t=0;t<o;t++)if(r[t]!==e[t])return r[t].codePointAt(0)<e[t].codePointAt(0)?-1:1;return r.length<e.length?-1:r.length>e.length?1:0}",
-  "looksNum": "function looksNum(e){return\"number\"==typeof e&&Number.isFinite(e)||\"string\"==typeof e&&/^\\s*-?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?\\s*$/.test(e)}"
+  "looksNum": "function looksNum(e){return\"number\"==typeof e&&Number.isFinite(e)||\"string\"==typeof e&&/^\\s*-?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][-+]?\\d+)?\\s*$/.test(e)}"
  },
  "functions": {
   "truthy": "truthy:l=>!1!==l&&null!=l&&\"\"!==l&&0!==l&&\"0\"!==l",

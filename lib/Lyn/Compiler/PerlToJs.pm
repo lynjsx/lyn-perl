@@ -504,11 +504,13 @@ sub _transpile_tokens ($self, $code) {
 
             # Consume postfix `->{...}`, `->[...]`, `->ident`, `->method(...)`
             my @chain;
-            while ($i < $len && substr($code, $i) =~ /\A->/) {
-                my $after = substr($code, $i + 2);
+            # (the arrow is optional between two subscripts: `$h->{a}{b}`, `$rows->[0]{name}`)
+            while ($i < $len && substr($code, $i) =~ (@chain && $chain[-1][0] =~ /\A(?:key|p?idx)\z/ ? qr/\A(->|(?=[\{\[]))/ : qr/\A(->)/)) {
+                my $arrow = length($1);
+                my $after = substr($code, $i + $arrow);
                 if ($after =~ /\A\{/) {
-                    my $bend = Lyn::Compiler::Analyzer::_find_matching_brace($code, $i + 2);
-                    my $key_raw = substr($code, $i + 3, $bend - $i - 3);
+                    my $bend = Lyn::Compiler::Analyzer::_find_matching_brace($code, $i + $arrow);
+                    my $key_raw = substr($code, $i + $arrow + 1, $bend - $i - $arrow - 1);
                     $key_raw =~ s/^\s+|\s+$//g;
                     # A computed key goes through pl.pk(), so '__proto__' / 'constructor' / 'prototype' from data
                     # are plain keys and `$h->{$k1}{$k2} = $v` can never write into Object.prototype
@@ -522,7 +524,7 @@ sub _transpile_tokens ($self, $code) {
                     push @chain, [ 'key', $key_js ];
                     $i = $bend + 1;
                 } elsif ($after =~ /\A\[/) {
-                    my ($idx_raw, $end_b) = _read_brackets($code, $i + 2);
+                    my ($idx_raw, $end_b) = _read_brackets($code, $i + $arrow);
                     my $idx_js = $self->emit_expr($idx_raw);
                     # A literal index as it is; any other (computed, or negative: from the end) as Perl reads it
                     push @chain, [ $idx_raw =~ /\A\s*\d+\s*\z/ ? 'idx' : 'pidx', $idx_js ];
@@ -863,9 +865,19 @@ sub _var_ref ($self, $vn) {
 sub _emit_interpolated_string ($self, $inner) {
     my @parts;
     my $pos = 0;
-    while ($inner =~ /(?<!\\)\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*)(?:->\{([A-Za-z0-9_-]+|\$[A-Za-z_][A-Za-z0-9_]*)\})?)/g) {
+    # One subscript of a longer chain: "$h->{a}{b}", "$rows->[0]{name}", "$h->{$k}->[1]"
+    my $sub = qr/\{(?:[A-Za-z_][A-Za-z0-9_]*|\d+|\$[A-Za-z_][A-Za-z0-9_]*|'[^'\\]*')\}|\[(?:-?\d+|\$[A-Za-z_][A-Za-z0-9_]*)\]/;
+    while ($inner =~ /(?<!\\)\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*)(?:->\{([A-Za-z0-9_-]+|\$[A-Za-z_][A-Za-z0-9_]*)\}(?!(?:->)?$sub)|(->$sub(?:(?:->)?$sub)*))?)/g) {
         my $s = $-[0];
         my $e = $+[0];
+        if (defined(my $chain = $4)) {
+            my $expr = "\$$2$chain";
+            push @parts, _j(_unescape_dq(substr($inner, $pos, $s - $pos))) if $s > $pos;
+            $self->{used_pl}{str} = 1;
+            push @parts, '__pe.pl.str(' . $self->emit_expr($expr) . ')';
+            $pos = $e;
+            next;
+        }
         if ($s > $pos) {
             push @parts, _j(_unescape_dq(substr($inner, $pos, $s - $pos)));
         }

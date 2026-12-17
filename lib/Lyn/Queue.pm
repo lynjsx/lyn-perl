@@ -74,6 +74,7 @@ use Digest::SHA qw(sha1_hex);
 use File::Path qw(make_path);
 use File::Spec;
 use Fcntl ();
+use Lyn::Env;
 use Lyn::Runtime::LiveHub;
 
 sub new ($class, %opts) {
@@ -140,14 +141,21 @@ sub update_progress ($self, $id, %opts) {
 
 sub progress ($self, $id) {
     my $rec = $self->{jobs}{$id} or return undef;
+    # Browsers get this (job_progress, the live channels). An error text may name hosts, paths or values: production
+    # only says that the job failed. failed_jobs() has the text.
+    my ($error, $message) = @$rec{qw(error message)};
+    if (defined($error) && Lyn::Env->is_production) {
+        $error   = 'The job failed';
+        $message = $rec->{status} eq 'failed' ? 'Failed' : "Retry $rec->{attempts}/$rec->{max_attempts}";
+    }
     return {
         id       => $rec->{id},
         name     => $rec->{name},
         status   => $rec->{status},
         percent  => $rec->{percent},
-        message  => $rec->{message},
+        message  => $message,
         attempts => $rec->{attempts},
-        error    => $rec->{error},
+        error    => $error,
         result   => $rec->{result},
     };
 }

@@ -339,6 +339,8 @@ sub _run_sqlite_cli ($self, $sql, $as_json) {
     my $exit = $? >> 8;
     if ($exit != 0) {
         # Never echo the interpolated SQL: it contains bound values (passwords, tokens, PII)
+        # (the indented lines under the message are a piece of it)
+        $stderr =~ s/\n[ \t].*//s;
         $stderr =~ s/\s+\z//;
         $stderr = substr($stderr, 0, 500) if length($stderr) > 500;
         die "SQLite error: $stderr\n";

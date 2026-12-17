@@ -1414,7 +1414,8 @@ sub normalize_key {
     my $k = shift(@args);
     return '' unless CORE::defined($k) && !ref($k);
     my $s = lc("$k");
-    $s =~ s/^\s+|\s+$//g;
+    $s =~ s/\A\s+//;
+    $s =~ s/\s+\z//;
     return $s;
 }
 

@@ -94,7 +94,8 @@ sub navigate ($url, %opts) {
 sub trim ($s = '') {
     return '' unless defined $s;
     my $t = "$s";
-    $t =~ s/^\s+|\s+$//g;
+    $t =~ s/\A\s+//;
+    $t =~ s/\s+\z//;    # (as one `^\s+|\s+$` the time grows with the square of a run of spaces inside the text)
     return $t;
 }
 
@@ -136,7 +137,8 @@ sub slice ($arr, $offset = 0, $len = undef) {
     return [ @{$arr}[ $start .. $end - 1 ] ];
 }
 
-my $NUM_RE = qr/\A\s*-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*\z/;
+# (`\d+(?:\.\d*)?`, not `\d+\.?\d*`, which tries every way to split a long run of digits before it gives up)
+my $NUM_RE = qr/\A\s*-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?\s*\z/;
 
 # `sort_by($rows, $key, $dir)` returns a new arrayref of hashrefs ordered by `$key` ('asc' or 'desc'). Numbers compare
 # numerically, everything else as case-insensitive strings; the sort is stable. The browser runtime has the same helper
@@ -156,7 +158,7 @@ sub sort_by ($rows, $key = '', $dir = 'asc') {
 }
 
 my %KNOWN_RULE = map { $_ => 1 } qw(required nullable email int integer numeric bool boolean);
-my $NUM_VAL_RE  = qr/\A\s*-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*\z/;
+my $NUM_VAL_RE  = qr/\A\s*-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?\s*\z/;
 
 sub validate ($data, $rules) {
     my %errors;
@@ -194,7 +196,7 @@ sub validate ($data, $rules) {
                     $errors{$field} = "$field must be " . ($kind eq 'min' ? 'at least' : 'at most') . " $n characters";
                     last;
                 }
-            } elsif ($chk eq 'email' && "$val" !~ /\A[^@\s]+\@[^@\s]+\.[^@\s]+\z/) {
+            } elsif ($chk eq 'email' && !("$val" =~ /\A[^@\s]+\@([^@\s]+)\z/ && $1 =~ /.\../s)) {
                 $errors{$field} = "$field must be a valid email";
                 last;
             } elsif (($chk eq 'int' || $chk eq 'integer') && "$val" !~ /\A-?\d+\z/) {
@@ -283,19 +285,43 @@ sub _lyn_safe_url ($val) {
     return $s;
 }
 
-# srcset is a list of "url [descriptor]" candidates: each URL gets the same scheme check
+# srcset is a list of "url [descriptor]" candidates: each URL gets the same scheme check. Split as browsers do: a URL
+# runs to the next space (a `data:` URL has commas of its own) unless it ends in a comma.
 sub _lyn_safe_srcset ($val) {
-    return join(', ', map {
-        my $c = $_;
-        $c =~ s/\A\s+|\s+\z//g;
-        my ($u, $d) = $c =~ /\A(\S+)(\s+.*)?\z/s;
-        defined($u) ? _lyn_safe_url($u) . ($d // '') : ();
-    } split(/,/, "$val"));
+    my ($s, @out) = ("$val");
+    while ($s =~ /\G[\s,]*([^\s,]\S*)/gc) {
+        my $url = $1;
+        my $d   = '';
+        # `a.png,b.png 2x`: browsers read one URL there, people mean two. Only a data: URL keeps its commas.
+        if ($url !~ /\Adata:/i && $url =~ /\A([^,]+),/) {
+            pos($s) = $-[0] + pos($s) - length($url) + length($1);
+            $url = $1;
+        } elsif ($url =~ s/,+\z//) {
+            # (no descriptor)
+        } elsif ($s =~ /\G\s+([^,\s][^,]*)/gc) {
+            $d = ' ' . trim($1);
+        }
+        push @out, _lyn_safe_url($url) . $d;
+    }
+    return join(', ', @out);
 }
 
 my %BOOL_ATTRS = map { $_ => 1 } qw(
     disabled checked selected readonly required multiple hidden open autofocus novalidate
 );
+
+# False for a value that would end its declaration and begin others ("red; position: fixed; inset: 0"): one value
+# from data sets one property, not the element's whole style. A `;` inside quotes or url(...) is part of the value.
+sub _lyn_css_value_ok ($v) {
+    return 1 unless $v =~ /[;{}"'()\\]|\/\*/;
+    my $depth = 0;
+    while ($v =~ /\G(?:("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|(\()|(\))|(\/\*|[;{}"'\\])|[^;{}"'()\\\/]+|\/)/gcs) {
+        if    (defined $2) { $depth++ }
+        elsif (defined $3) { return 0 if --$depth < 0 }
+        elsif (defined $4) { return 0 unless $4 eq ';' && $depth }
+    }
+    return $depth == 0 && (pos($v) // 0) == length($v) ? 1 : 0;
+}
 
 sub _lyn_render_attr ($name, $val) {
     return '' if !defined($val) || $name eq 'html' || $name eq 'permission';
@@ -312,7 +338,7 @@ sub _lyn_render_attr ($name, $val) {
             next unless defined $val->{$k};
             my $prop = $k;
             $prop =~ s/([A-Z])/-\L$1/g;
-            push @css, "$prop: $val->{$k}";
+            push @css, "$prop: $val->{$k}" if $prop =~ /\A-{0,2}[A-Za-z_][A-Za-z0-9_-]*\z/ && _lyn_css_value_ok("$val->{$k}");
         }
         return @css ? ' style="' . _lyn_attr(join('; ', @css)) . '"' : '';
     }

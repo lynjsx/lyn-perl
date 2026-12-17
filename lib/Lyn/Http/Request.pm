@@ -145,6 +145,13 @@ sub _ip_bits ($ip) {
     return defined($raw) ? unpack('B*', $raw) : undef;
 }
 
+# What rate limits count a client address as: an IPv6 customer has a whole /64 network to send from
+sub rate_key ($ip) {
+    my $bits = _ip_bits($ip);
+    return defined($bits) && length($bits) == 128
+        ? Socket::inet_ntop(Socket::AF_INET6(), pack('B128', substr($bits, 0, 64) . '0' x 64)) . '/64' : $ip // '';
+}
+
 sub _in_ranges ($ip, $ranges) {
     my $bits = _ip_bits($ip) // return 0;
     for my $range (@$ranges) {

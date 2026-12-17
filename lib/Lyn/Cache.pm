@@ -40,6 +40,16 @@ sub add ($class, $key, $val, %opts) {
 }
 sub flush ($class)                         { $class->store->flush }
 
+# Counts a hit on $key in a store shared by several processes: 1 within $max per $per seconds, 0 above it, undef when
+# there is no such store or it can't be reached (the caller's own count still applies then).
+sub within_limit ($class, $key, $max, $per) {
+    my $s = $class->store;
+    return undef if $s->isa('Lyn::Cache::MemoryStore') || !$s->can('increment');
+    my $window = $per > 1 ? int($per) : 1;
+    my $n = eval { $s->increment('lyn:limit:' . sha1_hex($key) . ':' . int(time() / $window), 1, ttl => 2 * $window) };
+    return defined($n) ? ($n <= $max ? 1 : 0) : undef;
+}
+
 package Lyn::Cache::MemoryStore;
 use v5.34;
 use strict;
@@ -148,7 +158,30 @@ sub put ($self, $key, $val, %opts) {
     print $fh $JSON->encode({ val => $val, exp => $exp, ($opts{keep} ? (keep => 1) : ()) });
     close $fh or die "Cache write error: $!";
     rename($tmp, $path) or die "Cache write error: $!";
+    $self->{writes}++;
+    $self->_prune unless $self->{locked};
     return $val;
+}
+
+# Every thousand writes, some of the files are looked at and expired ones removed: those nobody asks for again
+# (counters, nonces) would pile up otherwise
+sub _prune ($self) {
+    return if ($self->{writes} // 0) < 1000;
+    $self->{writes} = 0;
+    opendir my $dh, $self->{dir} or return;
+    my @f = grep { /\.cache\z/ } readdir $dh;
+    closedir $dh;
+    my $from = @f > 2000 ? int(rand(@f)) : 0;
+    $self->_locked(sub {
+        for my $i ($from .. $from + ($#f < 1999 ? $#f : 1999)) {
+            my $p = File::Spec->catfile($self->{dir}, $f[$i % @f]);
+            open my $fh, '<:raw', $p or next;
+            local $/;
+            my $rec = eval { $JSON->decode(<$fh> // '') };
+            unlink $p if ref($rec) eq 'HASH' && defined($rec->{exp}) && time() > $rec->{exp} + 1;
+        }
+    }) if @f;
+    return;
 }
 
 sub remember ($self, $key, $cb, %opts) {
@@ -162,19 +195,24 @@ sub _locked ($self, $cb) {
     my $path = File::Spec->catfile($self->{dir}, '.lock');
     sysopen(my $fh, $path, Fcntl::O_RDWR() | Fcntl::O_CREAT() | Fcntl::O_NOFOLLOW(), 0600) or die "Cache lock error: $!";
     flock($fh, Fcntl::LOCK_EX()) or die "Cache lock error: $!";
+    local $self->{locked} = 1;
     return $cb->();    # closing $fh releases the lock, also when $cb dies
 }
 
 sub increment ($self, $key, $by = 1, %opts) {
-    return $self->_locked(sub { $self->put($key, ($self->get($key) // 0) + $by, %opts) });
+    my $n = $self->_locked(sub { $self->put($key, ($self->get($key) // 0) + $by, %opts) });
+    $self->_prune;
+    return $n;
 }
 
 sub add ($self, $key, $val, %opts) {
-    return $self->_locked(sub {
+    my $new = $self->_locked(sub {
         return 0 if defined $self->get($key);
         $self->put($key, $val, %opts);
         return 1;
     });
+    $self->_prune;
+    return $new;
 }
 
 sub forget ($self, $key) { my $p = $self->_path($key); unlink $p if -f $p; return 1; }

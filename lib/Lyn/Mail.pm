@@ -113,7 +113,8 @@ sub _cmd ($sock, $line, $code) {
 # (CR, LF, NUL) or the angle-bracket path (<, >) is rejected outright.
 sub _clean_addr ($addr) {
     my $a = defined($addr) ? "$addr" : '';
-    $a =~ s/\A\s+|\s+\z//g;
+    $a =~ s/\A\s+//;
+    $a =~ s/\s+\z//;
     die "Invalid email address\n"
         if !length($a) || length($a) > 320 || $a =~ /[\r\n\0<>\s,;"]/ || $a !~ /\A[^@]+\@[^@]+\z/;
     return $a;

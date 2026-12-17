@@ -169,11 +169,12 @@ sub _cmd_serve ($class, @argv) {
         elsif ($a eq '--split' || $a eq '--only') { $split = shift @argv; }
         else                                 { $dir   = $a; }
     }
-    my $app = Lyn::Http::App->from_dir($dir);
+    # Before the app is built: an `api` node reads its role to require signed calls (and a secret in production)
     if (defined $split) {
         $ENV{LYN_SPLIT_ROLE} = $split;
         print "Lyn Perl split service role: $split\n";
     }
+    my $app = Lyn::Http::App->from_dir($dir);
     my $srv = Lyn::Http::DevServer->new(
         app  => $app,
         host => $host // $app->config->host,

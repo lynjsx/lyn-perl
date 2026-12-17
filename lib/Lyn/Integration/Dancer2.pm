@@ -54,6 +54,7 @@ sub lyn_helper_bundle (%opts) {
     return {
         app         => $lyn_app,
         new_context => sub (%c_opts) {
+            Lyn::Auth->clear_cache;    # a new request: permissions are read again
             return Lyn::Runtime::ComponentContext->new(
                 live_hub => $lyn_app->project->live_hub,
                 %c_opts,

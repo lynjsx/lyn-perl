@@ -5,6 +5,7 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 
+use Lyn::Auth;
 use Lyn::Http::App;
 use Lyn::Http::Request;
 use Lyn::Runtime::ComponentContext;
@@ -30,6 +31,7 @@ sub attach ($class, $mojo_app, %opts) {
 
     # Register Mojolicious template & controller helpers: `lyn`, `lyn_scripts`, `lyn_context`, `render_lyn`
     $mojo_app->helper(lyn_context => sub ($c) {
+        Lyn::Auth->clear_cache unless $c->stash->{'lyn.ctx'};    # a new request: permissions are read again
         return $c->stash->{'lyn.ctx'} //= Lyn::Runtime::ComponentContext->new(
             live_hub => $lyn_app->project->live_hub,
             user     => $c->stash->{'lyn.user'},
@@ -75,12 +77,16 @@ sub attach ($class, $mojo_app, %opts) {
                 user         => $c->stash->{'lyn.user'},
                 # Real peer address: rate limits and Studio's loopback check depend on it
                 remote_addr  => _peer_address($c),
+                secure       => ($c->req->can('is_secure') && $c->req->is_secure) ? 1 : 0,
             );
             my $lyn_res = $lyn_app->handle($lyn_req);
+            my ($status, undef, $body) = @{ $lyn_res->to_psgi };    # (the body as bytes)
             for my $hk (keys %{ $lyn_res->headers }) {
                 $c->res->headers->header($hk => $lyn_res->headers->{$hk});
             }
-            $c->render(data => $lyn_res->body, status => $lyn_res->status);
+            my (undef, @more) = $lyn_res->cookies;
+            $c->res->headers->add('Set-Cookie' => $_) for @more;
+            $c->render(data => join('', @$body), status => $status);
         });
     }
 

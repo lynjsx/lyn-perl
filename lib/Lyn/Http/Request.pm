@@ -6,6 +6,7 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 
 use JSON::PP ();
+use Socket ();
 use Lyn::Errors;
 use Lyn::Http::UploadedFile;
 
@@ -104,10 +105,59 @@ sub path ($self)         { $self->{path} }
 sub query_string ($self) { $self->{query_string} }
 sub raw_body ($self)     { $self->{raw_body} }
 sub remote_addr ($self)  { $self->{remote_addr} }
+# The address that opened the connection: remote_addr() unless a trusted proxy named the client
+sub peer_addr ($self)    { $self->{peer_addr} // $self->{remote_addr} }
 sub headers ($self)      { $self->{headers} }
 sub body_too_large ($self) { $self->{body_too_large} }
-# HTTPS as the PSGI server saw it (`psgi.url_scheme`). X-Forwarded-Proto is not trusted here: put Plack's
-# ReverseProxy middleware (or your server's equivalent) in front to set the scheme from a trusted proxy.
+
+# True when a forwarding header shows that a reverse proxy or tunnel relays the request for somebody else. Anyone
+# can send these headers, so they may only ever take access away.
+my @PROXY_HEADERS = qw(forwarded via x-forwarded-for x-forwarded-host x-forwarded-proto x-forwarded-port
+    x-forwarded-server x-real-ip x-client-ip x-cluster-client-ip true-client-ip cf-connecting-ip fastly-client-ip
+    x-original-forwarded-for x-original-host);
+sub is_proxied ($self) { (grep { defined $self->{headers}{$_} } @PROXY_HEADERS) ? 1 : 0 }
+
+# `trusted_proxies` (addresses or CIDR ranges): when the peer is one of them, the client is the last
+# X-Forwarded-For address that is not a trusted proxy itself, and X-Forwarded-Proto gives the scheme. The entries
+# left of it were sent by the client and prove nothing.
+sub trust_proxies ($self, $ranges) {
+    return $self unless ref($ranges) eq 'ARRAY' && @$ranges && _in_ranges($self->{remote_addr}, $ranges);
+    $self->{peer_addr} = $self->{remote_addr};
+    for my $hop (reverse split /,/, $self->{headers}{'x-forwarded-for'} // '') {
+        $hop =~ s/\A\s+//;
+        $hop =~ s/\s+\z//;
+        $hop = $1 if $hop =~ /\A\[([0-9A-Fa-f:.]+)\](?::\d+)?\z/ || $hop =~ /\A(\d+\.\d+\.\d+\.\d+):\d+\z/;
+        last unless defined _ip_bits($hop);
+        $self->{remote_addr} = $hop;
+        last unless _in_ranges($hop, $ranges);
+    }
+    my ($proto) = ($self->{headers}{'x-forwarded-proto'} // '') =~ /([A-Za-z]+)\s*\z/;
+    $self->{secure} = $self->{_lyn_psgi_secure} = lc($proto) eq 'https' ? 1 : 0 if defined $proto;
+    return $self;
+}
+
+# An address as a string of bits (IPv4-mapped IPv6 as IPv4), or undef
+sub _ip_bits ($ip) {
+    return undef unless defined $ip;
+    $ip = $1 if $ip =~ /\A::ffff:(\d+\.\d+\.\d+\.\d+)\z/i;
+    my $raw = $ip =~ /:/ ? Socket::inet_pton(Socket::AF_INET6(), $ip)
+            : $ip =~ /\A\d{1,3}(?:\.\d{1,3}){3}\z/ ? Socket::inet_pton(Socket::AF_INET(), $ip) : undef;
+    return defined($raw) ? unpack('B*', $raw) : undef;
+}
+
+sub _in_ranges ($ip, $ranges) {
+    my $bits = _ip_bits($ip) // return 0;
+    for my $range (@$ranges) {
+        my ($net, $len) = split m{/}, $range, 2;
+        my $want = _ip_bits($net) // next;
+        next if length($want) != length($bits) || (defined($len) && $len !~ /\A\d{1,3}\z/);
+        $len = length($want) if !defined($len) || $len > length($want);
+        return 1 if substr($bits, 0, $len) eq substr($want, 0, $len);
+    }
+    return 0;
+}
+
+# HTTPS as the PSGI server saw it (`psgi.url_scheme`). X-Forwarded-Proto counts only from `trusted_proxies`.
 sub is_secure ($self)      { $self->{secure} || $self->{_lyn_psgi_secure} ? 1 : 0 }
 
 sub header ($self, $name) {

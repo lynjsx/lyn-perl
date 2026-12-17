@@ -69,7 +69,8 @@ sub deliver ($self, $m) {
     my $to = ref($m->{to}) eq 'ARRAY' ? join(', ', @{ $m->{to} }) : ($m->{to} // '');
     my $line = "[Lyn::Mail] To: $to | From: " . ($m->{from} // '') . " | Subject: " . ($m->{subject} // '');
     $line =~ s/[\r\n\0]+/ /g; # one log line per message: no forged log entries
-    print $fh "$line\n";
+    require Lyn::Errors;
+    print $fh Lyn::Errors::log_line($line) . "\n";
     return 1;
 }
 
@@ -80,12 +81,14 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 use IO::Socket::INET;
+use Socket ();
 
 sub new ($class, %opts) {
     return bless {
-        host   => $opts{host}   // '127.0.0.1',
-        port   => int($opts{port} // 1025),
-        domain => $opts{domain} // 'localhost',
+        host    => $opts{host}    // '127.0.0.1',
+        port    => int($opts{port} // 1025),
+        domain  => $opts{domain}  // 'localhost',
+        timeout => $opts{timeout} // 30,
     }, $class;
 }
 
@@ -95,8 +98,9 @@ use MIME::Base64 qw(encode_base64);
 sub _expect ($sock, $code) {
     while (my $line = <$sock>) {
         die "SMTP error: $line" unless index($line, $code) == 0;
-        last if substr($line, 3, 1) eq ' ';
+        return if substr($line, 3, 1) =~ /\A[ \r\n]/;
     }
+    die "SMTP error: the server closed the connection or stopped answering\n";    # not delivered
 }
 
 sub _cmd ($sock, $line, $code) {
@@ -149,6 +153,9 @@ sub deliver ($self, $m) {
         Timeout  => 10,
     ) or die "SMTP connect failed: $!";
     binmode($sock, ':raw');
+    my $tv = pack('l!l!', int($self->{timeout}) || 30, 0);
+    setsockopt($sock, Socket::SOL_SOCKET(), Socket::SO_RCVTIMEO(), $tv);
+    setsockopt($sock, Socket::SOL_SOCKET(), Socket::SO_SNDTIMEO(), $tv);
     _expect($sock, '220');
     _cmd($sock, "EHLO $domain", '250');
     _cmd($sock, "MAIL FROM:<$from>", '250');
@@ -165,7 +172,7 @@ sub deliver ($self, $m) {
              . "Content-Transfer-Encoding: 8bit\r\n\r\n" . _dot_stuff($body) . ".\r\n";
     print $sock $mime;
     _expect($sock, '250');
-    _cmd($sock, 'QUIT', '221');
+    eval { _cmd($sock, 'QUIT', '221') };    # the message is accepted: a server that just hangs up is fine
     close $sock;
     return 1;
 }

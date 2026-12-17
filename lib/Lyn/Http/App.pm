@@ -155,6 +155,33 @@ sub to_psgi ($self) {
 }
 
 sub handle ($self, $req) {
+    # Auth->login and ->logout hold for this request only: the next one in this process is another visitor's.
+    # Permissions are read again too, so a revocation made by another process counts.
+    local $Lyn::Auth::CURRENT_USER     = $Lyn::Auth::CURRENT_USER;
+    local $Lyn::Auth::HAS_CURRENT_USER = $Lyn::Auth::HAS_CURRENT_USER;
+    local $Lyn::Runtime::Page::CURRENT;
+    Lyn::Auth->clear_cache;
+    $req->trust_proxies($self->{config}->trusted_proxies);
+    my $res = $self->_respond($req);
+    $self->_apply_cache_headers($res, $req);
+    return $res;
+}
+
+# A response made for one visitor must not be stored by a shared cache (CDN, proxy) and served to the next. Pages
+# and endpoints that set Cache-Control themselves keep it.
+sub _apply_cache_headers ($self, $res, $req) {
+    return if defined $res->header('Cache-Control');
+    my $path = $req->path;
+    if ($path eq $self->{config}->rpc_path || $path =~ m{\A/_lyn/studio(?:/|\z)}) {
+        $res->set_header('Cache-Control', 'no-store');
+    } elsif (defined($req->header('cookie')) || defined($req->header('authorization')) || defined($req->user)
+             || $res->cookies) {
+        $res->set_header('Cache-Control', 'private, no-cache');
+    }
+    return;
+}
+
+sub _respond ($self, $req) {
     my $t0   = time();
     my $path = $req->path;
     my $cfg  = $self->{config};
@@ -381,8 +408,7 @@ sub _dev_tool_allowed ($self, $req) {
 # The peer half of that check, for requests that other sites may link to (a page of the app itself).
 sub _dev_peer_allowed ($self, $req) {
     return 1 if $self->{config}->studio_remote;
-    return 0 if defined($req->header('x-forwarded-for')) || defined($req->header('forwarded'))
-             || defined($req->header('x-real-ip'));
+    return 0 if $req->is_proxied;
     return 0 unless _is_local_host_header($req->header('host'));
     return _is_loopback($req->remote_addr);
 }
@@ -574,7 +600,7 @@ sub _handle_live ($self, $req) {
             status  => 200,
             headers => {
                 'Content-Type'  => 'text/event-stream; charset=utf-8',
-                'Cache-Control' => 'no-cache',
+                'Cache-Control' => 'private, no-cache',
             },
             body => $sse,
         );
@@ -585,7 +611,7 @@ sub _handle_live ($self, $req) {
     if ($inm eq $etag && $cursor >= $hub->cursor) {
         return Lyn::Http::Response->new(
             status  => 304,
-            headers => { 'ETag' => $etag, 'Cache-Control' => 'no-cache' },
+            headers => { 'ETag' => $etag, 'Cache-Control' => 'private, no-cache' },
             body    => '',
         );
     }
@@ -593,7 +619,7 @@ sub _handle_live ($self, $req) {
     my $events = $hub->since($cursor, \@channels);
     return Lyn::Http::Response->json(
         { cursor => $hub->cursor, events => $events },
-        headers => { 'ETag' => $etag, 'Cache-Control' => 'no-cache' },
+        headers => { 'ETag' => $etag, 'Cache-Control' => 'private, no-cache' },
     );
 }
 
@@ -724,9 +750,7 @@ sub _error_payload ($self, $err) {
     }
     my $msg = (blessed($err) && $err->can('message')) ? $err->message : "$err";
     return (500, { error => $msg }) if $self->{config}->dev;
-    my $log = $msg;
-    $log =~ s/\s+\z//;
-    warn "[lyn] internal error: $log\n";
+    warn '[lyn] internal error: ' . Lyn::Errors::log_line($msg) . "\n";
     return (500, { error => 'Internal server error' });
 }
 

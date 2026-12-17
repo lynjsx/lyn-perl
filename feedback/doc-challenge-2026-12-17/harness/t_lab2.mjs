@@ -1,0 +1,10 @@
+import { launch, sleep } from './cdp.mjs';
+const B = 'http://127.0.0.1:9240';
+const b = await launch(); const p = await b.newPage();
+await p.goto(B + '/parselab', 1500);
+await p.type('#src', 'a,"b ""q""",c\n1,"multi\nline",3\n"unterminated'); await p.click('#csv', 800);
+console.log('err', JSON.stringify(await p.text('#lerr')), 'rpc', p.reqs.filter(r=>r.url.includes('rpc')).map(r=>r.status+' '+r.body));
+await p.type('#src', 'a,"b ""q""",c\n1,"multi\nline",3'); await p.click('#csv', 800);
+console.log('csv html', await p.html('#csvout'));
+console.log('src value', JSON.stringify(await p.eval(`document.querySelector('#src').value`)));
+await b.close();

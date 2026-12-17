@@ -1,0 +1,12 @@
+route('/api/upload', methods => ['POST']);
+sub api_upload($req) {
+    my $file = $req->file('file');
+    return Lyn::Http::Response->json({ error => 'No file' }, status => 400) unless $file;
+    my $dir = 'storage/uploads';
+    my $name = $file->safe_store_name(allow => [qw(png jpg gif txt pdf)]);
+    $file->save_to("$dir/$name");
+    return {
+        filename => $file->filename, client => $file->client_filename, size => $file->size,
+        sniffed => $file->sniffed_extension, stored => $name, note => scalar($req->param('note')),
+    };
+}

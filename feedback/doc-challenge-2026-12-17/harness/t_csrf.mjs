@@ -1,0 +1,10 @@
+import { launch, sleep } from './cdp.mjs';
+const B = 'http://127.0.0.1:9241';
+const b = await launch(); const p = await b.newPage();
+await p.goto(B + '/login', 1500);
+console.log('hidden _token in form?', await p.eval(`!!document.querySelector('#login [name=_token]')`));
+await p.eval(`document.querySelector('#login [name=email]').value='bob@example.com'; document.querySelector('#login [name=password]').value='hunter22'; document.querySelector('#login button').click()`);
+await sleep(3500);
+console.log('after submit:', await p.eval('location.pathname'), (await p.eval('document.body.innerText')).slice(0, 100));
+console.log('reqs', p.reqs.filter(r => r.method === 'POST').map(r => r.status + ' ' + r.url + ' ' + (r.body || '').slice(0, 80)));
+await b.close();

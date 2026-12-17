@@ -1,0 +1,18 @@
+sub TextareaIsland() {
+    my $v = state("line1\n<b>x</b> & y");
+    return (
+        <div id="tai">
+            <textarea id="ta2">{$v}</textarea>
+            <button id="tab" onClick={sub { $v = $v . '!'; }}>x</button>
+        </div>
+    );
+}
+
+sub Hostile2() {
+    return (
+        <div id="hostile2">
+            <HostileIsland init="start" />
+            <TextareaIsland />
+        </div>
+    );
+}

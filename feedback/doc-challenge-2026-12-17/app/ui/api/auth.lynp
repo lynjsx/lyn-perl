@@ -1,0 +1,74 @@
+sub _users() {
+    state $u = {
+        'ada@example.com'  => { id => 1, name => 'Ada', role => 'admin', email => 'ada@example.com', pw => Lyn::Auth->hash_password('correct horse') },
+        'bob@example.com'  => { id => 2, name => 'Bob <b>', role => 'user', email => 'bob@example.com', pw => Lyn::Auth->hash_password('hunter22') },
+    };
+    return $u;
+}
+
+sub _safe_next($n) {
+    return '/account' unless defined $n && $n =~ m{\A/(?![/\\])[^\s]*\z};
+    return $n;
+}
+
+route('/auth/login', methods => ['POST']);
+rate_limit(max => 20, per => 60);
+sub auth_login($req) {
+    my $email = $req->param('email') // '';
+    my $pw    = $req->param('password') // '';
+    my $next  = _safe_next($req->param('next'));
+    my $u = _users()->{lc $email};
+    unless ($u && Lyn::Auth->verify_password($pw, $u->{pw})) {
+        return Lyn::Http::Response->redirect('/login?err=1&next=' . $next);
+    }
+    my $token = Lyn::Auth->encode_session({ id => $u->{id}, name => $u->{name}, role => $u->{role}, email => $u->{email} }, ttl => 3600);
+    my $res = Lyn::Http::Response->redirect($next);
+    $res->set_header('Set-Cookie', Lyn::Auth->session_cookie($token, max_age => 3600));
+    return $res;
+}
+
+route('/auth/logout', methods => ['POST']);
+sub auth_logout($req) {
+    Lyn::Auth->revoke_session($req->{lyn_session_token});
+    my $res = Lyn::Http::Response->redirect('/login');
+    $res->set_header('Set-Cookie', Lyn::Auth->clear_session_cookie);
+    return $res;
+}
+
+route('/api/whoami', methods => ['GET']);
+sub api_whoami($req) {
+    my $u = Auth->user;
+    return { user => $u, req_user => $req->user };
+}
+
+route('/api/admin/stats', methods => ['GET']);
+auth('admin');
+sub api_admin_stats($req) { return { ok => 1, who => Auth->user->{name} } }
+
+route('/wizard/save/:step', methods => ['POST']);
+auth();
+sub wizard_save($req, $step) {
+    my $uid = Auth->user->{id};
+    my $key = "wiz:$uid";
+    my $data = Lyn::Cache->get($key) // {};
+    my %rules = (
+        1 => { name => 'required|min:2|max:40', email => 'required|email' },
+        2 => { plan => 'required|in:free,pro,team', seats => 'required|int|min:1|max:500' },
+        3 => { agree => 'required|bool', notes => 'nullable|max:2000' },
+    );
+    return Lyn::Http::Response->redirect('/wizard/step1') unless $rules{$step};
+    if ($step > 1 && !$data->{"step" . ($step - 1)}) {
+        return Lyn::Http::Response->redirect('/wizard/step' . ($step - 1) . '?err=' . 'Finish the previous step first');
+    }
+    my %in = map { $_ => scalar $req->param($_) } keys %{ $rules{$step} };
+    my $clean = eval { validate(\%in, $rules{$step}) };
+    if (my $e = $@) {
+        my $msg = ref $e && $e->can('message') ? $e->message : "$e";
+        $msg =~ s/[^\w .,:-]//g;
+        return Lyn::Http::Response->redirect("/wizard/step$step?err=" . $msg);
+    }
+    $data->{"step$step"} = $clean;
+    Lyn::Cache->put($key, $data, ttl => 3600);
+    return Lyn::Http::Response->redirect($step < 3 ? '/wizard/step' . ($step + 1) : '/wizard/review');
+}
+

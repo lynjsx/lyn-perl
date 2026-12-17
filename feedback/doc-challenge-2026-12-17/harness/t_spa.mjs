@@ -1,0 +1,12 @@
+import { launch, sleep } from './cdp.mjs';
+const B = 'http://127.0.0.1:9240';
+const b = await launch(); const p = await b.newPage();
+await p.goto(B + '/', 1500);
+await p.eval(`window.__marker = 'kept'`);
+await p.click('#lcb'); await p.click('#lcb');
+const nav = async (href) => { await p.eval(`document.querySelector('#nav a[href="${href}"]').click()`); await sleep(1200); return p.eval(`({path: location.pathname + location.search, title: document.title, lc: document.querySelector('#lcv')?.textContent, marker: window.__marker, h1: document.querySelector('main h1, main h2, main p')?.textContent?.slice(0,60)})`); };
+for (const h of ['/static', '/workbench', '/table?per=5', '/nope-404', '/static_titled', '/hostile2', '/live', '/']) console.log(h.padEnd(14), JSON.stringify(await nav(h)));
+await nav('/workbench'); await p.click('#add', 400); console.log('workbench after spa nav + add:', await p.text('#summary'));
+await p.eval('history.back()'); await sleep(1200); console.log('back ->', await p.eval('location.pathname'), await p.eval('document.title'), 'lc', await p.text('#lcv'));
+console.log('LOGS', p.logs.map(l => l.slice(0, 180)));
+await b.close();

@@ -1,0 +1,26 @@
+sub LayoutCounter() {
+    my $n = state(0);
+    return <span id="lc"><button id="lcb" onClick={sub { $n++; }}>layout +1</button> <b id="lcv">{$n}</b></span>;
+}
+
+sub Layout($children = '') {
+    return (
+        <html lang="en">
+        <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1" />
+            <title>Lyn Perl Challenge</title>
+            <link rel="stylesheet" href="/style.css" />
+        </head>
+        <body>
+            <nav id="nav">
+                <a href="/">Home</a> <a href="/static">Static</a> <a href="/workbench">Workbench</a> <a href="/table?per=5">Table</a>
+                <a href="/parity">Parity</a> <a href="/live">Live</a> <a href="/nope-404">404</a> <a href="/boom">Boom</a>
+                <a id="hostile-link" href="/hostile2">Hostile2</a> <a href="/static_titled">Titled</a>
+                <LayoutCounter />
+            </nav>
+            <main>{$children}</main>
+        </body>
+        </html>
+    );
+}

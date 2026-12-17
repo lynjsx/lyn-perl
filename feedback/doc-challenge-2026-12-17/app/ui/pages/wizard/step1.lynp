@@ -1,0 +1,15 @@
+auth();
+sub WizardStep1() {
+    my $data = Lyn::Cache->get('wiz:' . Auth->user->{id}) // {};
+    my $d = $data->{step1} // {};
+    my $err = Page->query('err');
+    return (
+        <form id="w1" method="post" action="/wizard/save/1">
+            <h2>Step 1 of 3</h2>
+            {defined($err) ? <p class="err">{$err}</p> : ''}
+            <input name="name" value={$d->{name} // ''} />
+            <input name="email" value={$d->{email} // ''} />
+            <button type="submit">Next</button>
+        </form>
+    );
+}

@@ -1,0 +1,69 @@
+use LynChal::Parse qw(csv_parse expr_eval md_ast json_stats qs_parse);
+
+sub _fail($msg) { die Lyn::ValidationError->new($msg) }
+
+route('/api/csv', methods => ['POST']);
+sub api_csv($req) {
+    my $body = $req->json;
+    _fail('Send {"csv": "..."}.') unless ref $body eq 'HASH' && defined $body->{csv};
+    my $rows = eval { csv_parse($body->{csv}) };
+    _fail("Bad CSV: $@") if $@;
+    return { rows => $rows, count => scalar(@$rows), widths => [ map { scalar(@$_) } @$rows ] };
+}
+
+route('/api/expr', methods => ['GET', 'POST']);
+sub api_expr($req) {
+    my $src = $req->query('e');
+    $src = ($req->json // {})->{e} if !defined $src && $req->method eq 'POST';
+    my $v = eval { expr_eval($src) };
+    if ($@) { (my $m = $@) =~ s/\s+\z//; return Lyn::Http::Response->json({ error => $m }, status => 400) }
+    return { value => $v, str => "$v" };
+}
+
+route('/api/json', methods => ['POST']);
+sub api_json($req) {
+    my $data = $req->json;
+    return json_stats($data);
+}
+
+route('/api/echo', methods => ['POST']);
+sub api_echo($req) {
+    my $data = $req->json;
+    return { echo => $data, len => (ref $data eq 'HASH' && defined $data->{s} ? length($data->{s}) : -1) };
+}
+
+route('/api/qs', methods => ['GET']);
+sub api_qs($req) {
+    my @tags = $req->query('tag');
+    return {
+        query_tag_scalar => scalar($req->query('tag')),
+        query_tag_list   => \@tags,
+        name             => $req->query('name'),
+        name_len         => length($req->query('name') // ''),
+    };
+}
+
+route('/api/items/:id', methods => ['GET']);
+sub api_item($req, $id) {
+    return { id => $id, len => length($id), is_int => ($id =~ /\A\d+\z/ ? 1 : 0) };
+}
+
+route('/api/md', methods => ['POST']);
+sub api_md($req) {
+    return { ast => md_ast(($req->json // {})->{md}) };
+}
+
+# --- server functions (RPC) ---
+sub rpc_csv($text = '') {
+    my $rows = eval { csv_parse($text) };
+    die Lyn::ValidationError->new("Bad CSV: $@") if $@;
+    return $rows;
+}
+sub rpc_expr($src = '') {
+    my $v = eval { expr_eval($src) };
+    if ($@) { (my $m = $@) =~ s/\s+\z//; die Lyn::ValidationError->new($m) }
+    return $v;
+}
+sub rpc_json($data = undef) { return json_stats($data) }
+sub rpc_md($text = '') { return md_ast($text) }
+sub rpc_echo($x = undef) { return { echo => $x, ref => ref($x), len => (defined $x && !ref $x ? length($x) : -1) } }

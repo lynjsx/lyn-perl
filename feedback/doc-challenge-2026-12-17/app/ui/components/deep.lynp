@@ -1,0 +1,20 @@
+# Nine levels of nested components, each adding a wrapper and passing props down.
+sub Lv1($v = 0, $tag = '') { return <div class="lv1" data-v={$v}><Lv2 v={$v + 1} tag={$tag} /></div>; }
+sub Lv2($v = 0, $tag = '') { return <div class="lv2"><Lv3 v={$v + 1} tag={$tag . 'b'} /></div>; }
+sub Lv3($v = 0, $tag = '') { return <section class="lv3"><Lv4 v={$v + 1} tag={$tag} /></section>; }
+sub Lv4($v = 0, $tag = '') { return <div class="lv4">{$v % 2 ? <Lv5 v={$v + 1} tag={$tag . 'd'} /> : <em>even</em>}</div>; }
+sub Lv5($v = 0, $tag = '') { return <article class="lv5"><Lv6 v={$v + 1} tag={$tag} /></article>; }
+sub Lv6($v = 0, $tag = '') { return <div class="lv6"><Lv7 v={$v + 1} tag={uc($tag)} /></div>; }
+sub Lv7($v = 0, $tag = '') { return <aside class="lv7"><Lv8 v={$v + 1} tag={$tag} /></aside>; }
+sub Lv8($v = 0, $tag = '') { return <div class="lv8"><Lv9 v={$v + 1} tag={$tag . '!'} /></div>; }
+sub Lv9($v = 0, $tag = '') { return <span class="leaf">depth={$v} tag={$tag}</span>; }
+
+sub TreeNode($node = {}, $depth = 0) {
+    my $kids = $node->{kids} || [];
+    return (
+        <li data-id={$node->{id}} data-depth={$depth}>
+            {$node->{label}}
+            {scalar(@{$kids}) ? <ul>{map { <TreeNode node={$_} depth={$depth + 1} /> } @{$kids}}</ul> : ''}
+        </li>
+    );
+}

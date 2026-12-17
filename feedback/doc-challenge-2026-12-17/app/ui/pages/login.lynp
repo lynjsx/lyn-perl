@@ -1,0 +1,13 @@
+sub Login() {
+    my $err  = Page->query('err');
+    my $next = Page->query('next') // '/account';
+    return (
+        <form id="login" method="post" action="/auth/login">
+            {$err ? <p class="err">Wrong email or password</p> : ''}
+            <input name="email" />
+            <input name="password" type="password" />
+            <input type="hidden" name="next" value={$next} />
+            <button type="submit">Sign in</button>
+        </form>
+    );
+}

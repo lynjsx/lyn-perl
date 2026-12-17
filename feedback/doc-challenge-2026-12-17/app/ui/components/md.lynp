@@ -1,0 +1,20 @@
+sub MdInline($nodes = []) {
+    return (
+        <span>{map {
+            my $n = $_;
+            $n->{t} eq 'text' ? $n->{v}
+            : $n->{t} eq 'code' ? <code>{$n->{v}}</code>
+            : $n->{t} eq 'b' ? <strong><MdInline nodes={$n->{c}} /></strong>
+            : $n->{t} eq 'i' ? <em><MdInline nodes={$n->{c}} /></em>
+            : $n->{t} eq 'a' ? <a href={$n->{href}}><MdInline nodes={$n->{c}} /></a>
+            : ''
+        } @{$nodes}}</span>
+    );
+}
+
+sub MdBlock($b = {}) {
+    return $b->{t} eq 'h' ? <h3 class={"h$b->{level}"}><MdInline nodes={$b->{c}} /></h3>
+         : $b->{t} eq 'p' ? <p><MdInline nodes={$b->{c}} /></p>
+         : $b->{t} eq 'ul' ? (scalar(@{$b->{items}}) ? <ul>{map { <li><MdInline nodes={$_->{c}} />{map { <MdBlock b={$_} /> } @{$_->{kids}}}</li> } @{$b->{items}}}</ul> : '')
+         : '';
+}

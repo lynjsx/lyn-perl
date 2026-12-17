@@ -1,0 +1,107 @@
+sub save_items($items = []) {
+    die Lyn::ValidationError->new('Items must be a list.') unless ref $items eq 'ARRAY';
+    my @errors;
+    for my $it (@{$items}) {
+        push @errors, "Item $it->{id}: name required" unless length($it->{name} // '');
+        push @errors, "Item $it->{id}: qty must be a whole number" unless ($it->{qty} // '') =~ /\A-?\d+\z/;
+    }
+    die Lyn::ValidationError->new(join(' ', @errors)) if @errors;
+    my $total = 0;
+    $total += $_->{qty} * $_->{price} for @{$items};
+    return { saved => scalar(@{$items}), total => sprintf('%.2f', $total), names => [ map { $_->{name} } @{$items} ] };
+}
+
+sub Workbench() {
+    my $items = state([
+        { id => 1, pos => 1, name => 'Widget', qty => 2, price => 9.99, tags => ['red', 'small'] },
+        { id => 2, pos => 2, name => 'Gadget', qty => 1, price => 24.5, tags => [] },
+        { id => 3, pos => 3, name => 'Doohickey', qty => 10, price => 0.1, tags => ['bulk'] },
+    ]);
+    my $next_id = state(4);
+    my $tag_input = state('');
+    my $error = state('');
+    my $result = state('');
+    my $bulk = state('');
+    my $count = scalar(@{$items});
+    my $total = sum(map { $_->{qty} * $_->{price} } @{$items}) // 0;
+    my $tag_count = sum(map { scalar(@{$_->{tags}}) } @{$items}) // 0;
+    my $names = join(', ', map { $_->{name} } @{sort_by($items, 'name', 'asc')});
+    my $invalid = [ grep { !length($_->{name}) || $_->{qty} < 0 } @{$items} ];
+    my $running = 0;
+    $running += $_->{qty} for @{$items};
+    return (
+        <div id="wb">
+            <p id="summary">count={$count} total={sprintf('%.2f', $total)} tags={$tag_count} running={$running} invalid={scalar(@{$invalid})}</p>
+            <p id="names">{$names}</p>
+            <ul id="items">
+                {map {
+                    my $it = $_;
+                    <li key={$it->{id}} class="item" data-id={$it->{id}}>
+                        <input class="name" value={$it->{name}} onInput={sub ($e) {
+                            my $v = $e->target->value;
+                            $items = [ map { $_->{id} == $it->{id} ? { %{$_}, name => $v } : $_ } @{$items} ];
+                        }} />
+                        <input class="qty" value={$it->{qty}} onInput={sub ($e) {
+                            my $v = $e->target->value;
+                            $items = [ map { $_->{id} == $it->{id} ? { %{$_}, qty => $v } : $_ } @{$items} ];
+                        }} />
+                        <span class="line">{sprintf('%.2f', $it->{qty} * $it->{price})}</span>
+                        <span class="tags">{map { my $t = $_; <b class="tag">{$t}<i class="rmtag" onClick={sub {
+                            $items = [ map { $_->{id} == $it->{id} ? { %{$_}, tags => [ grep { $_ ne $t } @{$_->{tags}} ] } : $_ } @{$items} ];
+                        }}>x</i></b> } @{$it->{tags}}}</span>
+                        <button class="addtag" onClick={sub {
+                            my $t = trim($tag_input);
+                            if (!length($t)) { $error = 'Tag is empty'; return; }
+                            elsif (length($t) > 12) { $error = 'Tag too long'; return; }
+                            elsif (scalar(grep { $_ eq $t } @{$it->{tags}})) { $error = "Duplicate tag $t"; return; }
+                            $error = '';
+                            $items = [ map { $_->{id} == $it->{id} ? { %{$_}, tags => [ @{$_->{tags}}, $t ] } : $_ } @{$items} ];
+                        }}>+tag</button>
+                        <button class="up" onClick={sub {
+                            my $prev = [ grep { $_->{pos} < $it->{pos} } @{$items} ];
+                            if (!scalar(@{$prev})) { return; }
+                            my $p = max(map { $_->{pos} } @{$prev});
+                            my $moved = [ map { $_->{pos} == $p ? { %{$_}, pos => $it->{pos} } : $_->{id} == $it->{id} ? { %{$_}, pos => $p } : $_ } @{$items} ];
+                            $items = sort_by($moved, 'pos', 'asc');
+                        }}>up</button>
+                        <button class="rm" onClick={sub { $items = [ grep { $_->{id} != $it->{id} } @{$items} ]; }}>rm</button>
+                    </li>
+                } @{$items}}
+            </ul>
+            <input id="tag" value={$tag_input} onInput={sub ($e) { $tag_input = $e->target->value; }} />
+            <button id="add" onClick={sub {
+                $items = [ @{$items}, { id => $next_id, pos => $next_id, name => "Item $next_id", qty => 1, price => 1.5, tags => [] } ];
+                $next_id++;
+            }}>add</button>
+            <textarea id="bulk" onInput={sub ($e) { $bulk = $e->target->value; }}>{$bulk}</textarea>
+            <button id="import" onClick={sub {
+                my $lines = [ map { trim($_) } split("\n", $bulk) ];
+                my $kept = [ grep { length($_) && index($_, '#') != 0 } @{$lines} ];
+                my $skipped = scalar(@{$lines}) - scalar(@{$kept});
+                my $base = $next_id;
+                my $parsed = [ map {
+                    my $f = [ split(';', $_) ];
+                    {
+                        name  => trim($f->[0] // ''),
+                        qty   => int($f->[1] // 0),
+                        price => ($f->[2] // 0) + 0,
+                        tags  => [ grep { length($_) } map { trim($_) } split('\|', $f->[3] // '') ],
+                    }
+                } @{$kept} ];
+                my $limited = slice($parsed, 0, 50);
+                my $k = 0;
+                my $added = [ map { $k++; { %{$_}, id => $base + $k - 1, pos => $base + $k - 1 } } @{$limited} ];
+                $next_id = $base + scalar(@{$added});
+                $items = [ @{$items}, @{$added} ];
+                $result = "imported " . scalar(@{$added}) . " skipped $skipped";
+            }}>import</button>
+            <button id="save" onClick={sub {
+                $error = '';
+                eval { my $r = save_items($items); $result = "saved $r->{saved} total $r->{total} names " . join('|', @{$r->{names}}); };
+                if ($@) { $error = $@; }
+            }}>save</button>
+            <p id="error">{$error}</p>
+            <p id="result">{$result}</p>
+        </div>
+    );
+}

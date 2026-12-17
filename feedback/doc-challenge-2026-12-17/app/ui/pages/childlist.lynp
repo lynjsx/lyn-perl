@@ -1,0 +1,12 @@
+sub Badge($label = 'x') { return <span class="badge">{uc($label)}</span>; }
+
+sub ChildList() {
+    my $items = state(['a', 'b']);
+    return (
+        <div id="cl">
+            <button id="cladd" onClick={sub { $items = [ @{$items}, 'c' ]; }}>add</button>
+            <p id="clout">{map { <Badge label={$_} /> } @{$items}}</p>
+            <p id="cl2"><Badge label={scalar(@{$items}) . ' items'} /></p>
+        </div>
+    );
+}

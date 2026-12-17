@@ -1,0 +1,4 @@
+sub BigTable() {
+    my $rows = [ map { { id => $_, name => sprintf('user-%05d', ($_ * 7919) % 10007), city => ('Zürich', 'Ōsaka', 'Lagos', 'Kyiv')[$_ % 4], score => (($_ * 37) % 1000) / 10 - 20 } } 1 .. 10000 ];
+    return <DataTable rows={$rows} columns={[ { key => 'id', label => 'ID' }, { key => 'name', label => 'Name' }, { key => 'city', label => 'City' }, { key => 'score', label => 'Score' } ]} per_page={25} title="10k rows" />;
+}

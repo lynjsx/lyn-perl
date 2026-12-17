@@ -1,0 +1,1 @@
+sub MiniRangePage() { return <div><MiniRange /><MiniAccum /></div>; }

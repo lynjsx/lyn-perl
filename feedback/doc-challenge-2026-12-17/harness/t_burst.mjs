@@ -1,0 +1,13 @@
+import { launch, sleep } from './cdp.mjs';
+const b = await launch(); const p = await b.newPage();
+await p.goto('http://127.0.0.1:9240/burst', 1500);
+await p.click('#chain', 800); console.log('chain', await p.text('#cout'));
+const t0 = Date.now();
+await p.eval(`for (let i = 0; i < 200; i++) { document.querySelector('#inc').click(); document.querySelector('#inc2').click(); }`);
+const done = await p.waitFor(`document.querySelector('#tot').textContent.split('|')[1] === '200'`, 30000);
+console.log('done', done, Date.now() - t0, 'ms', await p.text('#tot'));
+await sleep(1500); console.log('final', await p.text('#tot'));
+const r = p.reqs.filter(x => x.url.includes('/_lyn/rpc'));
+console.log('rpc requests', r.length, 'statuses', JSON.stringify([...new Set(r.map(x => x.status))]), 'first body', r[0]?.body?.slice(0, 200));
+console.log('LOGS', p.logs.slice(0, 3));
+await b.close();

@@ -1,0 +1,10 @@
+sub Counter2() {
+    my $n = state(0);
+    return <p id="c2"><button id="c2b" onClick={sub { $n++; }}>+1</button> <b id="c2v">{$n}</b></p>;
+}
+
+sub SearchTitled() {
+    my $q = Page->query('q') // '';
+    Page->title("Search: $q");
+    return <section id="srch"><h1>Results for {$q}</h1><Counter2 /></section>;
+}

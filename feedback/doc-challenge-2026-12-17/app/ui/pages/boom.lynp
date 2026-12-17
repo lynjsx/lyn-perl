@@ -1,0 +1,8 @@
+sub Boom() {
+    my $mode = Page->query('mode') // 'die';
+    if ($mode eq 'die') { die "secret detail: db password is hunter2\n"; }
+    elsif ($mode eq 'validation') { die Lyn::ValidationError->new('Pick a later date.'); }
+    elsif ($mode eq 'undef') { my $x; return <p>{$x->{a}{b}}</p>; }
+    elsif ($mode eq 'deep') { my $f; $f = sub ($n) { return $n ? $f->($n - 1) : 0 }; $f->(100000); }
+    return <p id="boom">ok {$mode}</p>;
+}

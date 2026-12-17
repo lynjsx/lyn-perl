@@ -99,6 +99,9 @@ sub TodoList() {
 }
 ```
 
+Give rows that move a `key` (`<li key={$item->{id}}>`): when the list is sorted or a row is added above, each row
+keeps its elements, and an input that has the focus keeps it, with its caret, while its row moves.
+
 Supported Perl-in-browser helpers (tree-shaken via `runtime/dist/perl.json`): `uc`, `lc`, `ucfirst`, `lcfirst`, `trim`, `chomp`, `length`, `substr`, `index`, `rindex`, `join`, `split`, `sprintf`, `int`, `abs`, `scalar`, `keys`, `values`, `exists`, `defined`, `ref`, `map`, `grep`, `reverse`, `sort`, `min`, `max`, `sum`, `z_index`, `z_index_next`, `z_index_release`, and regexes, loops and the statements in [Perl Functions in the Browser](browser-stdlib.md). Anything else is a compile error.
 
 ### Components inside reactive markup
@@ -121,6 +124,10 @@ sub Tags() {
 
 A component of another file, or one with `state`/`context`/`live`/`call`, inside such markup is a compile error. Outside
 it (`<Counter />` directly in the markup), any component works: one with state is an island of its own.
+
+An error in the browser stays in the island, or the block, where it happens: it is reported (`console.error` and a
+`lyn:error` event on `window` with the component's name), that part keeps what it showed, and the other islands and
+blocks still hydrate and update.
 
 ## HTML5 Drag-and-Drop (Zero JavaScript)
 

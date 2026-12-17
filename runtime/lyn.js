@@ -1147,6 +1147,8 @@
     // The text each binding gave last time. At hydration the server's text stays when it is the same value, which
     // the browser only writes with fewer digits (an integer beyond 2^53), until the binding gives another one; when
     // the state is not the one the server rendered (hot reload keeps the old state), the binding's text replaces it.
+    // With lyn.keepServerText set, all the server's text stays until the binding gives another value (as blocks.js
+    // does inside blocks).
     const textLast = new Map();
     function updateTexts(seed) {
       if (!def.texts) return;
@@ -1158,7 +1160,9 @@
           if (seed) {
             textLast.set(slotId, str);
             const text = node.nodeValue;
-            if (text !== str && !(text.trim() !== '' && php.strval(Number(text)) === str)) node.nodeValue = str;
+            if (text !== str && lyn.keepServerText !== true && !(text.trim() !== '' && php.strval(Number(text)) === str)) {
+              node.nodeValue = str;
+            }
           } else if (textLast.get(slotId) !== str) {
             textLast.set(slotId, str);
             node.nodeValue = str;
@@ -1367,7 +1371,11 @@
     parseHtml(html) {
       return new DOMParser().parseFromString(html, 'text/html');
     },
-    evalScript: null
+    evalScript: null,
+    // Hydration keeps all the text the server wrote until its value changes, not only a number the browser writes
+    // another way (which it always keeps, in blocks.js and here). Off: a hot reload that keeps an island's state
+    // would show the server's text for that state until it changes. Set it before the page has loaded.
+    keepServerText: false
   };
 
   global.__lyn = lyn;

@@ -89,14 +89,11 @@ The cross-port decisions, beyond the findings:
 
 ## Needs a shared runtime change
 
-- **`runtime/blocks.js`, `adopt()`: keep the server's text when hydrating, when it is the same value.** In
-  `adopt(node, v, mounts)`, replace `if (node.nodeValue !== v.text) node.nodeValue = v.text;` with
-  `const t = node.nodeValue; if (t !== v.text && !(t.trim() !== '' && php.strval(Number(t)) === v.text)) node.nodeValue = v.text;`.
-  Reason: decision 3 (hydration must not change server-rendered text when the state is unchanged). Today an integer
-  beyond 2^53 inside a block (a map or a condition) is rewritten from `9007199254740993` to `9.00719925474099e+15` on
-  page load. The condition keeps the text only when it is the number the browser would write with fewer digits, so a
-  hot reload that keeps the old state still gets its text. Lyn Perl's own text bindings (`runtime/lyn.js`,
-  `updateTexts`) do exactly this; test "decision 3 and 4" in `t/25_doc_challenge.t`.
+- **`runtime/blocks.js`: keep the server's text when hydrating, when it is the same value.** Done in Lyn PHP
+  (4979f4d, copied in, see "Runtime sync" below): `sameNumber()` also accepts the browser's own way of writing the
+  server's number, and a number past 2^53 written with 15 or more significant digits (`9.00719925474099e+15` for
+  `9007199254740993`). Text next to it (`id {$big} of {$n}`) is matched as one server node and split per value. Test
+  "decision 3 and 4" in `t/25_doc_challenge.t`, with hot reload on or off.
 
 Decision 2 (one broken island) needed no shared change: Lyn Perl puts each component's code in its own script and
 `runtime/lyn.js` catches an island's error during hydration and reports it with the component's name.
@@ -110,3 +107,36 @@ None of the findings. Smaller gaps that remain, documented in `docs/browser-stdl
   says to move it into the file or out of the reactive part (the browser only has the file's own components).
 - A route parameter can't hold `/` (`%2F` is decoded before routing, as by most servers): documented, with the query
   string as the way to send such values.
+
+## Runtime sync (Lyn PHP 4f53e64, blocks.js 4979f4d)
+
+`runtime/blocks.js` (4979f4d), `call.js`, `components.js` and `hmr.js` (4f53e64) are Lyn PHP's, byte for byte;
+`runtime/dist` was rebuilt
+(`node runtime/build.mjs`). `lyn.js`, `nav.js` and `live.js` stay Lyn Perl's own.
+
+- **`call()` slots 7 and 8.** `my ($data, $status, $err, $loading, $run, $progress, $err_data, $code) = call(...)`:
+  `$err_data` is a failed call's data (a 422's `{ errors => {...} }`, from an endpoint or a server function), `$code`
+  the HTTP status of the last response (0 while loading, before the first response and after a network error; 200
+  for a callback that returns something other than a response). Test: `t/26_call_error_data.t`. Docs:
+  `docs/live-and-uploads.md`.
+- **`lazy => 1` on a callback.** `call(sub { ... }, lazy => 1)` now waits for its `$run`; the option used to be
+  dropped for callbacks, which ran when the page loaded.
+- **Hydration keeps the server's text inside blocks** (decision 3): an integer past 2^53 keeps its digits in a
+  condition, a list row or mixed text, as in a text binding. Adjacent values (`{$n}{$n}`) get a text node each (they
+  showed `000` for two zeros). `lyn.keepServerText` (off) keeps all the server's text, in blocks and text bindings.
+  The test DOMs (`t/js/fake-dom.cjs`, t/04, t/18) have `splitText`.
+- **Shared runtime fixes.** An error while one block or component updates is reported and the rest of the page goes
+  on; a keyed row that moves keeps the focus and caret of its input; hot reload understands a `poll` event.
+
+### Upgrade notes
+
+- **422 body.** A validation error's JSON also carries `data: { errors: {...} }` (endpoints and RPC; `errors` stays).
+  RPC clients read it as the error's data, as Lyn PHP's do.
+- **`call(sub { ... }, lazy => 1)`** no longer runs on page load: call its `$run` (5th slot). Remove `lazy => 1` to keep
+  the old behaviour.
+- **Hydration.** A number the server rendered inside a block is no longer rewritten on load when the browser writes
+  it another way (an integer past 2^53); it changes when its value does. To keep all the server's text, also text that
+  differs otherwise, set `window.__lyn.keepServerText = true` in a script of the page, after `lyn.js` (hydration
+  starts once the page has loaded).
+- **Test DOMs.** A fake DOM that hydrates blocks needs `Text.prototype.splitText` (adjacent text values are split from
+  the server's one text node).

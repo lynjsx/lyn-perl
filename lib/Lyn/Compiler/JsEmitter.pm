@@ -123,7 +123,7 @@ sub emit ($self) {
                 $at->($spec);
                 my @fields;
                 my @vp;
-                for my $slot (qw(data status error loading progress)) {
+                for my $slot (qw(data status error loading progress errorData code)) {
                     push @vp, _j($slot) . ': ' . _j($spec->{vars}{$slot})
                         if defined $spec->{vars}{$slot};
                 }
@@ -137,11 +137,14 @@ sub emit ($self) {
                     push @fields, "fn: $fn_code";
                 } else {
                     push @fields, 'url: (s, p) => (' . $sync_expr->($spec->{target}) . ')';
-                    for my $opt (qw(method body headers credentials lazy)) {
+                    for my $opt (qw(method body headers credentials)) {
                         next unless exists $spec->{options}{$opt};
                         push @fields, "$opt: (s, p) => (" . $sync_expr->($spec->{options}{$opt}) . ')';
                     }
                 }
+                # (a callback waits for $run too with lazy => 1)
+                push @fields, 'lazy: (s, p) => (' . $sync_expr->($spec->{options}{lazy}) . ')'
+                    if exists $spec->{options}{lazy};
                 push @call_objs, '{ ' . join(', ', @fields) . ' }';
             }
             push @def_parts, 'calls: [ ' . join(', ', @call_objs) . ' ]';

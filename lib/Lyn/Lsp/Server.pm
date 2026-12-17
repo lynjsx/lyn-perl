@@ -35,7 +35,7 @@ my @COMPLETIONS = (
     { label => 'state',           kind => 3, detail => 'my $x = state($init)',                         documentation => 'Reactive client-side state persisted across re-renders.' },
     { label => 'context',         kind => 3, detail => "my \$x = context('key', \$default)",           documentation => 'Shared reactive context synced across islands on the page.' },
     { label => 'live',            kind => 3, detail => "my \$x = live('channel', list_items())",       documentation => 'Subscribe reactive state to live server updates over SSE / ETag polling.' },
-    { label => 'call',            kind => 3, detail => "my (\$d, \$st, \$e, \$l, \$run, \$p) = call(...)", documentation => 'Reactive HTTP/RPC wrapper with latest-wins race guard and upload progress.' },
+    { label => 'call',            kind => 3, detail => "my (\$d, \$st, \$e, \$l, \$run, \$p, \$err_data, \$code) = call(...)", documentation => 'Reactive HTTP/RPC wrapper with latest-wins race guard, upload progress, the error\'s data (a 422\'s {errors}) and the HTTP status code.' },
     { label => 'Page->title',     kind => 2, detail => 'Page->title($str)',                            documentation => 'Set document <title> (reactive when reading state variables).' },
     { label => 'Page->head',      kind => 2, detail => 'Page->head($html)',                            documentation => 'Inject tags into <head> during SSR or reactively in the browser.' },
     { label => 'Page->path',      kind => 2, detail => 'Page->path',                                   documentation => 'Current URL path (reactive on SPA navigation).' },

@@ -471,6 +471,12 @@ class MiniText extends MiniNode {
   constructor(v) { super(3); this.nodeValue = String(v); }
   get textContent() { return this.nodeValue; }
   set textContent(v) { this.nodeValue = String(v); }
+  splitText(offset) {
+    const rest = new MiniText(this.nodeValue.slice(offset));
+    this.nodeValue = this.nodeValue.slice(0, offset);
+    if (this.parentNode) this.parentNode.insertBefore(rest, this.nextSibling);
+    return rest;
+  }
 }
 class MiniComment extends MiniNode {
   constructor(v) { super(8); this.nodeValue = String(v); }

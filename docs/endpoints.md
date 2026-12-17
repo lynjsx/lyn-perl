@@ -89,7 +89,7 @@ large for an integer (`123456789012345678901234567890`) is read as a float. To h
 
 ## Built-In `validate()`
 
-`validate($data, \%rules)` checks incoming payloads and dies with `Lyn::ValidationError` (automatically serialized as **HTTP 422** `{ "error": ..., "errors": { ... } }`):
+`validate($data, \%rules)` checks incoming payloads and dies with `Lyn::ValidationError` (automatically serialized as **HTTP 422** `{ "error": ..., "errors": { ... }, "data": { "errors": { ... } } }`):
 
 | Rule | Meaning |
 | --- | --- |
@@ -120,7 +120,7 @@ sub save_contact($data = {}) {
 }}>Save</button>
 ```
 
-The 422 JSON body also carries the per-field messages: `{ "error": "Name is required.", "errors": { "name": "name is required" } }`.
+The 422 JSON body also carries the per-field messages: `{ "error": "Name is required.", "errors": { "name": "name is required" }, "data": { "errors": { "name": "name is required" } } }`. `data` is what an RPC error carries beyond its message: a `call()` that binds the 7th slot gets it as its error data, from an endpoint or a server function alike (see [call()](live-and-uploads.md#8-slot-call--file-uploads-with-progress)).
 
 > **Show users a message from your own code:** die with `Lyn::ValidationError->new('Pick a later date.')` (422) or `Lyn::RpcError` with a status. A plain `die "..."` is an internal error: in production the browser only sees `Internal server error`, and the details go to the server log. In a page a browser opens, the error is the error page (HTML, with the message); endpoints, RPC and clients that ask for JSON get the JSON body above.
 

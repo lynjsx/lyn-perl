@@ -275,7 +275,7 @@ sub _analyze_component ($self, %args) {
             }
         }
 
-        # 1. `my ($data, $status, $err, $loading, $run, $progress) = call(...);`
+        # 1. `my ($data, $status, $err, $loading, $run, $progress, $err_data, $code) = call(...);`
         if ($s =~ /\Amy\s*\(([^)]+)\)\s*=\s*call\s*\((.*)\)\s*;?\z/s) {
             my ($lhs, $call_args) = ($1, $2);
             my $spec = _parse_call_spec($lhs, $call_args, $self->{file}, $args{line});
@@ -480,7 +480,8 @@ sub _pure_browser_fn ($body) {
 }
 
 sub _parse_call_spec ($lhs, $args_raw, $file, $line) {
-    my @slots = qw(data status error loading run progress);
+    # (errorData and code are named as runtime/call.js names them)
+    my @slots = qw(data status error loading run progress errorData code);
     my %vars;
     my @names = map { s/^\s+|\s+$//gr } split /,/, $lhs;
     for (my $i = 0; $i < @names && $i < @slots; $i++) {

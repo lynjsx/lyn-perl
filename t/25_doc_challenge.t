@@ -271,7 +271,7 @@ sub X($start = 1) {
 }
 LYNP
     like($c->{js_components}{X}, qr/p\.label/, 'a plain local is read from what the server sends');
-    like($c->{perl_code}, qr/'label' => \$label/, 'which the server sends with the props');
+    like($c->{perl_code}, qr/'p\.label' => \$label/, 'which the server sends with the props');
 };
 
 finding 'DC-05: SPA navigation hydrates the new page with its own state' => sub {

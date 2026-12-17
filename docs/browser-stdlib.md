@@ -46,7 +46,8 @@ ui/pages/checkout.lynp:12:1: error: in browser code, wiz_review() is not defined
 A server function can't be called in markup the browser renders again (`<p>{total($n)}</p>` with `$n` state): the
 browser can't wait for the server there. Call it in a handler and keep its answer in state, or use `call()`.
 
-A local that a later statement changes from state is an error where the browser reads it:
+A local changed in place from state (in a loop, or with `.=`, `+=` or `++`) is an error where the browser reads it. One
+assigned with `=` in `if`/`elsif`/`else` is fine (see [Conditions: `if`](components.md#conditions-if)):
 
 ```perl
 my $items = state([1, 2, 3]);
@@ -56,8 +57,8 @@ my $sum = sum(@{$items});   # this it recomputes when $items changes
 ```
 
 A plain local (one that reads no state, such as `my $q = Page->query('q') // '';` or `my $label = 'Total';`) is sent
-to the browser as it was when the page rendered, with the component's props: browser code reads that value and never
-runs the expression (so `Page->query`, database calls and the like stay on the server). `Page->title(...)` and
+to the browser as it was when the page rendered, with the component's props, when browser code of the markup the server
+rendered reads it: the browser gets that value and never runs the expression (so `Page->query`, database calls and the like stay on the server). `Page->title(...)` and
 `Page->head(...)` with such a local are rendered on the server only: they don't make the page an island.
 
 ## Perl's Semantics in the Browser

@@ -364,7 +364,8 @@ sub _render_html ($self, $base) {
   .tb-left,.tb-center,.tb-right{display:flex;align-items:center;gap:6px;min-width:0}
   .tb-center{align-items:stretch;gap:0;overflow-x:auto;scrollbar-width:none}
   .tb-center::-webkit-scrollbar{display:none}
-  .tb-right{flex-shrink:0}
+  .tb-left,.tb-right{flex-shrink:0}
+  #tb-user{display:block;max-width:190px;overflow:hidden;text-overflow:ellipsis;line-height:26px}
   .tb-brand{display:flex;align-items:center;gap:7px;font-weight:700;font-size:15px;white-space:nowrap;padding-right:6px;color:#ffffff;letter-spacing:-.01em}
   .php-mark{display:inline-flex;align-items:center;justify-content:center;padding:2px 12px 4px;border-radius:999px;background:#4f5b93;border:2px solid rgba(255,255,255,.8);color:#ffffff;font:italic 800 20px/1.05 ui-sans-serif,system-ui,sans-serif;letter-spacing:-.02em;text-shadow:0 1px 2px rgba(0,0,0,.35)}
   .icon-btn{background:var(--tb-pill-bg);border:1px solid var(--tb-pill-border);color:#ffffff;width:28px;height:28px;padding:0;line-height:1;border-radius:3px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;font-size:13px;flex-shrink:0}

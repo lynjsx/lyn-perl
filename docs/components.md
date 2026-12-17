@@ -34,10 +34,11 @@ sub Counter($initial = 1) {
 }
 ```
 
-A derived value is one `my` statement that reads state: the browser computes it again from that expression. A local
-that later statements change (`$acc += $_ for @{$items};`) can't be followed in the browser, so markup reading it is
-a compile error: write it as one expression (`my $acc = sum(@{$items});`). A local that reads no state is computed
-once, on the server, and the browser gets its value:
+A derived value is a local that reads state: the browser computes it again from its expression, and from the `if`s
+that assign it (see [Conditions: `if`](#conditions-if)). A local changed in place (`$acc += $_ for @{$items};`) can't be
+followed in the browser, so markup reading it is a compile error: write it as one expression
+(`my $acc = sum(@{$items});`). A local that reads no state is computed once, on the server, and the browser gets its
+value when code it runs there reads it:
 
 ```perl
 sub Search() {
@@ -58,6 +59,109 @@ when it changes. `<script>` and `<style>` content is written as it is (not HTML-
 value can't end the element), and is not updated by the browser. The browser never makes a `<script>` (in SVG too) or
 a `<base>` element itself: in markup it renders again (a block that reads state), one renders nothing there and is
 reported once (`rendering <script>`), so put scripts outside the parts of an island that change.
+
+## Conditions: `if`
+
+An `if` that reads state works the way it reads. Values assigned in its branches update in the browser, and so does the
+markup the component returns from them:
+
+```perl
+sub Inbox($messages = []) {
+    my $open = state(undef);
+    my $read = state([]);
+
+    my $label = 'Nothing read yet';
+    if (@{$read} > 9) {
+        $label = 'Lots read';
+    } elsif (@{$read}) {
+        $label = scalar(@{$read}) . ' read';
+    }
+
+    if (defined $open) {
+        return <article><button onClick={sub { $open = undef; }}>Back</button><p>{$messages->[$open]{body}}</p></article>;
+    }
+    return <section>
+        <h2>{$label}</h2>
+        <ul>{map {
+            my $i = $_;
+            <li onClick={sub { $open = $i; $read = [ @{$read}, $i ]; }}>{$messages->[$i]{subject}}</li>
+        } 0 .. $#{$messages}}</ul>
+    </section>;
+}
+```
+
+The browser turns the branches into `?:`: `$label` is computed again from them, and when `$open` changes, it renders the
+markup of the return that now applies. `elsif`, `else`, `unless` and nested `if`s work, and so do the short forms:
+`$label = 'some' if $n > 0;`, `return <p>No results</p> unless @{$hits};`, `$n > 9 and $label = 'many';`. A branch can
+assign markup (`$panel = <div>...</div>;`), and `return;` or `return undef;` shows nothing. An `if` as the last statement
+returns the last value of its branch, as in Perl.
+
+`Page->title`, `Page->head` and `Page->redirect` follow the same paths: after `return ... if defined $open;`, a title
+applies only while that return doesn't. When no branch sets the title, the page has the one from before the component.
+
+What state chooses to return is in a `<div style="display:contents">`, which the browser fills, so a `<tr>`, `<td>`,
+`<option>` or another element that can't be in a `<div>` is a compile error there: return one, with the condition inside
+it.
+
+### Branches for some visitors only
+
+The server decides a condition that reads no state. The browser gets the answer, and the page carries no value that only
+the other branch reads:
+
+```perl
+sub Salaries() {
+    my $open = state(0);
+    if (!is_allowed('salaries.view')) {
+        return <p onClick={sub { $open = !$open; }}>{$open ? 'Ask your manager for access.' : 'Not for you'}</p>;
+    }
+    my $rows = Db->table('staff')->get;
+    if ($open) {
+        return <ul>{map { <li>{$_->{name}}: {$_->{salary}}</li> } @{$rows}}</ul>;
+    }
+    return <button onClick={sub { $open = 1; }}>Show salaries</button>;
+}
+```
+
+A visitor without the permission gets no `$rows`. The same goes for values assigned in branches
+(`$label = $secret if $is_admin;`), for what comes after a guard (`Page->title($secret)`, `state($secret)`, a `call()`),
+and for the part of a condition that reads no state, in any order, negated, or held in a local:
+`if ($open && $is_admin)`, `unless (!$is_admin || !$open)`, `my $show = $is_admin && $open; if ($show) { ... }`.
+The server's part of an `if` can use anything Perl can, as it never runs in the browser. In markup, `?:` and `&&` keep
+values back the same way, but the browser reads their conditions itself: compute the server's part in a `my` first.
+
+Three things it doesn't cover:
+
+- The code of every branch, with the text written in it, is in the page's JavaScript. Data belongs in variables: a secret
+  written in the markup, or in a value assigned under state, is there for everyone.
+- In a handler, or in the body of a `map` or `grep`, the browser decides, so it gets every value they read.
+- A value is sent whole. When markup that updates reads `$user->{name}`, the browser gets all of `$user`: take what it
+  needs out first (`my $name = $user->{name};`).
+
+The server decides once, when it renders the page. A server condition behind an `if` on state is decided then too, even
+when the page doesn't show that branch yet. This is about what a page shows: server functions still need `auth()` or
+`permission()`.
+
+### What can't be followed
+
+The compiler reports, at the file and line, what keeps the browser from computing a value or a return again:
+
+- Changing a local in a loop, or with `.=`, `+=` or `++`, instead of assigning it with `=`.
+- A local computed after a return that depends on state, when the markup after it reads the local. The server may have
+  returned already, so the browser would have no value for it: compute it before that `if`. (After a return the server
+  decides, like the one on the permission above, it is fine.)
+- A `return` in a loop, a `given`/`when` or a `do` block, when the markup returned depends on state: choose it with
+  `if`/`elsif`/`else` or `?:`.
+- A server call in a branch of state (`$rows = load_rows() if $open;`): the browser can't make it. Call it in a `my` before
+  the `if`, or in a handler, and keep its answer in state.
+- `state`, `context`, `live` or `call` in an `if` or a loop, or after a return that depends on state: declare them at the top.
+- Assigning a computed local in a handler: change the state it is computed from.
+
+```
+ui/pages/inbox.lynp:9:1: in browser code, $rows is computed after the return on line 6, which depends on state, so the
+browser has no value for it when it switches to markup that reads it: compute $rows before that return
+```
+
+None of this applies to code no browser code reads, or to a component without state.
 
 ## Shared Context Across Islands
 

@@ -12,8 +12,10 @@ Test names are the subtests of `t/22` (`t/23` where it says so). The most seriou
 
 | Item | Finding | Fix | Test |
 |---|---|---|---|
-| **H-13 Guards** | `auth('admin');` written inside a `sub`, or after POD or a heredoc, did nothing and left the page or function public. So did a second `auth()`, one with code after it, one with no `sub` below it, and `# @[Auth(...)]` or a misspelled `# @[...]` comment. `rate_limit` with unreadable numbers meant the default limit. | Compile errors; POD is skipped; an annotation that runs dies (`Compiler/Analyzer.pm`, `Runtime/Helpers.pm`). | "a guard inside a sub, after POD...", "a guard that would be dropped is a compile error" |
-| **H-45 Login leak** | `Auth->login` set a process-wide user: the next visitor of the same worker was signed in as that user. The last page and cached permissions stayed too. | Local to each request (`Http/App.pm`, `Auth.pm`, the adapters). | "a login in one request is not the user of the next request", "the page of the last request...", "permissions revoked by another process..." |
+| **H-13 Guards** | `auth('admin');` written inside a `sub`, or after POD or a heredoc, did nothing and left the page or function public. So did a second `auth()`, one with code after it, one with no `sub` below it, and `# @[Auth(...)]` or a misspelled `# @[...]` comment. `rate_limit` with unreadable numbers meant the default limit. `auth('')` meant "signed in", `permission('a', 'b')` checked one key, and `admin(abilty => ...)` none. | Compile errors; POD is skipped; an annotation that runs dies (`Compiler/Analyzer.pm`, `Runtime/Helpers.pm`). | "a guard inside a sub, after POD...", "a guard that would be dropped...", "a guard that would be weaker than it looks..." |
+| **H-13 Layouts** | With `sub Layout` in both `pages/layout.lynp` and `pages/admin/layout.lynp`, the first replaced the second and its `auth('admin')`: every page under `/admin` was public. | Compile error (`Project.pm`). | "every guard is enforced on every target..." |
+| **H-13 Targets** | `auth()` on a component inside a page or on `not_found`, and `rate_limit` on a page or layout, never ran. `admin(ability => ...)` held in the console only: the endpoint or server function itself was open. | Enforced, or a compile error where it can't be (`Http/App.pm`, `Compiler/PerlEmitter.pm`, `Runtime/ServerRegistry.pm`). | the same |
+| **H-45 Login leak** | `Auth->login` set a process-wide user: the next visitor of the same worker was signed in as that user. The last page, cached permissions and `Permissions->grant` stayed too. | Local to each request (`Http/App.pm`, `Auth.pm`, the adapters). | "a login made while the app starts...", "permissions granted during a request...", "a login in one request is not the user of the next request", "the page of the last request...", "permissions revoked by another process..." |
 | **H-45 RBAC escalation** | Anyone let into the Admin Console could give their own role `*`, or put the id of a role not created yet into a group. | Access Control needs an administrator or `admin.rbac`, whose holders can't touch more than they hold (`AdminPanel.pm`). | "a limited admin cannot raise their own access" |
 | **H-45 Unconfigured console** | Without `ability`, `guard` or `authenticate`, any account of the `users` table could sign in. (Production refuses to start that way unless `LYN_ADMIN_PASSWORD*` is set.) | Only administrators. | "without an ability the console needs an administrator" |
 | **H-48 Bundle** | Every pure helper of a file was sent to the browser, also those only the server uses (`_api_key()`). A pure function with a `rate_limit` ran in the browser, without the limit. | Only helpers that browser code reaches are sent; rate limited functions stay on the server (`Compiler/JsEmitter.pm`). | "helpers only the server uses...", "a rate limited function is not compiled into the browser" |
@@ -42,7 +44,9 @@ Test names are the subtests of `t/22` (`t/23` where it says so). The most seriou
 ## Upgrade notes
 
 1. **Guards that did nothing are compile errors.** Run `lynp check`. Look at every function it names: until now it was
-   not protected. `auth()` and the others must stand directly above the `sub`.
+   not protected, or less than it looked. `auth()` and the others must stand directly above the `sub`, with their
+   arguments written out as strings and numbers, not constants. This includes guards on `_private` subs.
+   Layouts and pages with a guard need a component name of their own.
 2. **Admin Console, who may enter.** Without `ability`, `guard` or `authenticate`, only the `LYN_ADMIN_*` account and
    administrators: role `admin`, `super`, `superadmin`, `super_admin` or `owner`, or the `admin` ability.
 3. **Admin Console, Access Control.** Others need the new permission `admin.rbac`, and can't manage what they don't hold.
@@ -52,7 +56,8 @@ Test names are the subtests of `t/22` (`t/23` where it says so). The most seriou
 5. **Live channels** answer 403 after a sign-out, for another user, or when the page's guard refuses. Pages opened
    before the upgrade go on with their old grant for up to 12 hours. `LiveHub->verify_grants` takes an array reference.
 6. **A function with a `rate_limit`** can't be called in reactive markup (compile error): use `call()` or a handler.
-7. **`Auth->login`** holds for the current request only. To stay signed in, set a session cookie.
+7. **`Auth->login`**, `Permissions->grant` and `resolve_using` called during a request hold for that request only. To
+   stay signed in, set a session cookie. A login made while the app starts no longer applies to web requests.
 8. **`lynp serve --split=api`** refuses unsigned calls: set `LYN_SERVICE_SECRET` on both sides.
 9. **`LYN_ENV=prod`** is production, so it needs `LYN_APP_SECRET`.
 10. **`Cache-Control: private, no-cache`** is the default for requests with a cookie, an `Authorization` header or a
@@ -61,10 +66,15 @@ Test names are the subtests of `t/22` (`t/23` where it says so). The most seriou
 12. **Rate limits** hold across processes with a shared cache store, and count an IPv6 /64 as one client.
 13. **`lynp serve`** refuses ambiguous requests, `Transfer-Encoding` and header names with `_`.
 14. **Job errors**: in production `job_progress` says "The job failed". `failed_jobs` has the text.
-15. **`style` maps** drop values with `;`, braces or comments. CSV text cells that look like formulas start with `'`.
+15. **Guards that now run.** `auth()` on a component inside a page leaves it out for visitors it refuses, a guarded
+    `not_found` page or layout gives them the plain 404, `rate_limit` works on pages and layouts, and
+    `admin(ability => ...)` also guards calls to the endpoint or server function outside the console.
+16. **`style` maps** drop values with `;`, braces or comments. CSV text cells that look like formulas start with `'`.
 
 ## Left open
 
+- By agreement for all ports, guards check calls from outside: a guarded function that a page calls while it renders
+  runs. The docs say so now.
 - The shared `runtime/lyn.js` still accepts such style values when the browser renders again. It is also behind the
   Lyn PHP copy: no `URL_ATTRS`/`IMAGE_ATTRS` handling of `data:`. Both are changed in lyn-php first.
 - Other guarded or server-only functions in reactive markup still compile to JavaScript that doesn't parse. Nothing

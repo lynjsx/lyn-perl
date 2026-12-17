@@ -66,7 +66,18 @@ sub delete_user($id) {
 }
 ```
 
-Annotations must stand directly above their `sub`, with only other annotations and comments between. One the compiler can't read is a compile error, because ignoring it would leave the function open: an annotation above something else than a `sub`, one written inside a `sub`, a second `auth(...)` on the same `sub`, `permission()` without a key, `rate_limit` with anything but plain numbers, or a comment such as `# @[Auth('admin')]`.
+Annotations must stand directly above their `sub`, with only other annotations and comments between. One the compiler can't read is a compile error, because ignoring it would leave the function open: an annotation above something else than a `sub`, one written inside a `sub`, a second `auth(...)` on the same `sub`, arguments that aren't written out (`auth(ADMIN)`, `permission($key)`) or are too many, `rate_limit` with anything but plain numbers, a guard on a `_private` sub (which nobody outside can call), or a comment such as `# @[Auth('admin')]`.
+
+**What a guard covers.** Guards check calls from outside: page requests, endpoints, server function calls (each one in a batch) and the Admin Console. A guarded function that your own code calls, for example a page while it renders, runs without the check: guard the page too, or call `Lyn::Auth->can('admin')`.
+
+| Above a ... | `auth()`, `permission()` | `rate_limit()` |
+|---|---|---|
+| page or layout | the request is refused | 429 (one count per page or layout) |
+| `not_found` page or its layout | the plain 404 page instead | 429 |
+| component inside a page | the component is left out | compile error |
+| endpoint, server function, admin function | refused | 429 |
+
+Two layouts (or pages) whose components have the same name are a compile error if one of them has a guard, because only one of the two is used. A login or permissions granted with `Lyn::Permissions->grant` during a request end with it.
 
 A function with a guard always runs on the server. One with a `rate_limit` can't be called in reactive markup; use `call()`, or call it in a handler.
 

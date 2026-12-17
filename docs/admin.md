@@ -182,7 +182,7 @@ When properties are omitted on convention-discovered items:
 | `icon` | `string` | `''` | Built-in SVG icon key (defaults to panel type icon) |
 | `order` | `int` | `100` | Sort priority within its group tab (lower comes first) |
 | `group_order` | `int?` | `undef` | Optional sort priority for the group tab |
-| `ability` | `string?` | `undef` | Per-item `Lyn::Auth->can($ability)` gate (hides from schema + 403 on direct invoke) |
+| `ability` | `string?` | `undef` | Per-item `Lyn::Auth->can($ability)` gate, written as a string: hides the item, and refuses calls with 401/403, also to its endpoint or server function outside the console |
 | `fields` | `hashref` | `{}` | Per-parameter UI overrides keyed by Perl parameter name (without `$`) |
 | `columns` | `arrayref` | `[]` | Preferred table column order for `table`, or CSV template header columns for `import` |
 | `confirm` | `string?` | `undef` | Inline amber confirmation prompt required before executing |

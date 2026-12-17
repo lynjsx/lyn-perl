@@ -24,8 +24,8 @@ use constant {
 };
 
 my %DEFINED;
-my $RESOLVER;
-my $GRANTED_OVERRIDE;
+our $RESOLVER;            # (`our`: Lyn::Http::App keeps what a request sets to that request)
+our $GRANTED_OVERRIDE;
 my %CACHE;
 my $TABLES_ENSURED = 0;
 

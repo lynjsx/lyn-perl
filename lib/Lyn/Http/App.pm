@@ -17,6 +17,7 @@ use Lyn::Errors;
 use Lyn::Env;
 use Lyn::Studio;
 use Lyn::AdminPanel;
+use Lyn::Permissions;
 use Lyn::Service;
 use Lyn::Http::Request;
 use Lyn::Http::Response;
@@ -163,6 +164,8 @@ sub handle ($self, $req) {
     # Permissions are read again too, so a revocation made by another process counts.
     local $Lyn::Auth::CURRENT_USER     = $Lyn::Auth::CURRENT_USER;
     local $Lyn::Auth::HAS_CURRENT_USER = $Lyn::Auth::HAS_CURRENT_USER;
+    local $Lyn::Permissions::RESOLVER         = $Lyn::Permissions::RESOLVER;
+    local $Lyn::Permissions::GRANTED_OVERRIDE = $Lyn::Permissions::GRANTED_OVERRIDE;
     local $Lyn::Runtime::Page::CURRENT;
     Lyn::Auth->clear_cache;
     $req->trust_proxies($self->{config}->trusted_proxies);

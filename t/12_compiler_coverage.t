@@ -75,7 +75,7 @@ sub manage_orders ($x) {
     return { x => $x, s => $s };
 }
 
-auth('editor', 'scope', 'full');
+auth('editor');
 permission('p.one', 'group', 'core');
 admin('label', 'Demo');
 sub other_fn () {

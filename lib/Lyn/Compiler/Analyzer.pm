@@ -16,6 +16,14 @@ my %SERVER_ONLY_TOKENS = map { $_ => 1 } qw(
     env dispatch_job job_progress emit_event live_notify
 );
 
+my %BAD_ARGS = (
+    route      => "route takes a path and methods: route('/api/items', methods => ['POST'])",
+    auth       => "auth takes nothing, or one ability written as a string: auth('admin')",
+    permission => "permission(...) takes one key written as a string, then options: permission('tasks.edit', label => 'Edit')",
+    rate_limit => 'rate_limit takes numbers: rate_limit(max => 20, per => 60)',
+    admin      => "admin(...): the guard is called ability and is written as a string: admin(ability => 'ops')",
+);
+
 sub new ($class, $source, %opts) {
     return bless {
         raw  => $source // '',
@@ -63,10 +71,10 @@ sub analyze ($self) {
             my $cmt = $1;
             $pos += length($cmt);
             if ($cmt =~ /\A#\s*\@\[Permission\((.*)\)\]\s*\z/i) {
-                my $p = _parse_annotation('permission', "permission($1);");
-                push @pending_perms, $p if defined $p;
+                my $p = _parse_annotation('permission', "permission($1);") // $fail->($BAD_ARGS{permission}, $pos - length($cmt));
+                push @pending_perms, $p;
             } elsif ($cmt =~ /\A#\s*\@\[Admin\((.*)\)\]\s*\z/i) {
-                $pending_admin = _parse_annotation('admin', "admin($1);");
+                $pending_admin = _parse_annotation('admin', "admin($1);") // $fail->($BAD_ARGS{admin}, $pos - length($cmt));
             } elsif ($cmt =~ /\A#\s*\@\[(auth|permission|admin|route|rate_?limit)\b/i) {
                 my $kw = lc($1) =~ s/ratelimit/rate_limit/r;
                 $fail->("This comment is not read as an annotation; write $kw(...); above the sub", $pos - length($cmt));
@@ -97,8 +105,7 @@ sub analyze ($self) {
             $fail->("Write $kw(...); with parentheses and nothing after them") unless $stmt =~ /\A\w+\s*\(.*\)\s*;?\s*\z/s;
             my $ann = _parse_annotation($kw, $stmt);
             $fail->("A sub takes one auth(...): use permission(...) for further conditions") if $kw eq 'auth' && defined $pending_auth;
-            $fail->($kw eq 'rate_limit' ? 'rate_limit takes numbers: rate_limit(max => 20, per => 60)' : "$kw(...) needs a permission key")
-                unless defined $ann;
+            $fail->($BAD_ARGS{$kw}) unless defined $ann;
             if ($kw eq 'route')           { $pending_route = $ann; }
             elsif ($kw eq 'auth')         { $pending_auth  = $ann; }
             elsif ($kw eq 'rate_limit')   { $pending_rate  = $ann; }
@@ -184,6 +191,13 @@ sub analyze ($self) {
             && !@{ $fn->{permissions} // [] }
             && _pure_browser_fn($fn->{body})
         ) ? 1 : 0;
+    }
+
+    # A `_name` sub can't be called from outside, so a guard on it would never run
+    for my $fn (grep { $_->{name} =~ /\A_/ && !defined($_->{route}) && !defined($_->{admin}) } @functions) {
+        my ($kw) = (defined $fn->{auth} ? 'auth' : (), @{ $fn->{permissions} } ? 'permission' : (), defined $fn->{rate_limit} ? 'rate_limit' : ()) or next;
+        die Lyn::CompileError->new("$kw(...) never runs on $fn->{name}: only your own code can call it, and guards check calls from outside",
+            file => $self->{file}, line => $fn->{line}, col => 1);
     }
 
     # `auth('admin');` as a statement inside a sub guards nothing (Lyn::Runtime::Helpers dies when it runs)
@@ -472,6 +486,12 @@ sub _parse_call_spec ($lhs, $args_raw, $file, $line) {
     };
 }
 
+# A string written out in the annotation: it is read without running the file, so a constant or a variable would
+# be taken for its own name
+sub _quoted ($s) { return defined($s) && $s =~ /\A\s*(?:'(?:[^'\\\$]|\\.)*'|"(?:[^"\\\$\@]|\\.)*")\s*\z/s ? _unquote($s) : undef }
+
+# The parsed annotation, or undef when its arguments can't be read as written ($BAD_ARGS): leaving one out could
+# make the guard weaker than it looks
 sub _parse_annotation ($kw, $stmt) {
     my ($inner) = $stmt =~ /\A\w+\s*\((.*)\)\s*;?\z/s;
     $inner //= '';
@@ -481,7 +501,8 @@ sub _parse_annotation ($kw, $stmt) {
         my $path = _unquote($parts[0] // '/');
         my @methods = ('GET');
         for (my $i = 1; $i < @parts; $i++) {
-            if ($parts[$i] =~ /\Amethods?\s*=>\s*(.+)\z/s) {
+            return undef unless $parts[$i] =~ /\A['"]?methods?['"]?\s*=>/;
+            if ($parts[$i] =~ /\A['"]?methods?['"]?\s*=>\s*(.+)\z/s) {
                 my $v = $1;
                 if ($v =~ /\A\[(.*)\]\z/s) {
                     @methods = map { uc(_unquote($_)) } _split_args($1);
@@ -493,8 +514,9 @@ sub _parse_annotation ($kw, $stmt) {
         return { path => $path, methods => \@methods };
     }
     if ($kw eq 'auth') {
-        my $ability = @parts ? _unquote($parts[0]) : undef;
-        return { ability => $ability };
+        return { ability => undef } unless @parts;
+        my $ability = @parts == 1 ? _quoted($parts[0]) : undef;
+        return defined($ability) && $ability =~ /\S/ ? { ability => $ability } : undef;
     }
     if ($kw eq 'rate_limit') {
         my ($max, $per) = (60, 60);
@@ -518,6 +540,10 @@ sub _parse_annotation ($kw, $stmt) {
                 $opts{$1} = _parse_perl_literal($parts[++$i]);
             }
         }
+        # `ability` guards the item: written as a string, and under that name
+        return undef if grep { $_ ne 'ability' && /\A(?:abil|auth|perm|role|guard|can)/i } keys %opts;
+        my ($ability) = map { /\A['"]?ability['"]?\s*(?:=>|:)\s*(.+)\z/s ? $1 : () } @parts;
+        return undef if exists($opts{ability}) && !(defined($ability) && (_quoted($ability) // '') =~ /\S/);
         return \%opts;
     }
     if ($kw eq 'permission') {
@@ -534,7 +560,7 @@ sub _parse_annotation ($kw, $stmt) {
         my $first = $parts[0];
         my $start = 0;
         if ($first !~ /\A['"]?[A-Za-z_][A-Za-z0-9_]*['"]?\s*(?:=>|:)/) {
-            $opts{key} = _unquote($first);
+            $opts{key} = _quoted($first) // return undef;
             $start = 1;
         }
         for (my $i = $start; $i < @parts; $i++) {
@@ -545,6 +571,14 @@ sub _parse_annotation ($kw, $stmt) {
             } elsif ($i + 1 < @parts && $parts[$i] =~ /\A['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?\z/) {
                 $opts{$1} = _parse_perl_literal($parts[++$i]);
             }
+        }
+        return undef if grep { /\A(?:abil|auth|perm|role|guard|can)/i } keys %opts;    # another condition: not checked
+        return undef if ($opts{enforce} // '') !~ /\A[01]\z/ || ref $opts{key};
+        # ("extra" arguments, such as a second key, would not be checked)
+        for (my $i = $start; $i < @parts; $i++) {
+            if    ($parts[$i] =~ /\A['"]?[A-Za-z_]\w*['"]?\s*(?:=>|:)/)                  { next }
+            elsif ($i + 1 < @parts && $parts[$i] =~ /\A['"]?[A-Za-z_]\w*['"]?\z/)         { $i++ }
+            else                                                                         { return undef }
         }
         $opts{key} =~ s/^\s+|\s+$//g if defined $opts{key};
         return undef unless defined($opts{key}) && length($opts{key});

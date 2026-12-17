@@ -600,7 +600,7 @@ check 'a guard that would be dropped is a compile error' => sub {
     like($compiles->("auth('admin') if 1;"),    qr/parentheses/,     'a condition after it');
     like($compiles->('# @[Auth("admin")]'),     qr/not read/,        'a comment form that is not read');
     like($compiles->("auth('a');\nauth('b');"), qr/one auth/,        'two of them');
-    like($compiles->('permission();'),          qr/permission key/,  'permission() without a key');
+    like($compiles->('permission();'),          qr/takes one key/,  'permission() without a key');
     like($compiles->('rate_limit(5, 60);'),     qr/takes numbers/,   'a rate limit that would be the default one');
     is($compiles->("# Deletes it\nauth('admin');\n\n# (slow)\nrate_limit(max => 5, per => 60);\nroute('/x');\npermission('a.b');"), 'compiles', 'the usual forms compile');
 };
@@ -777,6 +777,41 @@ check 'H-45 a login made while the app starts is not the visitor\'s' => sub {
     });
     Lyn::Auth->logout;
     unlike(join('', @{ $res->[2] }), qr/Root/, 'a visitor is a guest');
+};
+
+check 'H-13 a guard that would be weaker than it looks, or never run, is a compile error' => sub {
+    my $compiles = sub ($above, $name = 'wipe') {
+        eval { Lyn::Compiler::Analyzer->new("$above\nsub $name() { return 1; }\n", file => 'a.lynp')->analyze; 1 } ? 'compiles' : "$@";
+    };
+    like($compiles->($_), qr/one ability written as a string/, $_)
+        for 'auth(ADMIN);', 'auth($ROLE);', q{auth('a', 'b');}, q{auth('');}, 'auth(undef);', q{auth(ability => 'admin');};
+    like($compiles->($_), qr/takes one key written as a string/, $_)
+        for 'permission(KEY);', q{permission('a.b', 'c.d');}, q{permission('a.b', enforce => STRICT);}, '# @[Permission(KEY)]';
+    like($compiles->($_), qr/the guard is called ability/, $_)
+        for q{admin(abilty => 'ops');}, 'admin(ability => OPS);', q{admin(permission => 'ops');};
+    like($compiles->("route('/x', 'POST');"), qr/route takes a path and methods/, 'a route that would be a GET');
+    like($compiles->("$_;", '_wipe'), qr/never runs on _wipe/, "$_ on a private sub")
+        for "auth('admin')", "permission('a.b')", 'rate_limit(max => 5, per => 60)';
+    is($compiles->($_), 'compiles', $_)
+        for 'auth();', q{auth("admin");}, q{permission('a.b', label => 'L', enforce => 0);}, q{permission(key => 'a.b');}, q{admin(type => Admin::TABLE, ability => 'ops');}, q{route('/x', methods => ['POST']);};
+};
+
+check 'H-45 permissions granted during a request are not the next visitor\'s' => sub {
+    my $app  = Lyn::Http::App->new(root => $DIR);
+    my $call = sub { $app->handle(Lyn::Http::Request->new(method => 'POST', path => '/_lyn/rpc', headers => { 'x-lyn-rpc' => 1, 'content-type' => 'application/json' }, body => '{"fn":"report","args":[]}'))->status };
+    my $how;
+    $app->use(sub ($req, $next) { $how->() if $how; $next->($req) });
+    for my $h (sub { Lyn::Permissions->grant(['reports.view']) }, sub { Lyn::Permissions->resolve_using(sub ($u) { ['reports.view'] }) }) {
+        $how = $h;
+        is($call->(), 200, 'granted for this request');
+        $how = undef;
+        is($call->(), 401, 'and only for it');
+        Lyn::Permissions->grant(undef);
+        Lyn::Permissions->resolve_using(undef);
+    }
+    Lyn::Permissions->grant(['reports.view']);
+    is($call->(), 200, 'a grant made outside a request holds as before');
+    Lyn::Permissions->grant(undef);
 };
 
 check 'H-52 actions are pinned and the CPAN archive leaves local files out' => sub {

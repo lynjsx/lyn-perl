@@ -149,7 +149,8 @@ sub runtime_tags ($class, %opts) {
     my $pl_bundle = $class->emit_perl_helpers($used_pl);
     my $inline = $pl_bundle . $comp_js;
     if (length($inline)) {
-        $inline =~ s{</script>}{<\\/script>}gi;
+        $inline =~ s{</(script)}{<\\/$1}gi;    # (`</script ` and `</script/` end the element too)
+        $inline =~ s{<!--}{<\\!--}g;           # with a <script> after it, this would keep the element open
         push @tags, qq{<script data-lyn-components>\n$inline\n</script>};
     }
 

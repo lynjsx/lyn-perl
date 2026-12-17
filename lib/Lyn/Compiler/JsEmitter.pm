@@ -176,11 +176,16 @@ sub emit ($self) {
         };
     }
 
-    # Emit pure browser helper functions (`__pe.fn.name = (...) => { ... }`) if any
+    # The pure helper functions the components' browser code calls, directly or through another helper, as
+    # `__pe.fn.name = (...) => { ... }`. Only those: a helper used on the server alone (`_api_key() { return '...' }`,
+    # a pricing rule) must not be readable in the page.
     my $fn_js = '';
     my %fn_pl;
-    for my $fname (sort keys %browser_fns) {
+    my %emitted;
+    my @todo = join("\n", values %comp_js) =~ /__pe\.fn\.(\w+)/g;
+    while (defined(my $fname = shift @todo)) {
         my $fn = $browser_fns{$fname};
+        next if !$fn || exists $emitted{$fname};
         my $p2j = Lyn::Compiler::PerlToJs->new(
             jsx_nodes   => $a->{jsx_nodes},
             locals      => { map { $_->{name} => 1 } @{ $fn->{params} } },
@@ -188,9 +193,11 @@ sub emit ($self) {
         );
         my $params_js = join(', ', map { "\$$_->{name}" } @{ $fn->{params} });
         my $body_js   = $p2j->emit_block_body($fn->{body}, return_last => 1);
-        $fn_js .= "__pe.fn.$fname = ($params_js) => { $body_js };\n";
+        $emitted{$fname} = "__pe.fn.$fname = ($params_js) => { $body_js };\n";
+        push @todo, $body_js =~ /__pe\.fn\.(\w+)/g;
         $fn_pl{$_} = 1 for @{ $p2j->used_pl };
     }
+    $fn_js .= $emitted{$_} for sort keys %emitted;
 
     # The helpers ship with the file's interactive components, so those components need the helpers' `pl` functions
     if (%fn_pl) {

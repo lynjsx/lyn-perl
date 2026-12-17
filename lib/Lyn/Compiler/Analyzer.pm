@@ -37,6 +37,17 @@ sub analyze ($self) {
     my $pos = 0;
     my $len = length($src);
 
+    # An annotation that can't be read, or that no sub follows, is an error: dropping `auth('admin')` would publish
+    # what it protects without a word.
+    my $fail = sub ($msg, $at = $pos) {
+        die Lyn::CompileError->new($msg, file => $self->{file}, line => 1 + (() = substr($src, 0, $at) =~ /\n/g), col => 1);
+    };
+    my $need_sub = sub () {
+        my ($kw) = (defined $pending_auth ? 'auth' : (), @pending_perms ? 'permission' : (), defined $pending_route ? 'route' : (),
+            defined $pending_rate ? 'rate_limit' : (), defined $pending_admin ? 'admin' : ());
+        $fail->("$kw(...) must stand directly above the sub it is for, with only other annotations and comments between") if $kw;
+    };
+
     while ($pos < $len) {
         # Skip whitespace and capture doc comments / `# @[Admin(...)]` / `# @[Permission(...)]`
         if (substr($src, $pos) =~ /\A([ \t\r\n]+)/) {
@@ -56,6 +67,9 @@ sub analyze ($self) {
                 push @pending_perms, $p if defined $p;
             } elsif ($cmt =~ /\A#\s*\@\[Admin\((.*)\)\]\s*\z/i) {
                 $pending_admin = _parse_annotation('admin', "admin($1);");
+            } elsif ($cmt =~ /\A#\s*\@\[(auth|permission|admin|route|rate_?limit)\b/i) {
+                my $kw = lc($1) =~ s/ratelimit/rate_limit/r;
+                $fail->("This comment is not read as an annotation; write $kw(...); above the sub", $pos - length($cmt));
             } elsif (!defined($pending_doc)) {
                 my $txt = $cmt;
                 $txt =~ s/\A#+\s*//;
@@ -69,10 +83,14 @@ sub analyze ($self) {
         my $rest = substr($src, $pos);
 
         # Top-level annotations right above `sub`: route(...); auth(...); rate_limit(...); admin(...); permission(...);
-        if ($rest =~ /\A(route|auth|rate_limit|admin|permission)\s*\(/) {
+        if ($rest =~ /\A(route|auth|rate_limit|admin|permission)\b(?!\s*=)/) {
             my $kw = $1;
             my ($stmt, $end_pos) = _read_statement($src, $pos);
+            $fail->("Write $kw(...); with parentheses and nothing after them") unless $stmt =~ /\A\w+\s*\(.*\)\s*;?\s*\z/s;
             my $ann = _parse_annotation($kw, $stmt);
+            $fail->("A sub takes one auth(...): use permission(...) for further conditions") if $kw eq 'auth' && defined $pending_auth;
+            $fail->($kw eq 'rate_limit' ? 'rate_limit takes numbers: rate_limit(max => 20, per => 60)' : "$kw(...) needs a permission key")
+                unless defined $ann;
             if ($kw eq 'route')           { $pending_route = $ann; }
             elsif ($kw eq 'auth')         { $pending_auth  = $ann; }
             elsif ($kw eq 'rate_limit')   { $pending_rate  = $ann; }
@@ -138,12 +156,15 @@ sub analyze ($self) {
         }
 
         # Other top-level statement (`use ...;`, `our ...;`, etc.)
+        $need_sub->();
         ($pending_route, $pending_auth, $pending_rate, $pending_admin, $pending_doc) = (undef, undef, undef, undef, undef);
         @pending_perms = ();
         my ($stmt, $end_pos) = _read_statement($src, $pos);
         push @top_level, { code => $stmt, line => $line } if $stmt =~ /\S/;
         $pos = $end_pos > $pos ? $end_pos : $pos + 1;
     }
+
+    $need_sub->();
 
     my %fn_by_name = map { $_->{name} => $_ } @functions;
     for my $fn (@functions) {
@@ -456,9 +477,12 @@ sub _parse_annotation ($kw, $stmt) {
     if ($kw eq 'rate_limit') {
         my ($max, $per) = (60, 60);
         for my $p (@parts) {
-            $max = int($1) if $p =~ /\Amax\s*=>\s*(\d+)/;
-            $per = int($1) if $p =~ /\A(?:per|decay_seconds)\s*=>\s*(\d+)/;
+            # Anything else would quietly mean the default limit
+            if    ($p =~ /\A['"]?max['"]?\s*=>\s*(\d[\d_]*)\s*\z/)                   { $max = $1 =~ tr/_//dr }
+            elsif ($p =~ /\A['"]?(?:per|decay_seconds)['"]?\s*=>\s*(\d[\d_]*)\s*\z/) { $per = $1 =~ tr/_//dr }
+            else                                                                      { return undef }
         }
+        ($max, $per) = (int($max), int($per));
         return { max => $max, per => $per };
     }
     if ($kw eq 'admin') {

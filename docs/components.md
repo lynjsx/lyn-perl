@@ -55,7 +55,9 @@ no JavaScript, even when a component inside it is an island.
 
 `<textarea>{$v}</textarea>` shows `$v` as its initial text; when `$v` is state, the browser sets the textarea's value
 when it changes. `<script>` and `<style>` content is written as it is (not HTML-escaped: `</` is written `<\/` so a
-value can't end the element), and is not updated by the browser.
+value can't end the element), and is not updated by the browser. The browser never makes a `<script>` (in SVG too) or
+a `<base>` element itself: in markup it renders again (a block that reads state), one renders nothing there and is
+reported once (`rendering <script>`), so put scripts outside the parts of an island that change.
 
 ## Shared Context Across Islands
 
@@ -127,7 +129,8 @@ it (`<Counter />` directly in the markup), any component works: one with state i
 
 An error in the browser stays in the island, or the block, where it happens: it is reported (`console.error` and a
 `lyn:error` event on `window` with the component's name), that part keeps what it showed, and the other islands and
-blocks still hydrate and update.
+blocks still hydrate and update. After an SPA navigation or a hot reload too, each component's code runs on its own: a
+component whose code fails is reported (`navigating`, `hot reload`) and the islands of the others still work.
 
 ## HTML5 Drag-and-Drop (Zero JavaScript)
 

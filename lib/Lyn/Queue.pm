@@ -154,19 +154,12 @@ sub progress ($self, $id) {
 
 sub work_next ($self, %opts) {
     my $now = $opts{now} // time();
-    my $rec;
-    for my $jid (@{ $self->{order} }) {
-        my $j = $self->{jobs}{$jid};
-        if ($j && $j->{status} eq 'queued' && $j->{available_at} <= $now) {
-            $rec = $j;
-            last;
-        }
+    my $rec = $self->_reserve($now);
+    if (!$rec && defined $self->{storage_dir}) {
+        $self->_load_persisted;    # jobs other processes dispatched since
+        $rec = $self->_reserve($now);
     }
     return undef unless $rec;
-
-    $rec->{status} = 'running';
-    $rec->{attempts}++;
-    $self->_persist($rec);
     $self->_publish($rec);
 
     my $spec = $self->{handlers}{ $rec->{name} };
@@ -187,6 +180,35 @@ sub work_next ($self, %opts) {
     $self->_persist($rec);
     $self->_publish($rec);
     return $rec;
+}
+
+# The next due job, marked running. Workers sharing a directory each hold their own copy of the queue, so the
+# job's file decides, under a lock: of two workers that see the same job, one runs it.
+sub _reserve ($self, $now) {
+    for my $jid (@{ $self->{order} }) {
+        my $rec = $self->{jobs}{$jid};
+        next unless $rec && $rec->{status} eq 'queued' && $rec->{available_at} <= $now;
+        my $lock;
+        if (defined $self->{storage_dir}) {
+            my $path = File::Spec->catfile($self->{storage_dir}, '.lock');
+            sysopen($lock, $path, Fcntl::O_RDWR() | Fcntl::O_CREAT() | Fcntl::O_NOFOLLOW(), 0600) or die "Queue lock failed: $!";
+            flock($lock, Fcntl::LOCK_EX()) or die "Queue lock failed: $!";
+            my $disk = $self->_read_job("$jid.json");
+            if (!$disk) {    # removed meanwhile
+                $rec->{status} = 'removed';
+                next;
+            }
+            if ($disk->{status} ne 'queued' || $disk->{attempts} != $rec->{attempts}) {
+                %$rec = %$disk;
+                next unless $rec->{status} eq 'queued' && $rec->{available_at} <= $now;
+            }
+        }
+        $rec->{status} = 'running';
+        $rec->{attempts}++;
+        $self->_persist($rec);
+        return $rec;
+    }
+    return undef;
 }
 
 sub work_all ($self, %opts) {
@@ -243,8 +265,9 @@ sub _persist ($self, $rec) {
     return unless defined $self->{storage_dir};
     my $path = File::Spec->catfile($self->{storage_dir}, "$rec->{id}.json");
     # Payloads may hold PII or secrets: owner-only file, written atomically via rename
-    my $tmp = "$path.tmp$$";
-    sysopen(my $fh, $tmp, Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_TRUNC(), 0600) or die "Queue persist failed: $!";
+    require Lyn::Auth;
+    my $tmp = "$path.tmp$$." . unpack('H*', Lyn::Auth->random_bytes(8));
+    sysopen(my $fh, $tmp, Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_EXCL(), 0600) or die "Queue persist failed: $!";
     binmode($fh, ':raw');
     print $fh $JSON->encode($rec);
     close $fh;
@@ -254,16 +277,20 @@ sub _persist ($self, $rec) {
 sub _load_persisted ($self) {
     opendir my $dh, $self->{storage_dir} or return;
     for my $f (sort grep { /\Ajob_[A-Za-z0-9]+\.json\z/ } readdir($dh)) {
-        open my $fh, '<:raw', File::Spec->catfile($self->{storage_dir}, $f) or next;
-        local $/;
-        my $raw = <$fh>;
-        close $fh;
-        my $rec = eval { $JSON->decode($raw) };
-        next unless ref($rec) eq 'HASH' && defined $rec->{id};
+        next if exists $self->{jobs}{ substr($f, 0, -5) };
+        my $rec = $self->_read_job($f) or next;
         $self->{jobs}{ $rec->{id} } = $rec;
         push @{ $self->{order} }, $rec->{id};
     }
     closedir $dh;
+}
+
+# The job in a file, or undef. Its id must be the file's name: it becomes a file name again when it is saved.
+sub _read_job ($self, $file) {
+    open my $fh, '<:raw', File::Spec->catfile($self->{storage_dir}, $file) or return undef;
+    local $/;
+    my $rec = eval { $JSON->decode(<$fh> // '') };
+    return ref($rec) eq 'HASH' && defined($rec->{id}) && "$rec->{id}.json" eq $file ? $rec : undef;
 }
 
 1;

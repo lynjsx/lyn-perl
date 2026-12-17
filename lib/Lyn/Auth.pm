@@ -28,8 +28,10 @@ my %CONFIG = (
 my %GATES;
 my $USER_RESOLVER;
 my $ACCOUNTS_RESOLVER;
-my $CURRENT_USER;
-my $HAS_CURRENT_USER = 0;
+# The account login() signed in. Lyn::Http::App localises both around each request: one process serves many
+# visitors, and the next one must not be handled as the last one who signed in.
+our $CURRENT_USER;
+our $HAS_CURRENT_USER = 0;
 
 use constant {
     DEFAULT_ITERATIONS => 600_000,  # OWASP 2023 recommendation for PBKDF2-HMAC-SHA256
@@ -80,10 +82,11 @@ sub _load_dev_secret () {
         require Fcntl;
         my $dir = File::Basename::dirname($path);
         eval { File::Path::make_path($dir, { mode => 0700 }) } unless -d $dir;
-        if (sysopen(my $fh, "$path.$$", Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_TRUNC(), 0600)) {
+        my $tmp = "$path.$$." . unpack('H*', _random_bytes(8));
+        if (sysopen(my $fh, $tmp, Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_EXCL(), 0600)) {
             print $fh "$fresh\n";
             close $fh;
-            rename("$path.$$", $path) or unlink("$path.$$");
+            rename($tmp, $path) or unlink($tmp);
             return $fresh;
         }
         return $fresh;
@@ -109,6 +112,10 @@ sub random_token ($class, $n = 32) { encode_base64url(_random_bytes($n)) }
 
 # Pure-Perl RFC 2898 PBKDF2-HMAC-SHA256 (zero CPAN deps!)
 sub _pbkdf2_sha256 ($password, $salt, $iterations = DEFAULT_ITERATIONS) {
+    utf8::encode($password) if $password =~ /[^\x00-\xff]/;    # Digest::SHA takes bytes only
+    # HMAC hashes a key longer than its 64-byte block first. Done once here (the result is the same by
+    # definition) rather than in every iteration, where a 1 MB password would mean hashing 600 GB.
+    $password = sha256($password) if length($password) > 64;
     my $u   = hmac_sha256($salt . pack('N', 1), $password);
     my $out = $u;
     for (my $i = 1; $i < $iterations; $i++) {
@@ -412,15 +419,20 @@ sub revoke_session ($class, $token, %opts) {
     my $ttl = $d->{_exp} - time();
     return 1 if $ttl <= 0;
     require Lyn::Cache;
-    Lyn::Cache->put('lyn:revoked:' . $d->{_jti}, 1, ttl => $ttl + 1);
+    Lyn::Cache->put('lyn:revoked:' . $d->{_jti}, 1, ttl => $ttl + 1, keep => 1);
     return 1;
 }
 
+# How long revoke_user_sessions() is remembered: longer than any sensible session, or a "remember me" token
+# issued before the revocation would work again once the revocation itself expired.
+use constant REVOCATION_TTL => 400 * 86_400;
+
 # Revokes every session of a user issued up to now (password change, "sign out everywhere", role change).
+# Pass `ttl` when your sessions live longer than REVOCATION_TTL.
 sub revoke_user_sessions ($class, $user_id, %opts) {
     return 0 unless defined($user_id) && length("$user_id");
     require Lyn::Cache;
-    Lyn::Cache->put('lyn:revoked-user:' . $user_id, 0 + sprintf('%.6f', Time::HiRes::time()), ttl => int($opts{ttl} // 30 * 86_400));
+    Lyn::Cache->put('lyn:revoked-user:' . $user_id, 0 + sprintf('%.6f', Time::HiRes::time()), ttl => int($opts{ttl} // REVOCATION_TTL), keep => 1);
     return 1;
 }
 
@@ -543,10 +555,10 @@ sub csrf_middleware ($class, %opts) {
             }
         }
         my $res = $next->($req);
-        if (!defined($have) && ref($res) && $res->can('set_header') && !defined($res->header('Set-Cookie'))) {
+        if (!defined($have) && ref($res) && $res->can('add_cookie')) {
             my $tok = $class->generate_csrf_token;
             my $secure = Lyn::Env->is_production ? '; Secure' : '';
-            $res->set_header('Set-Cookie', "$cookie=$tok; Path=/; SameSite=Lax$secure");
+            $res->add_cookie("$cookie=$tok; Path=/; SameSite=Lax$secure");
         }
         return $res;
     };

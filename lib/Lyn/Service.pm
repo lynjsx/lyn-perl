@@ -66,9 +66,7 @@ sub verify_request ($class, $body, $provided_sig, $ts, $secret, %opts) {
     return 0 unless $class->_const_eq($expected, $provided_sig);
     require Lyn::Cache;
     my $key = "lyn:svc-nonce:$nonce";
-    return 0 if Lyn::Cache->get($key);
-    Lyn::Cache->put($key, 1, ttl => 2 * $skew + 1);
-    return 1;
+    return Lyn::Cache->add($key, 1, ttl => 2 * $skew + 1, keep => 1) ? 1 : 0;
 }
 
 sub _const_eq ($class, $expected, $provided) {

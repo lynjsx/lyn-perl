@@ -11,6 +11,7 @@ my $JSON = JSON::PP->new->utf8(0)->allow_nonref(1)->convert_blessed(1);
 
 # Header names must be RFC 7230 tokens; values lose CR/LF/NUL so user-derived values (redirect targets,
 # `Page->header`) can never split the response or inject extra headers.
+# (Set-Cookie is the one header that may be sent several times: see add_cookie.)
 sub _clean_headers ($in) {
     my %out;
     for my $k (keys %{ $in // {} }) {
@@ -25,12 +26,17 @@ sub _clean_headers ($in) {
 }
 
 sub new ($class, %opts) {
-    my $headers = _clean_headers($opts{headers});
-    return bless {
+    my %in = %{ $opts{headers} // {} };
+    # `'Set-Cookie' => [ $a, $b ]` sets several
+    my @cookies = map { @{ delete $in{$_} } } grep { lc($_) eq 'set-cookie' && ref($in{$_}) eq 'ARRAY' } sort keys %in;
+    my $self = bless {
         status  => int($opts{status} // 200),
-        headers => $headers,
+        headers => _clean_headers(\%in),
+        cookies => [],
         body    => defined($opts{body}) ? "$opts{body}" : '',
     }, $class;
+    $self->add_cookie($_) for @cookies;
+    return $self;
 }
 
 sub html ($class, $html, %opts) {
@@ -94,9 +100,33 @@ sub header ($self, $name) {
 }
 
 sub set_header ($self, $name, $value) {
+    return $self->add_cookie(ref($value) eq 'ARRAY' ? @$value : $value) if lc($name) eq 'set-cookie';
     my $clean = _clean_headers({ $name => $value });
     $self->{headers}{$_} = $clean->{$_} for keys %$clean;
     return $self;
+}
+
+# Adds Set-Cookie values. A cookie of the same name is replaced; others are kept, so signing out and setting a
+# notice in one response doesn't lose the header that ends the session.
+sub add_cookie ($self, @values) {
+    for my $value (grep { defined } @values) {
+        my ($name) = "$value" =~ /\A\s*([^=;\s]*)/;
+        my ($key)  = grep { lc($_) eq 'set-cookie' } sort keys %{ $self->{headers} };
+        my $clean  = _clean_headers({ 'Set-Cookie' => $value })->{'Set-Cookie'};
+        my $same   = sub ($c) { $c =~ /\A\s*\Q$name\E\s*(?:=|;|\z)/ };
+        if (!defined($key) || $same->($self->{headers}{$key})) {
+            $self->{headers}{ $key // 'Set-Cookie' } = $clean;
+            next;
+        }
+        @{ $self->{cookies} } = ((grep { !$same->($_) } @{ $self->{cookies} }), $clean);
+    }
+    return $self;
+}
+
+# Every Set-Cookie value, in order (header('Set-Cookie') is the first)
+sub cookies ($self) {
+    my $first = $self->header('Set-Cookie');
+    return ((defined($first) ? ($first) : ()), @{ $self->{cookies} // [] });
 }
 
 sub to_psgi ($self) {
@@ -107,6 +137,7 @@ sub to_psgi ($self) {
         $has_cl = 1 if lc($k) eq 'content-length';
         push @hdr_list, $k, $self->{headers}{$k};
     }
+    push @hdr_list, 'Set-Cookie', $_ for map { _clean_headers({ c => $_ })->{c} } @{ $self->{cookies} // [] };
     my $raw = $self->{body};
     utf8::encode($raw) if utf8::is_utf8($raw);
     push @hdr_list, 'Content-Length', length($raw) unless $has_cl;

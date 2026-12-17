@@ -45,8 +45,9 @@ Load `.env` files in `bootstrap.pl` with `Lyn::Env` — zero CPAN `Dotenv` modul
 
 ```perl
 # bootstrap.pl
+use File::Basename qw(dirname);
 use Lyn::Env;
-Lyn::Env->load(__DIR__ . '/.env'); # or FindBin::RealBin . '/.env'
+Lyn::Env->load(dirname(__FILE__) . '/.env');   # the .env next to bootstrap.pl
 
 my $port    = Lyn::Env->int('PORT', 8083);
 my $debug   = Lyn::Env->bool('LYN_DEBUG', 0);
@@ -57,11 +58,9 @@ my $db_path = Lyn::Env->get('DB_PATH', 'storage/app.sqlite3');
 Example `.env`:
 
 ```dotenv
-APP_ENV=development
+# LYN_ENV=production          # on the server: no dev errors, HMR or Studio
 PORT=8083
-LYN_APP_SECRET=replace-with-64-char-random-hex
-LYN_ENV=production            # production: no dev errors, HMR or Studio
-LYN_APP_SECRET=change-me-to-48-random-bytes-from-openssl-rand   # required in production (>= 32 bytes)
+LYN_APP_SECRET=change-me-to-48-random-bytes-from-openssl-rand   # required in production (>= 32 bytes): openssl rand -hex 48
 DB_PATH=storage/app.sqlite3
 REDIS_HOST=127.0.0.1
 REDIS_PORT=6379
@@ -94,7 +93,12 @@ my-app/
         └── users/[id].lynp
 ```
 
-`lynp new` doesn't create `bootstrap.pl`. Add it yourself when you need a database, `.env` loading or queues: Lyn runs it once at startup.
+`lynp new` doesn't create `bootstrap.pl`. Add it yourself when you need a database, `.env` loading or queues: Lyn runs it once at startup (and `lynp check` runs it too, so a `.lynp` file that needs what it sets up compiles there). The app's `lib/` directory is on `@INC`, so `use MyApp::Pricing;` in a `.lynp` file or in `bootstrap.pl` loads `lib/MyApp/Pricing.pm`.
+
+`lynp serve` runs the app's `app.psgi` (the file production servers run), so the middleware you add there works in
+development too. In development, edits to `.lynp` files, `lyn.json`, `bootstrap.pl` and `lib/**/*.pm` are picked up
+on the next request: a changed module is loaded again, a changed `bootstrap.pl` runs again, and every `.lynp` file is
+compiled again against them.
 
 ## What to Read Next
 

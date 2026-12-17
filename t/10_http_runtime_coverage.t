@@ -387,7 +387,7 @@ LYNP
     is($t->status, 200, 'RPC batch handles invalid entry');
     $t->assert_json_path('results.0.status', 400);
 
-    eval { $t->assert_json_path('results.0.status.deep', 1) };
+    { local $Lyn::Testing::AppTester::TAP = 0; eval { $t->assert_json_path('results.0.status.deep', 1) }; }
     like($@, qr/JSON path .* not found/, 'assert_json_path dies on non-container traversal');
 
     # Endpoint with route param + query checkbox + missing undef + trailing optional popped

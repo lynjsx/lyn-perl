@@ -6,8 +6,9 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 
 use JSON::PP ();
+use Lyn::Json;
 
-my $JSON = JSON::PP->new->utf8(0)->allow_nonref(1)->convert_blessed(1);
+my $JSON = Lyn::Json->encoder;
 
 # Header names must be RFC 7230 tokens; values lose CR/LF/NUL so user-derived values (redirect targets,
 # `Page->header`) can never split the response or inject extra headers.

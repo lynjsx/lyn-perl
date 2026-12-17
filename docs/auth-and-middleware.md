@@ -13,6 +13,16 @@ Lyn::Auth->verify_password('wrong', $hash);        # 0
 Lyn::Auth->needs_rehash($hash);                    # 1 for hashes below the current cost: rehash on login
 ```
 
+600,000 iterations in pure Perl take about **1.5 s of CPU per check** (hashing or verifying; Perl 5.34 on a laptop).
+That cost is the point (it slows down guessing), but it is also what a sign-in endpoint costs: put
+`rate_limit(...)` above it, and don't verify a password on requests that don't need to (keep the user in the session).
+
+```perl
+route('/login', methods => ['POST']);
+rate_limit(max => 5, per => 60);
+sub login_post($req) { ... }
+```
+
 ## Signed Stateless Session Cookies
 
 In production (`LYN_ENV=production`), Lyn refuses to sign anything unless `LYN_APP_SECRET` is set to at least 32 bytes. Development without `LYN_APP_SECRET` uses a random secret kept in `.lyn-cache/dev-secret` (mode 0600), so sessions survive restarts of the dev server; it is never a known constant.
@@ -43,6 +53,7 @@ Lyn::Auth->revoke_user_sessions($user->{id});
 
 Revocations are kept in `Lyn::Cache` until the token would have expired (`revoke_user_sessions`: for 400 days), and `Lyn::Cache->flush` doesn't remove them. When several processes serve the app, configure a shared store (`Lyn::Cache->use_store(Lyn::Cache::FileStore->new(...))` or Redis). Issue a fresh token at login and whenever the user's role changes.
 
+Middleware is added in the app's `app.psgi`, which `lynp serve` runs too (see [Middleware Pipeline](endpoints.md#middleware-pipeline-appuse)).
 Attach `Lyn::Auth->session_middleware` to hydrate `$req->user` automatically on every request, and issue the cookie with `session_cookie`. It sets `HttpOnly`, `SameSite=Lax` and `Path=/`, and adds `Secure` in production:
 
 ```perl
@@ -158,7 +169,24 @@ See [Admin Console (/_lyn/admin) & Granular RBAC](admin.md) for the full RBAC re
 
 ```perl
 $app->use(Lyn::Auth->csrf_middleware);   # 419 on mismatch for POST/PUT/PATCH/DELETE
+```
 
+A form the server renders gets its `_token` field from `csrf_field()` (or the token itself from `csrf_token()`), which
+work in any `.lynp` component while the middleware is on (without it they give `''`):
+
+```perl
+sub Login() {
+    return (
+        <form method="post" action="/login">
+            {csrf_field()}
+            <input name="email" type="email" />
+            <button>Sign in</button>
+        </form>
+    );
+}
+```
+
+```perl
 # Manual helpers
 my $csrf = Lyn::Auth->generate_csrf_token;
 Lyn::Auth->verify_csrf($session_csrf, $req->header('x-csrf-token')); # 1 or 0

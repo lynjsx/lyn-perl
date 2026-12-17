@@ -9,7 +9,8 @@ use File::Spec;
 use Cwd qw(realpath);
 use Scalar::Util qw(blessed);
 use Time::HiRes qw(time);
-use JSON::PP qw(encode_json);
+use JSON::PP ();
+use Lyn::Json;
 
 use Lyn::Config;
 use Lyn::Project;
@@ -169,6 +170,8 @@ sub handle ($self, $req) {
     local $Lyn::Runtime::Page::CURRENT;
     Lyn::Auth->clear_cache;
     $req->trust_proxies($self->{config}->trusted_proxies);
+    # A JSON body is decoded only up to max_json_body (decoding costs about a CPU-second per MB)
+    $req->{max_json} = $self->{config}->max_json_body;
     # A page or endpoint also answers with a "/" at its end. Middleware sees the path they are matched by, so that a
     # check for `$req->path eq '/admin'` can't be passed with "/admin/".
     chop $req->{path} while length($req->{path}) > 1 && substr($req->{path}, -1) eq '/';
@@ -541,7 +544,7 @@ sub _console_allows ($self, $ability, $req) {
 }
 
 sub _handle_rpc ($self, $req) {
-    my $payload = $req->json;
+    my $payload = eval { $req->json };
     return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Invalid JSON body' }, status => 400)
         unless ref($payload) eq 'HASH' && (defined($payload->{fn}) || ref($payload->{batch}) eq 'ARRAY');
 
@@ -638,7 +641,7 @@ sub _handle_live ($self, $req) {
     # SSE mode (`?stream=1`)
     if (($req->query('stream') // '') eq '1' || ($req->header('accept') // '') =~ m{text/event-stream}i) {
         my $events = $hub->since($cursor, \@channels);
-        my $payload = encode_json({ cursor => $hub->cursor, events => $events });
+        my $payload = Lyn::Json->encoder->utf8(1)->encode({ cursor => $hub->cursor, events => $events });
         my $sse = "event: batch\ndata: $payload\n\n";
         return Lyn::Http::Response->new(
             status  => 200,
@@ -671,6 +674,7 @@ sub _handle_endpoint ($self, $ep, $params, $req) {
     # Browsers attach cookies to cross-site form, multipart and text/plain posts without a preflight: a
     # state-changing request from another site never reaches the handler. Server-to-server callers (webhooks)
     # send neither Origin nor Sec-Fetch-Site and are unaffected; `trusted_origins` admits other front ends.
+    $req->{_lyn_api} = 1;    # (its errors are JSON)
     if ($req->method !~ /\A(?:GET|HEAD|OPTIONS)\z/ && $self->_is_cross_site($req)) {
         return Lyn::Http::Response->json({ error => 'Cross-site request rejected' }, status => 403);
     }
@@ -805,8 +809,9 @@ sub _handle_error ($self, $err, $req) {
     if (blessed($err) && $err->isa('Lyn::RateLimitError') && ref($err->data) eq 'HASH' && defined $err->data->{retry_after}) {
         $hdrs{'Retry-After'} = int($err->data->{retry_after});
     }
-    my $is_api = ($req->path =~ m{\A/_lyn/} || ($req->header('accept') // '') =~ /json/i
-                  || (blessed($err) && $err->isa('Lyn::RpcError')));
+    # A page (a browser's GET) gets an HTML error page, an endpoint, RPC or JSON client JSON
+    my $is_api = ($req->{_lyn_api} || $req->path =~ m{\A/_lyn/} || ($req->header('accept') // '') =~ /json/i
+                  || $req->method !~ /\A(?:GET|HEAD)\z/);
     if ($is_api) {
         return Lyn::Http::Response->json($body, status => $status, headers => \%hdrs);
     }

@@ -112,7 +112,18 @@ sub load ($class, $dir = '.', %overrides) {
     }
     # Explicit overrides win over lyn.json and feed the derived defaults (e.g. `studio` follows `dev`)
     $opts{$_} = $overrides{$_} for keys %overrides;
-    return $class->new(%opts);
+    my $self = $class->new(%opts);
+    $self->{_loaded_from} = [ $dir, {%overrides} ];
+    return $self;
+}
+
+# Reads lyn.json again into this config (dev hot reload). The mode it runs in (dev, studio, admin, host, port) stays.
+sub reload ($self) {
+    my $from = $self->{_loaded_from} or return $self;
+    my $fresh = ref($self)->load($from->[0], %{ $from->[1] });
+    my %keep = map { $_ => 1 } qw(root dev studio studio_remote admin host port _loaded_from);
+    $self->{$_} = $fresh->{$_} for grep { !$keep{$_} } keys %$fresh;
+    return $self;
 }
 
 sub root ($self)       { $self->{root} }

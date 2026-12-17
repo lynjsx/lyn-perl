@@ -107,3 +107,8 @@ $t->get('/_lyn/studio/api/queue')->assert_ok->assert_json_path('failed', 0);
 
 done_testing;
 ```
+
+Each `assert_*` is a test: it prints `ok N - ...` (or `not ok`, with the request and what was expected) through
+`Test::More`, so `prove` counts it and `done_testing` sees it. A failing assertion also stops the test file, since the
+calls after it in the chain would test the wrong response. Outside a `Test::More` script (no `Test::Builder` loaded),
+assertions only die on failure.

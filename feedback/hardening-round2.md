@@ -3,12 +3,13 @@
 - **Date:** 2026-12-17
 - **Branch:** `hardening-round-2`, from v0.7.0 (`8b5c97d`)
 - **Starting point:** `feedback/hardening-baseline.md` (H-01 to H-35).
-- **Tests:** `t/22_hardening_round2.t` and `t/23_hardening_round2_server.t`. Every subtest fails on v0.7.0, except
+- **Tests:** `t/22_hardening_round2.t`, `t/23_hardening_round2_server.t` and, for the browser runtime,
+  `t/24_browser_runtime.t`. Every subtest fails on v0.7.0, except
   "sessions of an authenticate callback work as before", which checks that a fix doesn't go too far.
 
 ## Findings
 
-Test names are the subtests of `t/22` (`t/23` where it says so). The most serious findings are in bold.
+Test names are the subtests of `t/22` (`t/23` or `t/24` where it says so). The most serious findings are in bold.
 
 | Item | Finding | Fix | Test |
 |---|---|---|---|
@@ -37,7 +38,12 @@ Test names are the subtests of `t/22` (`t/23` where it says so). The most seriou
 | Proxies | No way to name a trusted proxy, so behind one all visitors shared a rate limit. Dev tools knew three proxy headers only. | `trusted_proxies`; fifteen headers. | "trusted_proxies...", "dev tools refuse requests..." |
 | H-40 Logs and errors | Error text could forge log lines and GitHub annotations. SQLite errors held the bound values. Job errors reached browsers in production. | Escaped; left out; "The job failed". | the three "H-40" subtests |
 | H-44 CSV | Exported cells could be formulas. | Leading `'`; plain numbers stay. | "exported cells are not formulas" |
-| H-48 Output | A `style` map value could add declarations (`red; position: fixed`). `</script x>` in a handler's text ended the inline script. `$h->{a}{b}` became broken JavaScript (left open in round 1). | Dropped; escaped; compiled. | the "H-48" subtests |
+| H-48 Output | A `style` map value could add declarations (`red; position: fixed`). `</script x>` in a handler's text ended the inline script. `$h->{a}{b}` became broken JavaScript (left open in round 1). | `;`, `{` and `}` are escaped, on the server and in the browser; escaped; compiled. | the "H-48" subtests, `t/24` "the browser writes attributes..." |
+| **Browser: planted markers** | Island markers (`data-pe-id`, `data-pe-e`, comments) in `html={…}` or `raw_html()` content, which sanitizers keep, were taken for the page's own: somebody's HTML could place any component of the page or take over a button's handler. | `html={…}` elements carry `data-pe-html` and the runtime ignores markers inside; `raw_html()` writes `data-pe-` so that it is no attribute. | `t/24` "island markers...", "nor those in raw_html()" |
+| **Browser: navigation** | SPA navigation swapped in, and ran the scripts of, a download (`Content-Disposition: attachment`), a sandboxed response and, when going back, another site's page reached by a redirect. Scripts that the new page's nonces block ran with this page's nonce. | Left to the browser; such scripts are skipped (`runtime/nav.js`). | `t/24` "navigation swaps in pages only...", "navigation never swaps in..." |
+| Browser: DOM clobbering | A form with a control named `closest` or `getAttribute` stopped every island of the page. An element with `id="__lynZ"` became the z-index store. A `lyn-slot` in content could be taken for the layout's. | The browser's own accessors; only a plain object; ignored. | `t/24` "forms whose controls...", "an element with id...", "a lyn-slot..." |
+| Browser: row handlers | `data-pe-re` inside `html={…}` content ran a row's handlers. Only with row templates, which this port's compiler doesn't write. | Ignored (`runtime/blocks.js`). | `t/24` "data-pe-re..." |
+| Browser: `Page->redirect` | In handlers and reactive markup it went to other sites, against the documentation. | Refused without `allow_external => 1`. | `t/24` "Page->redirect keeps..." |
 | H-43, H-50 Files | Cache and queue temporary files had guessable names and followed symlinks. `LocalDisk` wrote through a dangling symlink. `lynp new` overwrote files. | `O_EXCL` and random names; refused; kept. | "cache and queue files...", "nothing is written through a dangling symlink..." |
 | SMTP | A server that hung up counted as "delivered"; one that stalled blocked for good. | Errors and timeouts (`Mail.pm`). | "SMTP: a server that hangs up..." |
 | H-52 CI and package | Actions were pinned to tags, and checkout kept its token. `make manifest` would have listed `.env` and databases. | Commits, `persist-credentials: false`, `MANIFEST.SKIP`. | "actions are pinned..." |
@@ -71,14 +77,25 @@ Test names are the subtests of `t/22` (`t/23` where it says so). The most seriou
     `not_found` page or layout gives them the plain 404, `rate_limit` works on pages and layouts, and
     `admin(ability => ...)` also guards calls to the endpoint or server function outside the console.
 16. **`$req->path`** has no slash at its end any more (except `/`), also when the client sent one.
-17. **`style` maps** drop values with `;`, braces or comments. CSV text cells that look like formulas start with `'`.
+17. **`style` maps** write `;`, `{` and `}` in a value as `\;`, `\{` and `\}`, so a value can't hold several
+    declarations: use one key for each, or a string. CSV text cells that look like formulas start with `'`.
+18. **`html={…}` and `raw_html()` content** is HTML only: a component or handler of the page inside it (markup turned
+    into a string and put back) no longer works in the browser. Put markup in `{…}` as it is. Elements with `html` get a
+    `data-pe-html` attribute, and `data-pe-` in `raw_html()` text is written `data-pe&#45;`, which reads the same.
+19. **`Page->redirect` in the browser** refuses other sites unless `allow_external => 1` is given. `navigate()` still
+    goes to them.
+20. **SPA navigation**: downloads, responses with `Content-Security-Policy: sandbox` and redirects to other sites are
+    normal page loads. With nonces in a page's `Content-Security-Policy` header, its inline scripts need one.
 
 ## Left open
 
 - By agreement for all ports, guards check calls from outside: a guarded function that a page calls while it renders
   runs. The docs say so now.
-- The shared `runtime/lyn.js` still accepts such style values when the browser renders again. It is also behind the
-  Lyn PHP copy: no `URL_ATTRS`/`IMAGE_ATTRS` handling of `data:`. Both are changed in lyn-php first.
+- `raw_html()` can't be used in markup the browser renders again: the server's HTML stays and an error is logged. Use
+  `html={…}` there. A `q|…|` string with markup in it compiles to JavaScript that doesn't parse: use `'…'`.
+- The runtime keeps this port's URL rule (script schemes and `data:` other than images are refused) where Lyn PHP keeps
+  a list of allowed schemes. Server and browser agree here.
+- Hovering a link prefetches it, so a sign-out link must be a form or have `data-no-prefetch`.
 - Other guarded or server-only functions in reactive markup still compile to JavaScript that doesn't parse. Nothing
   leaks, but the component's buttons don't work.
 - The limit per account lets somebody block another person's console sign-in for 15 minutes at a time. With a shared
@@ -97,7 +114,8 @@ Test names are the subtests of `t/22` (`t/23` where it says so). The most seriou
 ## Verification
 
 - `prove -l t` with Perl 5.34.1. Perl 5.38 and 5.44 were not run here; CI runs them.
-- `node runtime/build.mjs`: only `perl.js` changed in `runtime/dist`.
+- `node runtime/build.mjs` was run; `runtime/dist` is its output. The browser tests run in Node with a small DOM
+  (`t/js`), not in a real browser.
 - `lynp check` on the four examples: no errors.
 - Not tested: a real Redis, Mojolicious, Dancer2, Plack and SMTP servers (simulated ones only), and the changed workflow
   on GitHub.

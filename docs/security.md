@@ -27,7 +27,7 @@ Lyn Perl is secure by default in production. This page lists what the framework 
 | **Output encoding** | Text and attributes are HTML-escaped. `href`/`src`/`action`/`srcset`/… values with `javascript:`, `vbscript:` or non-image `data:` schemes render as `about:blank#blocked`, both in SSR and in the browser, and `navigate()` refuses them. `on*` and `srcdoc` attributes are never bound from data. Island state JSON escapes `<`, `>`, `&` and U+2028/9. |
 | **Browser runtime** | Computed keys in compiled code and runtime state writes treat `__proto__`, `constructor` and `prototype` as plain keys, so data can't pollute `Object.prototype`. |
 | **Headers** | Response header values have CR/LF removed, and invalid header names are dropped. Defaults: `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Opener-Policy: same-origin` (each overridable by setting it yourself; turn all off with `security_headers => 0`). HSTS only with `hsts` on HTTPS. |
-| **Redirects** | `Page->redirect` and `Lyn::Http::Response->redirect` refuse other origins (`https://…`, `//host`, `/\host`) unless you pass `allow_external => 1`. The `next=` of the login redirect is never protocol-relative. |
+| **Redirects** | `Page->redirect` and `Lyn::Http::Response->redirect` refuse other origins (`https://…`, `//host`, `/\host`) unless you pass `allow_external => 1`, on the server and in the browser. The `next=` of the login redirect is never protocol-relative. |
 | **Request limits** | Bodies above `max_body_size` (default 10 MiB) get 413 without being read. Request JSON is limited to 64 levels of nesting, and forms to 1000 fields or parts. Live polls accept at most `max_live_channels` (32) channels. |
 | **Built-in server** | `lynp serve` is for development. It refuses ambiguous requests (bare CR or LF, folded headers, repeated `Host` or `Content-Length`, `Transfer-Encoding`), drops header names with `_`, keeps at most 100 connections and gives each request 30 seconds to arrive. |
 | **Sessions** | Tokens carry a purpose, an id and an expiry. `Lyn::Auth->revoke_session` / `revoke_user_sessions` revoke them server-side; the admin console revokes its cookie at logout. Development uses a random per-project secret, never a constant. |
@@ -69,7 +69,9 @@ Lyn Perl is secure by default in production. This page lists what the framework 
 
 ## Your responsibilities
 
-- `html={…}` and `raw_html()` render **trusted** HTML. Never pass user input to them.
+- `html={…}` and `raw_html()` render **trusted** HTML. Never pass user input to them, or only after a sanitizer. What
+  they show stays plain HTML: the browser runtime ignores island markers in it, so it can't place components or
+  take over the page's handlers.
 - Only pass `allow_external => 1` to a redirect for URLs you built yourself, never for a user-supplied return URL.
 - Call `Lyn::Auth->revoke_session` in your logout handler, and `revoke_user_sessions` after a password or role change.
 - Serve user uploads from a separate domain or bucket (or with `Content-Disposition: attachment`) when they may contain HTML or SVG.

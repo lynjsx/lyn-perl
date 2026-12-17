@@ -12,7 +12,7 @@ sub Badge($label = 'Perl', $tone = 'info') {
 }
 ```
 
-HTML entities in static text (like `&amp;`, `&rarr;`, `&times;`) are preserved cleanly without double-escaping, while dynamic `{...}` expressions are always HTML-escaped unless wrapped in `raw_html($trusted)`.
+HTML entities in static text (like `&amp;`, `&rarr;`, `&times;`) are preserved cleanly without double-escaping, while dynamic `{...}` expressions are always HTML-escaped unless wrapped in `raw_html($trusted)`. `<div html={$trusted}></div>` shows trusted HTML as an element's content, also when the browser renders it again. Components and handlers don't work inside either.
 
 ## Reactive State & Derived Values
 

@@ -40,6 +40,7 @@ code through Perl and, compiled, through the browser runtime in Node, and compar
 - **`sort` without a block sorts by string** (code point order, as Perl's `sort`), and `sort { ... }` takes Perl's
   comparator (`<=>`, `cmp`, `or` between them).
 - **`style={{ fontSize => '12px' }}`** renders as the server does: keys sorted, in kebab-case, `font-size: 12px`.
+  Each key sets one property: a `;`, `{` or `}` in a value is escaped, so a value from data can't add others.
 
 ### Hash order
 

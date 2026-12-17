@@ -473,6 +473,67 @@ LYNP
 LYNP
 }
 
+# The same flags, tested another way than `if ($show)`
+for my $flag (
+    ['my $show = $n > 0; $show = 0 unless $admin;', '$show == 1', '$show != 0', '1 == $show', '0 != $show', '!($show == 0)', '$show > 0', '$show && $show == 1',
+        '($show // 0) == 1', 'length $show && $show'],
+    ['my $show = 0; if ($admin) { $show = $n > 0; }', '$show == 1', '$show != 0'],
+    ['my $show; if ($admin) { $show = $n if $n; }', 'defined $show', 'defined($show)', '!(!defined $show)', 'not !defined($show)', '$show // 0'],
+    ['my $show = $admin && $n > 0;', '$show == 1', '$show != 0', '($n && $admin) == 1'],
+    ['my $show = !(!$admin || !$n);', '$show == 1', '$show != 0'],
+    ['my $show = $admin ? $n : 0;', '$show == 1', '0 != $show'],
+    ['my $show = $n && T::admin();', '$show == 1', '$show != 0'],
+    ['my $hide = !$n; $hide = 1 if !$admin;', '$hide == 0', '$hide != 1', '!$hide'],
+    [q{my $mode = 'guest'; if ($admin) { $mode = $n ? 'admin' : 'idle'; }}, q{$mode eq 'admin'}, q{'admin' eq $mode}, q{$mode ne 'guest' && $mode ne "idle"}],
+) {
+    my ($my, @tests) = @$flag;
+    for my $test (@tests) {
+        # (the browser can't call T::admin() in markup)
+        my $in_markup = $my =~ /T::/ ? '$n' : "($test) ? \$secret : ''";
+        guarded "flag: $my if ($test)", <<"LYNP";
+    my \$secret = T::secret();
+    $my
+    my (\$label, \$other) = ('-', '-');
+    if ($test) { \$label = "<\$secret>"; }
+    unless ($test) { \$other = 'none'; } else { \$other = \$secret; }
+    return <main><button id="b" onClick={sub { \$n = \$n ? 0 : 1; }}>{\$label}{\$other}{$in_markup}</button></main>;
+LYNP
+    }
+}
+
+# What a guest is let past on one test of state, another test of the same state tells
+for my $tests (
+    ['$n', '$n == 1'], ['$n', '$n > 0'], ['$n', 'defined $n && $n != 0'], ['$n != 0', '0 != $n'], ['$n != 0', '$n == 1'],
+    ['$n == 1', '1 == $n'], ['!($n == 0)', '0 != $n'], ['0 < $n', '$n > 0'], [q{$n ne '0'}, q{!($n eq "0")}], [q{$n eq '1'}, q{$n eq '1' && $n}],
+) {
+    my ($first, $then) = @$tests;
+    guarded "told: return unless admin if ($first), then if ($then)", <<"LYNP";
+    my \$secret = T::secret();
+    my \$label = '-';
+    if (!\$admin && ($first)) { return <main><button id="b" onClick={sub { \$n = 0; }}>no</button></main>; }
+    if ($then) { \$label = \$secret; }
+    return <main><button id="b" onClick={sub { \$n = \$n ? 0 : 1; }}>{\$label}</button></main>;
+LYNP
+}
+
+{
+    local $SIG{__WARN__} = sub { };    # (undef and 'x' as numbers)
+    same_as_server 'flags tested in every way give the browser what they need', <<'LYNP';
+    my $admin = T::admin();
+    my $flag = $n > 1; $flag = 'x' if $n == 3 && !$admin;
+    my $maybe; $maybe = $n - 1 if $n;
+    my $both = $n && $maybe;
+    my @is = (
+        $flag == 1 ? 1 : 0, $flag == 0 ? 1 : 0, $flag eq '' ? 1 : 0, $flag eq 'x' ? 1 : 0,
+        defined $maybe ? 1 : 0, !defined($maybe) ? 1 : 0, ($maybe // 5) == 5 ? 1 : 0, 0 != ($maybe // 0) ? 1 : 0,
+        $both == 0 ? 1 : 0, $both > 1 ? 1 : 0, ($n || $maybe) == 2 ? 1 : 0, length $both ? 1 : 0,
+    );
+    my $text = 'a';
+    if ($flag != 0) { $text = 'b'; } elsif ($flag eq '0') { $text = 'c'; } elsif (defined $maybe) { $text = 'd'; }
+    return <p title={$text}>{join(',', @is)}</p>;
+LYNP
+}
+
 guarded 'held: in ?: in the markup', <<"LYNP";
     my \$secret = T::secret();
     my \$show = \$n && \$admin;
@@ -490,6 +551,17 @@ sub Index() {
 }
 LYNP
     for (0, 1) { local ($N, @CALLED) = ($_); body($app); is("@CALLED", 'ask', "n=$_"); }
+
+    $app = may_compile({ index => <<'LYNP' }) or return;
+sub Index() {
+    my $n = state(T::n());
+    my $show = T::secret('ask') && $n;
+    if ($show == 1) { return <main><b onClick={sub { $n = 0; }}>yes</b></main>; }
+    if (defined $show && $show != 0) { return <main><b onClick={sub { $n = 0; }}>more</b></main>; }
+    return <main><p onClick={sub { $n = 1; }}>no</p></main>;
+}
+LYNP
+    for (0, 1) { local ($N, @CALLED) = ($_); body($app); is("@CALLED", 'ask', "n=$_, with other tests"); }
 };
 
 guarded 'or: the else side', <<"LYNP";

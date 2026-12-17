@@ -34,7 +34,8 @@ use Lyn::Errors;
 #   code  reads state: the browser decides it
 #   and, or, not   of those, so that `$is_admin && $open` is the server's decision and the browser's
 #   const is true or false whatever happens (is)
-# A condition held in a variable (`my $show = $is_admin && $open;`) is the condition it was given.
+# A condition held in a variable (`my $show = $is_admin && $open;`) is the condition it was given, also when it is
+# tested with `$show == 1`, `defined $show` and the like: see _tested.
 
 my $A = 'Lyn::Compiler::Analyzer';
 
@@ -230,6 +231,7 @@ sub _logic ($code) {
     return $split->('&&', 'and') if $has{'&&'};
     if ($code =~ /\A\s*!\s*(.*)\z/s) {
         my $rest = _trim($1);
+        return ('not', $rest) if $rest !~ /\A!/ && _test_of($rest) && $rest =~ /\A(?:defined|length)\b/;
         my $inner = $rest =~ s/\A[!\s]+//r;    # (!!$x)
         return ('not', $rest) if $inner =~ /\A\$\w+\z/ || ($inner =~ /\A\(/ && _match($inner, 0) == length($inner));
     }
@@ -707,45 +709,189 @@ sub cond ($self, $code, $ctx, %o) {
     $r |= 1 if $self->_events($code);
     $r &= 1 if $o{static};
     my $c = { code => $code, ctx => $ctx, line => $o{line}, react => $r };
-    return { %$c, t => 'k', id => $self->_id, skipped => $o{skipped}, inline => $o{inline} } unless $r;
-    return { %$c, t => 'code' } if $code =~ /__lyn_jsx__/;
+    if (!$r) {
+        my $k = { %$c, t => 'k', id => $self->_id, skipped => $o{skipped}, inline => $o{inline} };
+        return $k unless defined $o{from} && !$o{inline};
+        # (a part of a variable's value: the same answer wherever the variable is tested)
+        my $known = $self->{parts}{ $o{from} }{$code};
+        return $known if $known;
+        @$k{qw(raw test)} = $o{test} ? ($o{raw}, $o{test}) : ($code);
+        push @{ $self->{noted}{ $o{from} } }, $k;
+        return $self->{parts}{ $o{from} }{$code} = $k;
+    }
+    return { %$c, t => 'code' } if $code =~ /__lyn_jsx__/ || $o{test};
     my $bare = _strip($code);
     if ($bare =~ /\A\$\w+\z/ && (my $held = $self->_held(value_of($ctx, $bare), %o))) {
-        return { %$held, held => $bare };    # (held: the condition as it is written)
+        return { %$held, held => $bare, react => $r };    # (held: the condition as it is written)
     }
     if (my ($if, $x, $y) = _ternary($bare)) {
-        return { %$c, %{ _choose(map { $self->cond($_, $ctx, %o, skipped => 1) } $if, $x, $y) }, held => $code };
+        return { %$c, %{ _choose(map { $self->cond($_, $ctx, %o, skipped => 1) } $if, $x, $y) }, held => $code, react => $r };
+    }
+    if (my ($x, $y) = _or_else($bare)) {
+        my $x_is = $self->_tested({ fn => 'defined' }, $x, $ctx, %o, skipped => 1);
+        return { %$c, %{ _choose($x_is, map { $self->cond($_, $ctx, %o, skipped => 1) } $x, $y) }, held => $code, react => $r } if $x_is;
+    }
+    if (my $t = _test_of($bare)) {
+        my $is = $self->_tested($t, $t->{of}, $ctx, %o, skipped => 1);
+        return { %$is, held => $bare, react => $r } if $is;
+        return { %$c, t => 'code' };
     }
     my ($op, @parts) = _logic($bare);
     return { %$c, t => 'code' } unless $op;
     return { %$c, t => $op, list => [ map { $self->cond($_, $ctx, %o, skipped => 1) } @parts ] };
 }
 
-# Whether a value is true, as a condition (undef: not known here, the browser computes it)
+# Whether a value is true, or what a test ($o{of_value}, see _tested) says of it, as a condition. undef: the browser
+# computes it from the whole value.
 sub _held ($self, $v, %o) {
-    return undef unless $v && ($v->{kind} // '') eq 'scalar' && !$v->{jsx};
+    my $t = delete $o{of_value};
+    return undef unless $v && ($v->{kind} // '') eq 'scalar';
     $self->_err('too many branches to follow: compute this in fewer steps, or split the component', $o{line}) if ++$self->{held} > 20_000;
-    return $self->_choose_value($v, %o) if $v->{k} eq 'tree';
+    if ($v->{k} eq 'tree') {
+        my ($x, $y) = map { $self->_held($_, %o, of_value => $t) } $v->{then}, $v->{else};
+        return _choose($v->{c}, $x, $y);
+    }
+    if ($v->{k} eq 'plain') {
+        # (the value itself, as the server has it)
+        return undef unless defined $v->{id};
+        my $ctx = { scope => { $v->{sname} => 1 }, store => { 1 => $v } };
+        return $self->cond($t ? _test_code($t, $v->{sname}) : $v->{sname}, $ctx, line => $o{line}, inline => $o{inline}, skipped => 1);
+    }
     return undef unless $v->{k} eq 'leaf';
-    return { t => 'const', is => 0 } if $v->{code} =~ /\A\s*(?:0|''|""|undef|)\s*\z/;
-    return { t => 'const', is => 1 } if $v->{code} =~ /\A\s*(?:[1-9]\d*|'[^'\\]{2,}')\s*\z/;
-    return $v->{is}{ $o{inline} ? 1 : 0 } //= $self->cond($v->{code}, $v->{ctx}, line => $v->{line}, inline => $o{inline}, skipped => 1);
+    my %here = (line => $v->{line} // $o{line}, inline => $o{inline}, static => $o{static}, skipped => 1, from => _uid($v));
+    return $self->_tested($t, $v->{code}, $v->{ctx}, %here) if $t;
+    if (my $lit = _literal($v->{code})) { return _const($lit->[0] ? 1 : 0); }
+    return _const(1) if $v->{code} =~ /\A\s*__lyn_jsx__\(\d+\)\s*\z/;
+    return $v->{is}{ join ',', map { $_ ? 1 : 0 } @o{qw(inline static)} } //= $self->cond($v->{code}, $v->{ctx}, %here);
 }
 
-sub _choose_value ($self, $v, %o) {
-    my ($x, $y) = map {
-        $_->{k} eq 'plain' ? do {
-            # (the value itself, as the server has it)
-            my $ctx = { scope => { $_->{sname} // '' => 1 }, store => { 1 => $_ } };
-            defined $_->{id} ? $self->cond($_->{sname}, $ctx, line => $v->{c}{line}, inline => $o{inline}, skipped => 1) : undef;
-        } : $self->_held($_, %o)
-    } $v->{then}, $v->{else};
-    return undef unless $x && $y;
-    return _choose($v->{c}, $x, $y);
+# A value written in the code: [value], or undef
+sub _literal ($code) {
+    $code = _strip($code);
+    return [undef] if $code =~ /\A(?:undef(?:\s*\(\s*\))?|)\z/;
+    return [ $code + 0 ] if $code =~ /\A-?(?:0|[1-9]\d{0,14})(?:\.\d+)?\z/;
+    return [$1] if $code =~ /\A'([^'\\]*)'\z/ || $code =~ /\A"([^"\\\$\@]*)"\z/;
+    return undef;
 }
 
-# `c ? x : y` of conditions
+sub _const ($is) { return { t => 'const', is => $is, react => 0 } }
+
+# The tests that are followed into a value: `X == 1`, `'admin' eq X`, `defined X`, `length X`, for a variable or
+# something in parentheses: { op, lit, left } or { fn }, with what is tested (of)
+my %TESTS = do { no warnings; (
+    '==' => sub { $_[0] == $_[1] }, '!=' => sub { $_[0] != $_[1] }, '<'  => sub { $_[0] < $_[1] },
+    '>'  => sub { $_[0] > $_[1] },  '<=' => sub { $_[0] <= $_[1] }, '>=' => sub { $_[0] >= $_[1] },
+    'eq' => sub { $_[0] eq $_[1] }, 'ne' => sub { $_[0] ne $_[1] }, 'lt' => sub { $_[0] lt $_[1] },
+    'gt' => sub { $_[0] gt $_[1] }, 'le' => sub { $_[0] le $_[1] }, 'ge' => sub { $_[0] ge $_[1] },
+) };
+my $TEST_OP = qr/==|!=|<=(?!>)|>=|<|>|\b(?:eq|ne|lt|gt|le|ge)\b/;
+my $LITERAL = qr/-?\d+(?:\.\d+)?|'[^'\\]*'|"[^"\\\$\@]*"/;
+
+sub _test_of ($code) {
+    $code = _strip($code);
+    my $whole = sub ($x) { $x =~ /\A\$\w+\z/ || ($x =~ /\A\(/ && _match($x, 0) == length($x)) };
+    if ($code =~ /\A(defined|length)\b\s*(.+)\z/s) {
+        my ($fn, $of) = ($1, $2);
+        return $whole->($of) ? { fn => $fn, of => $of } : undef;
+    }
+    if ($code =~ /\A(.+?)\s*($TEST_OP)\s*($LITERAL)\z/s) {
+        my ($of, $op, $lit) = ($1, $2, _literal($3));
+        return { op => $op, lit => $lit, text => $3, of => $of } if $lit && $whole->($of);
+    }
+    if ($code =~ /\A($LITERAL)\s*($TEST_OP)\s*(.+)\z/s) {
+        my ($text, $op, $of) = ($1, $2, $3);
+        my $lit = _literal($text);
+        return { op => $op, lit => $lit, text => $text, left => 1, of => $of } if $lit && $whole->($of);
+    }
+    return undef;
+}
+
+# The test of $x, as Perl code
+sub _test_code ($t, $x) {
+    return "$t->{fn}($x)" if $t->{fn};
+    return $t->{left} ? "$t->{text} $t->{op} $x" : "$x $t->{op} $t->{text}";
+}
+
+# What the test says of a value known now
+sub _test_value ($t, $value) {
+    no warnings;
+    return defined($value) ? 1 : 0 if ($t->{fn} // '') eq 'defined';
+    return length($value)  ? 1 : 0 if $t->{fn};
+    return $TESTS{ $t->{op} }->($t->{left} ? ($t->{lit}[0], $value) : ($value, $t->{lit}[0])) ? 1 : 0;
+}
+
+# A test of what $code gives, as a condition: taken into the branches of the value, so that the server's part of it
+# stays the server's. In `my $show = $n > 0; $show = 0 unless $is_admin;`, `$show == 1` is `$is_admin && $n > 0`.
+sub _tested ($self, $t, $code, $ctx, %o) {
+    $code = _strip($code);
+    my $next = sub ($x, $in = $t) { $self->_tested($in, $x, $ctx, %o) };
+    if (my $lit = _literal($code)) { return _const(_test_value($t, $lit->[0])); }
+    if ($code =~ /\A\$\w+\z/ && (my $v = value_of($ctx, $code))) {
+        my $is = $v->{react} ? $self->_held($v, %o, of_value => $t) : undef;
+        return $is if $is;
+        return undef if $v->{k} =~ /\A(?:bad|late)\z/;
+    }
+    if ($code =~ /__lyn_jsx__/) {
+        return _const(1) if $t->{fn} && $code =~ /\A__lyn_jsx__\(\d+\)\z/;
+    } elsif ($self->react($code, $ctx)) {
+        if (my ($if, $x, $y) = _ternary($code)) { return _choose($self->cond($if, $ctx, %o), $next->($x), $next->($y)); }
+        if (my ($x, $y) = _or_else($code)) {
+            return _choose($next->($x, { fn => 'defined' }), $next->($x), $next->($y));
+        }
+        my ($op, @parts) = _logic($code);
+        if ($op && $op ne 'not') {
+            my $is = $next->(pop @parts) // return undef;
+            for my $part (reverse @parts) {
+                my $c = $self->cond($part, $ctx, %o);
+                # (`A && B` is A when A is false, and what the test says of any false value is often the same)
+                my %says = map { _test_value($t, $_) => 1 } undef, '', 0, '0';
+                my $part_is = $op eq 'and' && keys(%says) == 1 ? _const((keys %says)[0]) : $next->($part) // return undef;
+                $is = ($op eq 'and' ? _choose($c, $is, $part_is) : _choose($c, $part_is, $is)) // return undef;
+            }
+            return $is;
+        }
+        # (a comparison and a `!` give 1 or '')
+        return _choose($self->cond($code, $ctx, %o), _const(_test_value($t, 1)), _const(_test_value($t, ''))) if $op || _compares($code);
+    }
+    return $self->cond(_test_code($t, "($code)"), $ctx, %o, raw => $code, test => $t);
+}
+
+# Whether code is a comparison (or `!...`, `defined ...`), which gives 1 or ''
+sub _compares ($code) {
+    return 1 if $code =~ /\A(?:!(?![=~])|defined\b|exists\b)/;
+    return 0 if grep { $_->[2] =~ /\A(?:[?:,]|=>|assign|and|or|xor|not|\&\&|\|\||\/\/|\.\.\.?)\z/ } _tokens($code);
+    my $len = length $code;
+    for (my $i = 0; $i < $len;) {
+        if (defined(my $e = _skip($code, $i))) { $i = $e > $i ? $e : $i + 1; next; }
+        if (substr($code, $i, 1) =~ /[\(\[\{]/) {
+            my $e = _match($code, $i);
+            $i = $e > 0 ? $e : $len;
+            next;
+        }
+        pos($code) = $i;
+        if ($code =~ /\G(?:[\$\@%]+\w+|->\s*\w*|<=>|<<|>>|cmp\b|=~|!~)/gc) { $i = pos($code); next; }
+        return 1 if $code =~ /\G(?:==|!=|<=|>=|<|>)/gc;
+        if ($code =~ /\G(\w+)/gc) {
+            return 1 if $1 =~ /\A(?:eq|ne|lt|gt|le|ge)\z/;
+            $i = pos($code);
+            next;
+        }
+        $i++;
+    }
+    return 0;
+}
+
+# `A // B`: the two, or an empty list
+sub _or_else ($code) {
+    return () if index($code, '//') < 0;
+    my @t = grep { $_->[2] =~ /\A(?:[?:,]|=>|assign|and|or|xor|not|\&\&|\|\||\/\/|\.\.\.?)\z/ } _tokens($code);
+    return () if !@t || grep { $_->[2] ne '//' } @t;
+    return (substr($code, 0, $t[0][0]), substr($code, $t[0][0] + 2));
+}
+
+# `c ? x : y` of conditions (undef when one of them is)
 sub _choose ($c, $x, $y) {
+    return undef unless $c && $x && $y;
     my $not = { t => 'not', list => [$c], react => $c->{react}, code => "!($c->{code})", ctx => $c->{ctx}, line => $c->{line} };
     return _both('or', _both('and', $c, $x), _both('and', $not, $y));
 }
@@ -760,18 +906,16 @@ sub _both ($op, $x, $y) {
     return { t => $op, list => [ $x, $y ], react => ($x->{react} // 0) | ($y->{react} // 0), line => $x->{line}, code => "($x->{code}) $op ($y->{code})", ctx => $x->{ctx} };
 }
 
-# The parts of a held condition the server decides by calling something, in the order they are written: it notes their
-# answers where it computes the variable, so that it doesn't call anything twice
+# The parts of a variable's value the server decides by calling something: it notes their answers where it computes the
+# variable, so that it doesn't call anything twice. [code, conditions...] each.
 sub noted ($self, $v) {
-    return () unless $v && $v->{k} eq 'leaf' && $v->{is}{0};
-    my $walk;
-    $walk = sub ($c) {
-        return () if $c->{held} && $c != $v->{is}{0};
-        return map { $walk->($_) } @{ $c->{list} } if $c->{list};
-        return $c->{t} eq 'k' && $c->{code} =~ /\w\s*\(|->|::/ ? $c : ();
-    };
-    my @out = $walk->($v->{is}{0});
-    undef $walk;
+    return () unless $v && $v->{k} eq 'leaf' && defined $v->{uid};
+    my (@out, %at);
+    for my $c (grep { $_->{raw} =~ /\w\s*\(|->|::/ } @{ $self->{noted}{ $v->{uid} } // [] }) {
+        my $raw = _trim($c->{raw});
+        push @out, $at{$raw} = [$raw] unless $at{$raw};
+        push @{ $at{$raw} }, $c;
+    }
     return @out;
 }
 
@@ -1124,7 +1268,8 @@ sub _effect_value ($self, $r, $e, $rest) {
 # only the branches it rules out need is not in the pairs, so it is not in the page.
 #
 # $here: the return being rendered ({ ctx, path, group }), and what is taken to be so where the pairs are for ($here->{so}:
-# in what `if ($open)` shows, another `if ($open)` is true). $seen: what is already in the pairs at this level.
+# in what `if ($open)` shows, another `if ($open)` is true and `if ($open eq '')` is not: see _known). $seen: what is already
+# in the pairs at this level.
 # ---------------------------------------------------------------------------------------------------------------
 
 # Where a handler runs: its names as where it was written (and what was declared after it), their values as they are now
@@ -1193,9 +1338,72 @@ sub _pairs (@list) {
     return join(', ', grep { !$seen{$_}++ } @list);
 }
 
-# Equal for two conditions that are the same code on the same values
-sub _same ($c) {
-    return $c->{same} //= join("\0", _trim($c->{code}), map { my $v = value_of($c->{ctx}, $_); $v ? _uid($v) : $_ } _names($c->{code}));
+# What a condition asks, so that two that ask the same are known to agree: { key, flip, x, t }. x: the value it is about,
+# the code with the variables it reads; t: the test of it (none: whether it is true). `1 != $n` is `$n == 1`, flipped.
+sub _fact ($self, $c) {
+    return $c->{fact} if $c->{fact};
+    my $code = _strip($c->{code});
+    my ($t, $flip) = (_test_of($code), 0);
+    if ($t) {
+        $code = _strip($t->{of});
+        if (my $op = $t->{op}) {
+            $op = { '<' => '>', '>' => '<', '<=' => '>=', '>=' => '<=', lt => 'gt', gt => 'lt', le => 'ge', ge => 'le' }->{$op} // $op if $t->{left};
+            ($op, $flip) = ($op eq '!=' ? '==' : 'eq', 1) if $op eq '!=' || $op eq 'ne';
+            no warnings 'numeric';
+            $t = { op => $op, lit => [ $op =~ /\w/ ? "$t->{lit}[0]" : $t->{lit}[0] + 0 ] };
+        }
+    }
+    my $x = join("\0", $code, map { my $v = value_of($c->{ctx}, $_); $v ? _uid($v) : $_ } _names($code));
+    my $key = join("\0", $x, $t ? ($t->{fn} // ($t->{op}, $t->{lit}[0])) : ());
+    return $c->{fact} = $self->{facts}{$key} = { key => $key, x => $x, t => $t, flip => $flip } unless $self->{facts}{$key};
+    return $c->{fact} = { %{ $self->{facts}{$key} }, flip => $flip };
+}
+
+# The answer to a condition where others are taken to be so, if they tell: 1, 0 or undef
+sub _known ($self, $c, $here) {
+    my $so = $here->{so} // return undef;
+    my $fact = $self->_fact($c);
+    my $is = $so->{ $fact->{key} } // $self->_implied($fact, $so) // return undef;
+    return $is ^ $fact->{flip};
+}
+
+# ... and those with this one
+sub _assume ($self, $c, $here, $is) {
+    my $fact = $self->_fact($c);
+    return { %{ $here->{so} // {} }, $fact->{key} => $is ^ $fact->{flip} };
+}
+
+# What is known of a value (it is false, or equal to a literal) can answer another question about it
+sub _implied ($self, $fact, $so) {
+    my ($t, $none, $string, $number, $true) = $fact->{t};
+    my $false_says = sub ($test) { my %says = map { _test_value($test, $_) => 1 } undef, '', 0, '0'; keys(%says) == 1 ? (keys %says)[0] : undef };
+    for my $key (keys %$so) {
+        my $of = $self->{facts}{$key};
+        next unless $of && $of->{x} eq $fact->{x};
+        my $is = $so->{$key};
+        if (!$of->{t}) { $true = $is; next; }
+        my $op = $of->{t}{op} // '';
+        $none = 1 if !$is && ($of->{t}{fn} // '') eq 'defined';
+        $string = $of->{t}{lit}[0] if $is && $op eq 'eq';
+        $number = $of->{t}{lit}[0] if $is && $op eq '==';
+        my $says = $false_says->($of->{t});
+        $true //= 1 if defined $says && $says != $is;
+    }
+    my $fn = $t ? $t->{fn} // '' : '';
+    return $t ? _test_value($t, undef) : 0 if $none;
+    if (defined $string && $string !~ /\A\s*[-+]?(?:nan|inf)/i) {
+        return $string ? 1 : 0 if !$t;
+        return _test_value($t, $string) if length $string || $fn ne 'defined';
+    }
+    if (defined $number) {
+        return _test_value($t, $number) if $t && !$fn && $t->{op} !~ /\w/;
+        return 1 if $number != 0 && (!$t || $fn);
+    }
+    return undef unless defined $true;
+    return $true unless $t;
+    return $false_says->($t) unless $true;
+    return 1 if $fn;
+    return $t->{op} eq 'eq' && $t->{lit}[0] =~ /\A0?\z/ ? 0 : undef;
 }
 
 sub _uid ($v) { state $last = 0; return $v->{uid} //= ++$last }
@@ -1217,13 +1425,13 @@ sub _cond_pairs ($self, $c, $then, $else, $here, $seen) {
             return ("'p.__if$c->{id}' => $known", ($known ? $then : $else)->($seen, $here));
         }
         # (the same condition inside what it decides has the same answer; one that calls something may not)
-        my $is = $c->{code} =~ /\w\s*\(|->|::/ ? undef : _same($c);
-        if (defined $is && defined(my $known = $here->{so}{$is})) {
+        my $same = $c->{code} !~ /\w\s*\(|->|::/;
+        if ($same && defined(my $known = $self->_known($c, $here))) {
             return ($c->{inline} ? $self->code_pairs($c->{code}, $c->{ctx}, $here, $seen) : "'p.__if$c->{id}' => $known", ($known ? $then : $else)->($seen, $here));
         }
         my ($x, $y) = map {
             _pairs(($_ ? $then : $else)->({ %$seen }, { %$here, path => { %{ $here->{path} }, $c->{id} => $_ },
-                so => { %{ $here->{so} // {} }, defined $is ? ($is => $_) : () } }))
+                so => $same ? $self->_assume($c, $here, $_) : $here->{so} }))
         } 1, 0;
         my @read = $c->{inline} ? $self->code_pairs($c->{code}, $c->{ctx}, $here, $seen) : ();
         my $ask = !$c->{inline} || length($x) || length($y) ? $self->_answer($c, $here) : '';
@@ -1233,11 +1441,10 @@ sub _cond_pairs ($self, $c, $then, $else, $here, $seen) {
         return (@read, "($ask ? ($x) : ($y))");
     }
     if ($c->{t} eq 'code') {
-        my $is = _same($c);
-        my $known = $here->{so}{$is};
+        my $known = $self->_known($c, $here);
         return ($known ? $then : $else)->($seen, $here) if defined $known;
         return ($self->code_pairs($c->{code}, $c->{ctx}, $here, $seen),
-            map { ($_ ? $then : $else)->($seen, { %$here, so => { %{ $here->{so} // {} }, $is => $_ } }) } 1, 0);
+            map { ($_ ? $then : $else)->($seen, { %$here, so => $self->_assume($c, $here, $_) }) } 1, 0);
     }
     return $self->_cond_pairs($c->{list}[0], $else, $then, $here, $seen) if $c->{t} eq 'not';
     # and, or: the server's own decisions first, whatever the order they are written in
@@ -1258,6 +1465,7 @@ sub code_pairs ($self, $code, $ctx, $here, $seen, $closed = 0) {
         my $sub = sub ($x) { sub ($s, $h) { $self->code_pairs($x, $ctx, $h, $s) } };
         my $none = sub ($s, $h) { () };
         if (my ($c, $x, $y) = _ternary($code)) {
+            $self->code_pairs($c, $ctx, $here, $seen, 1) if $self->{all};    # (also what doesn't matter in it)
             return $self->_cond_pairs($self->cond($c, $ctx, inline => 1), $sub->($x), $sub->($y), $here, $seen);
         }
         # (the first that decides is the value, so those before it are read too)

@@ -206,7 +206,7 @@ sub _emit_component ($self, $comp) {
     my $head = join("\n", @header, $self->_finish_sub($name, \@state_names, $self->_sets_title($plan)));
     for ($head, $body) {
         s/__LYN_IF_(\d+)__(.*?)__LYN_IF_END_\1__/$plan->{tests}{$1}{used} ? "(\$__lyn_c[$1] = ($2) ? 1 : 0)" : $2/gse;
-        s/__LYN_NOTE_(\d+)__(.*?)__LYN_NOTE_END_\1__/$plan->{tests}{$1}{used} ? "do { my \$__is = ($2); \$__lyn_c[$1] = \$__is ? 1 : 0; \$__is }" : $2/gse;
+        s/__LYN_NOTE_(\d+)__(.*?)__LYN_NOTE_END__/$self->_note_answers($plan->{notes}[$1], $2)/gse;
         s/^[ ]*__LYN_KEEP_(\d+)__\n?/$self->_keep($plan->{kept}{$1})/gme;
         s/__LYN_KEEP_IN_(\d+)__/$flow->{kept}{$1} ? "\$__lyn_v{$1} = (" : '('/ge;
     }
@@ -257,6 +257,15 @@ sub _finish_sub ($self, $name, $state_names, $title) {
 
 # Whether state decides the page's title here
 sub _sets_title ($self, $plan) { return grep({ $_->{kind} eq 'title' } @{ $plan->{page_bindings} }) ? 1 : 0 }
+
+# Perl for a value some conditions test, which also notes their answers
+sub _note_answers ($self, $conds, $code) {
+    my @used = grep { $_->{used} } @$conds or return $code;
+    my $set = join(' ', map {
+        "\$__lyn_c[$_->{id}] = (" . ($_->{test} ? Lyn::Compiler::Flow::_test_code($_->{test}, '$__is') : '$__is') . ') ? 1 : 0;'
+    } @used);
+    return "do { my \$__is = ($code); $set \$__is }";
+}
 
 # Places where the server can keep a variable's value for the browser, filled in when something needs it
 sub _keep_lines ($self, $values, $plan) {
@@ -499,16 +508,17 @@ sub _emit_statement ($self, $n, $plan) {
         substr($code, $at, length $n->{expr}) = "__LYN_KEEP_IN_$v->{id}__$n->{expr})" if $at >= 0;
     }
     if ($plan->{is_interactive} && (my @noted = $self->{flow}->noted($n->{gives}))) {
-        my $at = rindex($code, $n->{gives}{code});
-        for my $c ($at < 0 ? () : @noted) {
-            my $part = Lyn::Compiler::Flow::_trim($c->{code});
-            my $i = index($code, $part, $at);
-            last if $i < 0;
-            $plan->{tests}{ $c->{id} } = $c;
-            my $new = "__LYN_NOTE_$c->{id}__${part}__LYN_NOTE_END_$c->{id}__";
-            substr($code, $i, length $part) = $new;
-            $at = $i + length $new;
+        my $from = rindex($code, $n->{gives}{code});
+        for my $part ($from < 0 ? () : sort { length($b->[0]) <=> length($a->[0]) } @noted) {
+            my ($raw, @conds) = @$part;
+            my $i = index($code, $raw, $from);
+            next if $i < 0 || substr($code, $i) =~ /\A[^\x{1}]*\x{2}/;    # (inside one that is noted)
+            $plan->{notes}[ my $k = @{ $plan->{notes} // [] } ] = \@conds;
+            $plan->{tests}{ $_->{id} } = $_ for @conds;
+            substr($code, $i, length $raw) = "\x{1}${k}:$raw\x{2}";
         }
+        $code =~ s/\x{1}(\d+):/__LYN_NOTE_$1__/g;
+        $code =~ s/\x{2}/__LYN_NOTE_END__/g;
     }
     return '    ' . $self->_static_jsx_in($code) . ';';
 }

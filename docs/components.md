@@ -126,14 +126,17 @@ A visitor without the permission gets no `$rows`. The same goes for values assig
 (`$label = $secret if $is_admin;`), for what comes after a guard (`Page->title($secret)`, `state($secret)`, a `call()`),
 and for the part of a condition that reads no state, in any order, negated, or held in a local:
 `if ($open && $is_admin)`, `unless (!$is_admin || !$open)`, `my $show = $is_admin && $open; if ($show) { ... }`.
+Tests on such a local count too: `if ($show == 1)`, `if ($show != 0)`, `if ($mode eq 'edit')`, `if (defined $show)`.
 The server's part of an `if` can use anything Perl can, as it never runs in the browser. In markup, `?:` and `&&` keep
 values back the same way, but the browser reads their conditions itself: compute the server's part in a `my` first.
 
-Three things it doesn't cover:
+Four things it doesn't cover:
 
 - The code of every branch, with the text written in it, is in the page's JavaScript. Data belongs in variables: a secret
   written in the markup, or in a value assigned under state, is there for everyone.
 - In a handler, or in the body of a `map` or `grep`, the browser decides, so it gets every value they read.
+- A flag on state that is kept in a hash or an array, or that a function or a sum takes in (`if (max($show, 0))`),
+  is the browser's to test, so it gets what the branches read. Keep the flag in a `my` of its own and test that.
 - A value is sent whole. When markup that updates reads `$user->{name}`, the browser gets all of `$user`: take what it
   needs out first (`my $name = $user->{name};`).
 

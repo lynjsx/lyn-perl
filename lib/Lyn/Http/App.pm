@@ -198,6 +198,11 @@ sub handle ($self, $req) {
                 } else {
                     $self->{project}->reload_if_changed;
                 }
+                # Before the middlewares, so they see the same user as the app does
+                if ($self->_impersonation_allowed($req)) {
+                    my $account = Lyn::Auth->impersonated_account($req);
+                    $req->impersonate($account) if defined $account;
+                }
             }
             $chain->($req);
         };
@@ -239,7 +244,7 @@ sub _dispatch ($self, $req) {
     my $method = $req->method;
 
     # Populate request user from signed lyn_admin_session cookie when admin panel is active
-    if ($self->{admin} && !defined($req->user)) {
+    if ($self->{admin} && !defined($req->real_user)) {
         my $admin_u = $self->{admin}->decode_admin_cookie($req);
         $req->user($admin_u) if defined $admin_u;
     }
@@ -370,11 +375,23 @@ sub _dev_tool_allowed ($self, $req) {
     return 0 if lc($req->header('sec-fetch-site') // '') eq 'cross-site';
     my $origin = $req->header('origin');
     return 0 if defined($origin) && length($origin) && $self->_is_cross_site($req);
+    return $self->_dev_peer_allowed($req);
+}
+
+# The peer half of that check, for requests that other sites may link to (a page of the app itself).
+sub _dev_peer_allowed ($self, $req) {
     return 1 if $self->{config}->studio_remote;
     return 0 if defined($req->header('x-forwarded-for')) || defined($req->header('forwarded'))
              || defined($req->header('x-real-ip'));
     return 0 unless _is_local_host_header($req->header('host'));
     return _is_loopback($req->remote_addr);
+}
+
+# Studio's impersonation cookie counts only where Studio itself would answer: dev, Studio on, a local client.
+sub _impersonation_allowed ($self, $req) {
+    my $cfg = $self->{config};
+    return 0 unless $cfg->dev && $cfg->studio && !$cfg->is_production;
+    return $self->_dev_peer_allowed($req);
 }
 
 sub _studio_client_allowed ($self, $req) { $self->_dev_tool_allowed($req) }

@@ -17,12 +17,37 @@ Auto-enabled during development, **Lyn Studio** delivers the exact same dark/lig
 
 - **Overview & Redacted ENV**: Perl version, `.lynp` file count, Static vs Interactive split, and redacted `LYN_*`/`PLACK_*`/`MOJO_*`/`DANCER_*` variables
 - **Routes & RPC Playground**: Inspect pages & endpoints and run any Perl Server RPC directly with timing + formatted JSON output
+- **Auth → Account Impersonation**: See the app as any account in one click, without its password ([how it works](#account-impersonation))
 - **Live Hub**: Inspect live cursor/channels and broadcast test notifications to connected browsers
 - **Jobs & Queue**: Track queued, running, completed, and failed background jobs with live percentage progress
 - **Request Profiler**: Live HTTP/RPC timing log with 4xx/5xx error filtering
 - **Diagnostics**: Static `.lynp` check + per-file emitted JS bytes, runtime modules, and tree-shaken `__pe.pl` helpers
 - **UI Kit**: Add the built-in [DataTable, Pagination, VirtualList & CrudPanel](ui-kit.md) components, export any project `.lynp` file as a `.lyn-ui.json` bundle, and install a pasted bundle
 - **Topbar `Admin` Link**: Click **Admin** in the Studio topbar to jump straight to `/_lyn/admin` (the Application Admin Console)
+
+### Account Impersonation
+
+Use it to check what a role can see and do without signing out and in again:
+
+1. Open **Studio → Auth**. It lists the first 50 rows of your `users` table and marks the account the app currently sees.
+2. Click **Impersonate** next to an account, or type any user's id or email.
+3. Reload your app. `Auth->user`, `$req->user`, `auth(...)` guards, permissions and live channels all see that account. So does Studio's RPC Playground.
+4. Click **Stop Impersonating** to be yourself again. If you weren't signed in, you are a guest again.
+
+Good to know:
+
+- **Your session isn't touched.** Impersonation is a second signed cookie (`lyn_impersonate`) that holds only the account's id, affects only your browser and expires after 8 hours. While it is on, signing in or out in the app has no visible effect until you stop.
+- **The account is read on every request,** so a role you change in the database shows on the next reload.
+- **It works only where Studio does:** in dev, with Studio on, from a local client with no proxy in between. Production ignores the cookie, even a valid one.
+- **Studio shows only the id, name, email and role,** never passwords or tokens.
+- **The app gets the `users` row** (without its password column). If your session holds fields that aren't columns of that table, return complete accounts from `accounts_resolver`. Use it too when users live somewhere else:
+
+```perl
+# bootstrap.pl
+Lyn::Auth->configure(accounts_resolver => sub {
+    return [ { id => 1, name => 'Ada', email => 'ada@example.com', role => 'admin' } ];
+});
+```
 
 ## Application Admin Console (`/_lyn/admin`)
 

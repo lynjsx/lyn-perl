@@ -206,6 +206,13 @@ sub _emit_component ($self, $comp) {
         push @header, "    return raw_html($fb) unless Lyn::Permissions::allowed($pkey);";
     }
 
+    # The same for `auth(...)`. Pages and layouts are refused before they render (Lyn::Http::App): this is for the
+    # components inside them.
+    if (defined $comp->{auth}) {
+        my $ability = defined($comp->{auth}{ability}) ? _perl_sq($comp->{auth}{ability}) : 'undef';
+        push @header, "    return raw_html('') unless Lyn::Runtime::Helpers::_lyn_authorized($ability);";
+    }
+
     if ($is_interactive) {
         push @header, "    my \$__lyn_ctx = Lyn::Runtime::ComponentContext->current;";
         push @header, "    my \$__lyn_id  = \$__lyn_ctx ? \$__lyn_ctx->next_island_id : 'i1';";

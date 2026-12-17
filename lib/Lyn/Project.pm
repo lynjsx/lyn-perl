@@ -278,6 +278,7 @@ sub rebuild ($self) {
                     route       => $comp->{route},
                     auth        => $comp->{auth},
                     permissions => $comp->{permissions} // [],
+                    rate_limit  => $comp->{rate_limit},
                     admin       => $comp->{admin},
                     doc         => $comp->{doc} // '',
                     params      => $comp->{params},
@@ -356,6 +357,7 @@ sub rebuild ($self) {
                 );
             }
         }
+        $self->_check_component_guards({ map { $_ => $new_files{$_}{compiled} } keys %new_files });
         1;
     };
     if (!$ok) {
@@ -479,6 +481,39 @@ sub _build_file_routes ($self, $paths) {
             explicit => 0,
         };
     }
+}
+
+# Guards on components that would not run (files: path => compiled file):
+#   - of two layouts or pages with one component name the last file wins, and the guard of the other is lost, with
+#     everything below that layout
+#   - rate_limit() counts requests, and an admin item is a function: neither means anything on a component in a page
+sub _check_component_guards ($self, $files) {
+    my $pages_dir = File::Spec->canonpath(File::Spec->catdir($self->{config}->ui_dir, 'pages'));
+    my (%last, %routed);
+    for my $path (sort keys %$files) {
+        my $comps = $files->{$path}{components} // [];
+        $last{ $_->{name} } = $path for @$comps;
+        $routed{$path}{ $_->{name} } = 1 for grep { defined $_->{route} } @$comps;
+        $routed{$path}{ $comps->[-1]{name} } = 1
+            if @$comps && index(File::Spec->canonpath($path), "$pages_dir/") == 0 && (!$routed{$path} || basename($path) eq 'layout.lynp');
+    }
+    for my $path (sort keys %$files) {
+        for my $comp (@{ $files->{$path}{components} // [] }) {
+            my $fail = sub ($msg) { die Lyn::CompileError->new($msg, file => $path, line => $comp->{line} // 1, col => 1) };
+            my $name = $comp->{name};
+            my ($guard) = (defined $comp->{auth} ? 'auth' : (), @{ $comp->{permissions} // [] } ? 'permission' : (),
+                defined $comp->{rate_limit} ? 'rate_limit' : ());
+            if ($routed{$path}{$name}) {
+                $fail->("$guard(...) on $name would be lost: $last{$name} has a component of the same name. Rename one of them")
+                    if $guard && $last{$name} ne $path;
+            } elsif (defined $comp->{rate_limit}) {
+                $fail->("rate_limit(...) has no effect on the component $name: put it on the page, endpoint or server function");
+            }
+            $fail->("admin(ability => ...) has no effect on the component $name: use auth(...) or permission(...)")
+                if ref($comp->{admin}) eq 'HASH' && defined $comp->{admin}{ability};
+        }
+    }
+    return 1;
 }
 
 sub _layouts_for_file ($self, $file) {
@@ -723,9 +758,12 @@ sub clear_cache ($self) {
 sub check_all ($self) {
     my $paths = $self->_discover_files;
     my @diags;
-    for my $path (@$paths) {
+    my %files;
+    # (the last round checks the files together)
+    for my $path (@$paths, undef) {
         eval {
-            my $compiled = Lyn::Compiler::FileCompiler->compile_file($path);
+            return $self->_check_component_guards(\%files) unless defined $path;
+            my $compiled = $files{$path} = Lyn::Compiler::FileCompiler->compile_file($path);
             # Check generated Perl syntax cleanly via eval in a throwaway package
             my $ok = eval $compiled->{perl_code};
             unless ($ok) {

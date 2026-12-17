@@ -150,6 +150,9 @@ sub to_psgi ($self) {
     return sub ($env) {
         my $req = Lyn::Http::Request->from_psgi($env, max_body => $self->{config}->max_body_size);
         $req->{_lyn_psgi_secure} = 1 if lc($env->{'psgi.url_scheme'} // '') eq 'https';
+        # A login made while the app started is nobody's on the web
+        local $Lyn::Auth::CURRENT_USER;
+        local $Lyn::Auth::HAS_CURRENT_USER;
         my $res = $self->handle($req);
         return $res->to_psgi;
     };
@@ -354,6 +357,7 @@ sub _dispatch ($self, $req) {
             if (my $deny = $self->_page_guard($route, $req)) {
                 return $deny;
             }
+            $self->_throttle_page($route, $req);
             my $out = $self->{project}->render_page(
                 $route,
                 $params,
@@ -371,7 +375,9 @@ sub _dispatch ($self, $req) {
     }
 
     # 10. Custom `not_found.lynp` or default 404
-    if ($self->{project}->{not_found}) {
+    # (a guard on it, or on a layout around it, leaves the plain one)
+    if ($self->{project}->{not_found} && !defined($self->_page_guard($self->{project}->{not_found}, $req))) {
+        $self->_throttle_page($self->{project}->{not_found}, $req);
         my $out = $self->{project}->render_page(
             $self->{project}->{not_found},
             { path => $path },
@@ -506,8 +512,27 @@ sub _page_guard ($self, $route, $req) {
     return undef;
 }
 
+# `rate_limit(...)` on the page and its layouts (apart from _page_guard, which live polls run too)
+sub _throttle_page ($self, $route, $req) {
+    for my $name (@{ $route->{layouts} // [] }, $route->{comp}) {
+        my $rate = ($self->{project}->components->{$name} // {})->{rate_limit} // next;
+        $self->{project}->server_registry->throttle("page:$name", $rate, $req->remote_addr);
+    }
+    return;
+}
+
 # ------------------------------------------------------------------------------------------------
 # Handlers
+
+# Whether the Admin Console would let this client use an item with the given ability: in development it needs no login
+# on the developer's own machine.
+sub _console_allows ($self, $ability, $req) {
+    my $admin = $self->{admin} or return 0;
+    return eval {
+        !defined($admin->_access_error($req, 1, $req->peer_addr))
+            && $admin->_can_user_access_item({ ability => $ability }, $admin->_active_admin_user($req));
+    } ? 1 : 0;
+}
 
 sub _handle_rpc ($self, $req) {
     my $payload = $req->json;
@@ -521,6 +546,7 @@ sub _handle_rpc ($self, $req) {
     );
 
     local $Lyn::Project::ACTIVE_PROJECT = $self->{project};
+    my $waived = sub ($ability) { $self->_console_allows($ability, $req) };
 
     if (ref($payload->{batch}) eq 'ARRAY') {
         my $max = $self->{config}->max_rpc_batch;
@@ -540,6 +566,7 @@ sub _handle_rpc ($self, $req) {
                         user      => $req->user,
                         request   => $req,
                         client_ip => $req->remote_addr,
+                        admin_waived => $waived,
                     );
                 });
             };
@@ -563,6 +590,7 @@ sub _handle_rpc ($self, $req) {
             user      => $req->user,
             request   => $req,
             client_ip => $req->remote_addr,
+            admin_waived => $waived,
         );
     });
 
@@ -643,6 +671,7 @@ sub _handle_endpoint ($self, $ep, $params, $req) {
     my $reg = $self->{project}->server_registry;
     $reg->authorize($ep->{auth}, $req->user, $req);
     $reg->authorize_permissions($ep->{permissions}, $req->user);
+    $reg->authorize_admin_item($ep->{admin}, $req->user, sub ($ability) { $self->_console_allows($ability, $req) });
     $reg->throttle("route:$ep->{name}", $ep->{rate_limit}, $req->remote_addr);
 
     my $ctx = Lyn::Runtime::ComponentContext->new(

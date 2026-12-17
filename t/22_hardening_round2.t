@@ -716,6 +716,69 @@ check 'H-53 live channels end with the session and the permission' => sub {
     is($poll->($tok)->status, 403, 'a revoked session does not receive');
 };
 
+check 'H-45 every guard is enforced on every target, or refused at compile time' => sub {
+    local $SIG{__WARN__} = sub { };
+    my $app_of = sub (%files) {
+        my $d = tempdir(CLEANUP => 1);
+        for my $f (keys %files) {
+            (my $dir = "$d/ui/$f") =~ s{/[^/]+\z}{};
+            require File::Path;
+            File::Path::make_path($dir);
+            open my $fh, '>', "$d/ui/$f" or die $!; print $fh $files{$f}; close $fh;
+        }
+        return eval { Lyn::Http::App->new(root => $d, dev => 0) } // "$@";
+    };
+    my $req = sub ($app, $path, %o) {    # "status", with "!" when the protected text was served
+        return $app unless ref $app;
+        my $res = $app->handle(Lyn::Http::Request->new(method => 'GET', path => $path, remote_addr => '9.9.9.9', %o));
+        return $res->status . ($res->body =~ /SECRET/ ? '!' : '');
+    };
+    my $rpc = sub ($app, $body, %o) {
+        $req->($app, '/_lyn/rpc', method => 'POST', headers => { 'x-lyn-rpc' => 1, 'content-type' => 'application/json' }, body => $body, %o);
+    };
+    my $sub = sub ($name, $text = 'SECRET') { "sub $name() {\n    return (<p>$text</p>);\n}\n" };
+    my $lay = sub ($name) { "sub $name(\$children) {\n    return (<main>SECRET{\$children}</main>);\n}\n" };
+
+    for my $g ("auth('admin');\n", "permission('a.b');\n") {
+        my $kw = $g =~ s/\(.*//sr;
+        is($req->($app_of->('pages/index.lynp' => $g . $sub->('Index')), '/'), '401', "$kw: page");
+        is($req->($app_of->('pages/index.lynp' => $sub->('Index'), 'pages/layout.lynp' => $g . $lay->('Layout')), '/'), '401', "$kw: layout");
+        is($req->($app_of->('pages/index.lynp' => "sub Index() {\n    return (<div><Box /></div>);\n}\n", 'box.lynp' => $g . $sub->('Box')), '/'), '200', "$kw: component in a page is left out");
+        is($req->($app_of->('pages/index.lynp' => $sub->('Index', 'x'), 'pages/not_found.lynp' => $g . $sub->('NotFound')), '/nope'), '404', "$kw: not_found page");
+        is($req->($app_of->('pages/index.lynp' => $sub->('Index', 'x'), 'pages/not_found.lynp' => $sub->('NotFound', 'x'), 'pages/layout.lynp' => $g . $lay->('Layout')), '/nope'), '404', "$kw: layout around the not_found page");
+        is($req->($app_of->('e.lynp' => "route('/e');\n${g}sub e() { return 'SECRET'; }\n"), '/e'), '401', "$kw: endpoint");
+        my $fn = $app_of->('e.lynp' => "${g}sub e() { return 'SECRET'; }\n");
+        is($rpc->($fn, '{"fn":"e","args":[]}'), '401', "$kw: server function");
+        is($rpc->($fn, '{"batch":[{"fn":"e","args":[]}]}'), '200', "$kw: in a batch");
+        like($req->($app_of->('pages/layout.lynp' => $lay->('Layout'), 'pages/admin/layout.lynp' => $g . $lay->('Layout'), 'pages/admin/index.lynp' => $sub->('AdminIndex')), '/admin'),
+            qr/$kw\(\.\.\.\) on Layout would be lost/, "$kw: a layout whose name another layout takes");
+    }
+    is($req->($app_of->('pages/index.lynp' => "sub Index() {\n    return (<div><Box /></div>);\n}\n", 'box.lynp' => "auth('admin');\n" . $sub->('Box')), '/', user => { id => 1, role => 'admin' }), '200!', 'a component shows to whom it may');
+
+    my $rate = "rate_limit(max => 1, per => 60);\n";
+    my $page = $app_of->('pages/index.lynp' => $rate . $sub->('Index'));
+    is(join(' ', map { $req->($page, '/') } 1, 2), '200! 429', 'rate_limit: page');
+    like($req->($app_of->('box.lynp' => $rate . $sub->('Box')), '/'), qr/rate_limit\(\.\.\.\) has no effect on the component Box/, 'rate_limit: component');
+    like($req->($app_of->('box.lynp' => "admin(ability => 'ops');\n" . $sub->('Box')), '/'), qr/admin\(ability => \.\.\.\) has no effect on the component Box/, 'admin: component');
+
+    my $ep = $app_of->('e.lynp' => "route('/e');\nadmin(group => 'G', ability => 'ops');\nsub e() { return 'SECRET'; }\n",
+        'pages/index.lynp' => "admin(group => 'G', ability => 'ops');\nsub f() { return 'SECRET'; }\nsub Index() {\n    my \$s = state('');\n    return (<button onClick={sub { \$s = f(); }}>{\$s}</button>);\n}\n");
+    is($req->($ep, '/e'), '401', "admin(ability): endpoint called directly");
+    is($req->($ep, '/e', user => { id => 1, role => 'x' }), '403', '... by somebody without it');
+    is($req->($ep, '/e', user => { id => 1, role => 'ops' }), '200!', '... by somebody with it');
+    is($rpc->($ep, '{"fn":"f","args":[]}'), '401', 'admin(ability): server function called directly');
+};
+
+check 'H-45 a login made while the app starts is not the visitor\'s' => sub {
+    Lyn::Auth->login({ id => 1, name => 'Root', role => 'admin' });
+    open my $in, '<', \'';
+    my $res = Lyn::Http::App->new(root => $DIR)->to_psgi->({
+        REQUEST_METHOD => 'GET', PATH_INFO => '/api/whoami', QUERY_STRING => '', REMOTE_ADDR => '9.9.9.9', HTTP_HOST => 'x', 'psgi.url_scheme' => 'http', 'psgi.input' => $in,
+    });
+    Lyn::Auth->logout;
+    unlike(join('', @{ $res->[2] }), qr/Root/, 'a visitor is a guest');
+};
+
 check 'H-52 actions are pinned and the CPAN archive leaves local files out' => sub {
     my $root = "$FindBin::Bin/..";
     SKIP: {

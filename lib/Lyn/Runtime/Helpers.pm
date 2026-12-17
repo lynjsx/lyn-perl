@@ -232,6 +232,15 @@ sub validate ($data, $rules) {
     return \%clean;
 }
 
+# Whether the visitor passes the `auth(...)` of a component inside a page
+sub _lyn_authorized ($ability) {
+    my $ctx  = Lyn::Runtime::ComponentContext->current;
+    my $user = ($ctx ? $ctx->user : undef) // Lyn::Auth->user;
+    my $proj = $Lyn::Project::ACTIVE_PROJECT;
+    my $reg  = $proj ? $proj->server_registry : Lyn::Runtime::ServerRegistry->new;
+    return eval { $reg->authorize({ ability => $ability }, $user, $ctx ? $ctx->request : undef); 1 } ? 1 : 0;
+}
+
 # Lyn::Compiler::Analyzer reads the annotations above a sub and takes them out of the code. One that runs was
 # somewhere else (in a sub's body, say) and guards nothing: going on would serve what it was meant to protect.
 sub _misplaced ($kw) {

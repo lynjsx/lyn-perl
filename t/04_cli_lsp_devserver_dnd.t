@@ -154,7 +154,16 @@ class Node {
   removeChild(c) { const i = this.childNodes.indexOf(c); if (i >= 0) { this.childNodes.splice(i, 1); c.parentNode = null; } return c; }
   remove() { if (this.parentNode) this.parentNode.removeChild(this); }
 }
-class Text extends Node { constructor(v) { super(3); this.nodeValue = String(v); } get textContent() { return this.nodeValue; } }
+class Text extends Node {
+  constructor(v) { super(3); this.nodeValue = String(v); }
+  get textContent() { return this.nodeValue; }
+  splitText(offset) {
+    const rest = new Text(this.nodeValue.slice(offset));
+    this.nodeValue = this.nodeValue.slice(0, offset);
+    if (this.parentNode) this.parentNode.insertBefore(rest, this.nextSibling);
+    return rest;
+  }
+}
 class Comment extends Node { constructor(v) { super(8); this.nodeValue = String(v); } }
 class Fragment extends Node { constructor() { super(11); } }
 class Element extends Node {

@@ -142,11 +142,6 @@ sub runtime_tags ($class, %opts) {
         # DevServer serves JSON on /_lyn/hmr (single-threaded); enable poll mode directly so browsers
         # don't log an EventSource MIME-type warning before falling back to polling.
         push @tags, qq{<script data-lyn-runtime>window.__lyn&&(window.__lyn.hmrPoll=true);</script>};
-    } else {
-        # Hydration keeps the text the server wrote until its value changes, also inside blocks, where the browser
-        # would write a number another way (an integer past 2^53 as 9.00719925474099e+15). Not with hot reload: it
-        # keeps an island's state, which the server's new HTML doesn't show.
-        push @tags, qq{<script data-lyn-runtime>window.__lyn&&(window.__lyn.keepServerText=true);</script>};
     }
 
     my %mod_set = map { $_ => 1 } @$modules;

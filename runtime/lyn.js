@@ -1372,10 +1372,9 @@
       return new DOMParser().parseFromString(html, 'text/html');
     },
     evalScript: null,
-    // Hydration keeps all the text the server wrote until its value changes, also inside blocks (a condition, a map),
-    // where the browser would write an integer past 2^53 as 9.00719925474099e+15. Lyn::Runtime::BrowserRuntime turns
-    // it on (a script right after this file) on pages without hot reload: a hot reload that keeps an island's state
-    // would show the server's text for that state until it changes.
+    // Hydration keeps all the text the server wrote until its value changes, not only a number the browser writes
+    // another way (which it always keeps, in blocks.js and here). Off: a hot reload that keeps an island's state
+    // would show the server's text for that state until it changes. Set it before the page has loaded.
     keepServerText: false
   };
 

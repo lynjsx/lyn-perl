@@ -411,42 +411,54 @@ assert.strictEqual($('#big').textContent, '9007199254740993', 'another binding c
 JS
 
     # Inside a block (a condition, a map) blocks.js adopts the server's text: an integer past 2^53 keeps its digits
-    # there too, and so does a list's rows
+    # there too (the browser writes it 9.00719925474099e+15), and so do a list's rows and text mixed with it. With
+    # lyn.keepServerText off, as on every page (with hot reload too).
     $pages = pages_of({ index => <<'LYNP' }, '/');
 sub Index() {
     my $big = state(9007199254740993);
     my $ids = state([9007199254740993, 9007199254740995]);
     my $show = state(1);
     my $n = state(0);
+    my $z = state(0);
     return (<div>
         {$show ? <p id="in-cond">{$big}</p> : undef}
+        {$show ? <p id="mixed">id {$big} of {$n} rows</p> : undef}
+        {$show ? <p id="twice">{$z}{$z}</p> : undef}
         <ul>{map { <li>{$_}</li> } @$ids}</ul>
         <button id="inc" onClick={sub { $n++; }}>{$n}</button>
+        <button id="z" onClick={sub { $z = 7; }}>z</button>
         <button id="set" onClick={sub { $big = 12; }}>set</button>
     </div>);
 }
 LYNP
-    like($pages->{'/'}{body}, qr{id="in-cond"[^>]*>(?:<!--[^>]*-->)*9007199254740993<}, 'the server writes all the digits in the block');
+    my $body = $pages->{'/'}{body};
+    like($body, qr{id="in-cond"[^>]*>(?:<!--[^>]*-->)*9007199254740993<}, 'the server writes all the digits in the block');
+    like($body, qr{id="mixed"[^>]*>id 9007199254740993 of 0 rows<}, 'and in text mixed with it');
+    unlike($body, qr/keepServerText/, 'no page sets lyn.keepServerText');
+    unlike(Lyn::Runtime::BrowserRuntime->runtime_tags(has_islands => 1, dev => 1), qr/keepServerText/, 'nor with hot reload');
     browser('hydration keeps the digits the server wrote inside a block', $pages, '/', <<'JS');
 start();
 await settle();
+assert.strictEqual(__lyn.keepServerText, false);
 assert.strictEqual($('#in-cond').textContent, '9007199254740993');
+assert.strictEqual($('#mixed').textContent, 'id 9007199254740993 of 0 rows', 'mixed text keeps the digits');
+assert.strictEqual($('#twice').textContent, '00', '{$z}{$z} with 0: one 0 each');
 assert.deepStrictEqual($$('li').map((li) => li.textContent), ['9007199254740993', '9007199254740995']);
 $('#inc').click();
 await settle();
 assert.strictEqual($('#inc').textContent, '1');
 assert.strictEqual($('#in-cond').textContent, '9007199254740993', 'another value changed, not this one');
+assert.strictEqual($('#mixed').textContent, 'id 9007199254740993 of 1 rows', 'only its own piece of mixed text changes');
 assert.deepStrictEqual($$('li').map((li) => li.textContent), ['9007199254740993', '9007199254740995']);
+$('#z').click();
+await settle();
+assert.strictEqual($('#twice').textContent, '77', 'each piece changes once');
 $('#set').click();
 await settle();
 assert.strictEqual($('#in-cond').textContent, '12', 'its own value changed: the browser writes it');
+assert.strictEqual($('#mixed').textContent, 'id 12 of 1 rows');
 assert.deepStrictEqual(errors, []);
 JS
-    # (blocks.js keeps all the server's text with lyn.keepServerText, which pages get unless they hot reload: a hot
-    # reload keeps an island's state, which the server's new HTML doesn't show)
-    my $keep = qr{<script data-lyn-runtime>window\.__lyn&&\(window\.__lyn\.keepServerText=true\);</script>};
-    like(Lyn::Runtime::BrowserRuntime->runtime_tags(has_islands => 1), $keep, 'pages keep the server\'s text');
-    unlike(Lyn::Runtime::BrowserRuntime->runtime_tags(has_islands => 1, dev => 1), $keep, 'not with hot reload');
 };
 
 finding 'DC-12: <textarea>, <script> and <style> get no markers' => sub {

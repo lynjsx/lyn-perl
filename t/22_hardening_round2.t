@@ -20,6 +20,8 @@ use Lyn::Http::Response;
 use Lyn::Mail;
 use Lyn::Permissions;
 use Lyn::Queue;
+use Lyn::Runtime::Helpers;
+use Lyn::Compiler::Analyzer;
 use Lyn::Service;
 use Lyn::Testing::AppTester;
 
@@ -358,7 +360,7 @@ sub login ($app, $email, $pw = 'pw', %h) {
 check 'H-45 a limited admin cannot raise their own access' => sub {
     seed_users();
     Lyn::Permissions->ensure_tables;
-    my $support = Lyn::Permissions->create_role(name => 'Support', permissions => ['console', 'tasks.*']);
+    my $support = Lyn::Permissions->create_role(name => 'Support', permissions => ['console', 'tasks.*', 'admin.rbac']);
     my $boss    = Lyn::Permissions->create_role(name => 'Boss', permissions => ['*']);
     my $g       = Lyn::Permissions->create_user_group(name => 'Bosses', role_ids => [ $boss->{id} ], member_ids => [1]);
     my $app = admin_app(ability => 'console');
@@ -368,7 +370,7 @@ check 'H-45 a limited admin cannot raise their own access' => sub {
     my $try = sub ($what, $status, @call) { is(admin_call($app, @call, %sam)->status, $status, $what) };
     $try->('create a role with *',                      403, 'POST', 'api/rbac/roles', { name => 'Mine', permissions => ['*'] });
     $try->('hidden behind one Sam holds',               403, 'POST', 'api/rbac/roles', { name => 'Mine', permissions => ['tasks.view|billing.refund'] });
-    $try->('add a permission to their own role',        403, 'POST', 'api/rbac/roles', { id => $support->{id}, name => 'Support', permissions => ['console', 'tasks.*', 'users.delete'] });
+    $try->('add a permission to their own role',        403, 'POST', 'api/rbac/roles', { id => $support->{id}, name => 'Support', permissions => ['console', 'tasks.*', 'admin.rbac', 'users.delete'] });
     $try->('empty a role above their own',              403, 'POST', 'api/rbac/roles', { id => $boss->{id}, name => 'Boss', permissions => [] });
     $try->('delete it',                                 403, 'DELETE', 'api/rbac/roles', { id => $boss->{id} });
     $try->('join the group that has it',                403, 'POST', 'api/rbac/groups', { id => $g->{id}, name => 'Bosses', roleIds => [ $boss->{id} ], memberIds => ['1', '2'] });
@@ -383,10 +385,10 @@ check 'H-45 a limited admin cannot raise their own access' => sub {
     my %ada = (Cookie => login($app, 'ada@example.test'));
     is(admin_call($app, 'POST', 'api/rbac/roles', { name => 'Any', permissions => ['x.y'] }, %ada)->status, 200, 'an administrator manages everything');
 
-    my $strict = admin_app(ability => 'console', rbac_ability => 'rbac.manage');
-    is(admin_call($strict, 'GET', 'api/rbac', undef, %sam)->status, 403, 'rbac_ability: others do not even see it');
-    is(admin_call($strict, 'POST', 'api/rbac/roles', { name => 'T2', permissions => ['tasks.view'] }, %sam)->status, 403, 'or change anything');
-    is(admin_call($strict, 'GET', 'api/rbac', undef, %ada)->status, 200, 'its holders do');
+    Lyn::Permissions->update_role($support->{id}, name => 'Support', permissions => ['console', 'tasks.*']);
+    is(admin_call($app, 'GET', 'api/rbac', undef, %sam)->status, 403, 'without admin.rbac there is no Access Control at all');
+    is(admin_call($app, 'POST', 'api/rbac/roles', { name => 'T2', permissions => ['tasks.view'] }, %sam)->status, 403, 'not even within the own access');
+    ok(!decode_json(admin_call($app, 'GET', 'api/schema', undef, %sam)->body)->{rbacAllowed}, 'and the tab is hidden');
 };
 
 check 'H-45 the access inspector does not return the whole users row' => sub {
@@ -473,6 +475,151 @@ check 'permissions revoked by another process count at the next request' => sub 
     Lyn::Permissions->clear_cache;
     ok(Lyn::Permissions->allowed('a.b', { id => 9, permissions => ['a.b'] }), 'a token with its own permissions');
     ok(!Lyn::Permissions->allowed('a.b', { id => 9, permissions => [] }), 'and one without, for the same account');
+};
+
+check 'H-45 without an ability the console needs an administrator' => sub {
+    seed_users();
+    my $app = admin_app();
+    my $res = admin_call($app, 'POST', 'api/login', { email => 'sam@example.test', password => 'pw' });
+    is($res->status, 403, 'an ordinary account of the users table is refused');
+    is($res->header('Set-Cookie'), undef, 'and gets no session');
+    my $c = login($app, 'ada@example.test');
+    is(admin_call($app, 'GET', 'api/rbac', undef, Cookie => $c)->status, 200, 'an administrator gets in, with Access Control');
+    Lyn::Db->table('users')->where('id', 1)->update({ role => 'member' });
+    is(admin_call($app, 'GET', 'api/schema', undef, Cookie => $c)->status, 403, 'until demoted');
+};
+
+check 'H-45 an IPv6 network counts as one address' => sub {
+    my $app = admin_app(authenticate => sub { undef });
+    my @s = map { admin_call($app, 'POST', 'api/login', { email => "u$_\@x.y", password => 'x' }, _ip => sprintf('2001:db8:1:2:%x::1', $_))->status } 1 .. 12;
+    is($s[-1], 429, 'twelve guesses from twelve addresses of one /64');
+    is(admin_call($app, 'POST', 'api/login', { email => 'z@x.y', password => 'x' }, _ip => '2001:db8:1:3::1')->status, 401, 'the next network is another client');
+};
+
+check 'H-47 rate limits hold across processes that share a cache' => sub {
+    my $dir = tempdir(CLEANUP => 1);
+    Lyn::Cache->use_store(Lyn::Cache::FileStore->new($dir));
+    require Lyn::Runtime::ServerRegistry;
+    my $passed = 0;
+    while (1) { last if time % 60 < 50; sleep 0.5 }    # within one window
+    for (1 .. 3) {    # as many processes, each with its own registry
+        my $reg = Lyn::Runtime::ServerRegistry->new;
+        for (1 .. 5) { $passed++ if eval { $reg->throttle('save', { max => 5, per => 60 }, '198.51.100.1'); 1 } }
+    }
+    is($passed, 5, 'five calls a minute, not five per process');
+    my $store = Lyn::Cache->store;
+    $store->put("old$_", 1, ttl => -5) for 1 .. 20;
+    $store->put('new', 1) for 1 .. 1100;
+    my @files = glob("$dir/*.cache");
+    cmp_ok(scalar(@files), '<', 5, 'expired files nobody asks for are removed');
+};
+
+check 'H-36 validation and trimming take time in proportion to the input' => sub {
+    my $fast = sub ($what, $cb) { my $t0 = time; eval { $cb->() }; cmp_ok(time - $t0, '<', 0.4, $what) };
+    my $n = 20_000;
+    $fast->('numeric, with many digits', sub { Lyn::Runtime::Helpers::validate({ a => ('1' x $n) . 'x' }, { a => 'numeric' }) });
+    $fast->('trim, with spaces inside', sub { Lyn::Runtime::Helpers::trim('a' . ' ' x (5 * $n) . 'b') });
+    $fast->('email, with many dots',    sub { Lyn::Runtime::Helpers::validate({ a => 'a@' . '.' x (5 * $n) . "\n" }, { a => 'email' }) });
+    $fast->('srcset, with spaces',      sub { Lyn::Runtime::Helpers::_lyn_safe_srcset('a' . ' ' x (5 * $n) . 'b') });
+    ok(eval { Lyn::Runtime::Helpers::validate({ e => 'ada@mail.example.test', n => '-1.5e3', m => '2.' }, { e => 'email', n => 'numeric', m => 'numeric' }) }, 'valid values still pass');
+    for my $bad ('a@b', 'a@.b', 'a@b.', 'a@@b.c', 'a b@c.d') {
+        ok(!eval { Lyn::Runtime::Helpers::validate({ e => $bad }, { e => 'email' }); 1 }, "'$bad' is still no email");
+    }
+};
+
+check 'H-40 database errors do not repeat the statement' => sub {
+    Lyn::Db->connect("$DIR/err.db");
+    Lyn::Db->connection->execute('CREATE TABLE IF NOT EXISTS t (s TEXT)');
+    ok(!eval { Lyn::Db->connection->execute('INSERT INTO t(s) VALUES(?) garbage', ['TOPSECRET']); 1 }, 'the statement fails');
+    unlike($@, qr/544f50534543524554|TOPSECRET/i, 'and the message has no value in it, as text or hex');
+    like($@, qr/syntax error/, 'but the reason');
+};
+
+check 'H-40 production does not tell browsers why a job failed' => sub {
+    Lyn::Queue->define('sync', sub { die "connect to db://root:hunter2\@10.0.0.5 failed\n" }, max_attempts => 1);
+    my $id = Lyn::Queue->dispatch('sync');
+    Lyn::Queue->work_next;
+    like(Lyn::Queue->progress($id)->{error}, qr/hunter2/, 'development shows it');
+    local $ENV{LYN_ENV} = 'production';
+    unlike(encode_json(Lyn::Queue->progress($id)), qr/hunter2|10\.0/, 'production does not');
+    like(Lyn::Queue->failed_jobs->[0]{error}, qr/hunter2/, 'failed_jobs does');
+    Lyn::Queue->reset;
+};
+
+check 'H-43 nothing is written through a dangling symlink, or over an existing app' => sub {
+    require Lyn::Storage; require Lyn::Cli;
+    my $d = tempdir(CLEANUP => 1);
+    mkdir "$d/s";
+    symlink "$d/outside", "$d/s/link";
+    ok(!eval { Lyn::Storage::LocalDisk->new(root => "$d/s")->put('link', 'x'); 1 }, 'LocalDisk refuses the link');
+    ok(!-e "$d/outside", 'nothing was written outside');
+    mkdir "$d/app";
+    open my $fh, '>', "$d/app/lyn.json"; print $fh 'mine'; close $fh;
+    open my $null, '>', '/dev/null'; my $old = select $null;
+    Lyn::Cli->run('new', "$d/app");
+    select $old;
+    open $fh, '<', "$d/app/lyn.json"; is(scalar(<$fh>), 'mine', 'lynp new keeps the lyn.json that is there');
+    ok(-f "$d/app/app.psgi", 'and adds what is missing');
+};
+
+# ------------------------------------------------------------------------------------------------ compiler
+
+sub page_of ($lynp) {
+    my $app = Lyn::Http::App->new(root => project_dir('ui/pages/index.lynp' => $lynp), dev => 1);
+    return $app->handle(Lyn::Http::Request->new(path => '/'))->body;
+}
+
+check 'H-48 helpers only the server uses are not sent to the browser' => sub {
+    my $html = page_of(<<'LYNP');
+sub _api_key() { return 'sk_live_SECRET123'; }
+sub _margin($x) { return $x * 0.4242; }
+sub _fmt($n) { return _dec($n) . ' EUR'; }
+sub _dec($n) { return "$n.00"; }
+sub Home() {
+    my $n = state(1);
+    my $key = length(_api_key());
+    return (<p><button onClick={sub { $n++; }}>+</button>{_fmt($n)}</p>);
+}
+LYNP
+    unlike($html, qr/SECRET123|_api_key/, 'a key in a private helper');
+    unlike($html, qr/0\.4242/, 'a pricing rule');
+    like($html, qr/__pe\.fn\._fmt = /, 'a helper the page uses is sent');
+    like($html, qr/__pe\.fn\._dec = /, 'with the one it calls');
+};
+
+check 'a guard that would be dropped is a compile error' => sub {
+    my $compiles = sub ($above, $sub = "sub x() { return 1; }\n") {
+        require Lyn::Compiler::FileCompiler;
+        eval { Lyn::Compiler::Analyzer->new("$above\n$sub", file => 'a.lynp')->analyze; 1 } ? 'compiles' : "$@";
+    };
+    like($compiles->("auth('admin');\nmy \$LIMIT = 5;"),   qr/a\.lynp:2:.*directly above/, 'a statement between auth() and the sub');
+    like($compiles->("permission('a.b');", "use POSIX;\n"), qr/directly above/,  'no sub after it');
+    like($compiles->("auth 'admin';"),          qr/parentheses/,     'no parentheses');
+    like($compiles->("auth('admin') if 1;"),    qr/parentheses/,     'a condition after it');
+    like($compiles->('# @[Auth("admin")]'),     qr/not read/,        'a comment form that is not read');
+    like($compiles->("auth('a');\nauth('b');"), qr/one auth/,        'two of them');
+    like($compiles->('permission();'),          qr/permission key/,  'permission() without a key');
+    like($compiles->('rate_limit(5, 60);'),     qr/takes numbers/,   'a rate limit that would be the default one');
+    is($compiles->("# Deletes it\nauth('admin');\n\n# (slow)\nrate_limit(max => 5, per => 60);\nroute('/x');\npermission('a.b');"), 'compiles', 'the usual forms compile');
+};
+
+check 'H-48 a style value sets one property' => sub {
+    my $css = sub (%h) { Lyn::Runtime::Helpers::_lyn_render_attr('style', \%h) };
+    is($css->(color => 'red; position: fixed; inset: 0', width => '3px'), ' style="width: 3px"', 'a value with further declarations is left out');
+    is($css->('color: red; top' => '0'), '', 'a property name too');
+    is($css->(color => "red/*"), '', 'and an open comment');
+    is($css->(background => 'url("data:image/png;base64,AA==")', fontFamily => "'A;B', serif", width => 'calc(1px + (2px * 3))'),
+        ' style="background: url(&quot;data:image/png;base64,AA==&quot;); font-family: \'A;B\', serif; width: calc(1px + (2px * 3))"', 'ordinary values stay');
+};
+
+check 'H-48 no text in a handler ends the inline script' => sub {
+    my $html = page_of(<<'LYNP');
+sub Home() {
+    my $s = state('');
+    return (<button onClick={sub { $s = '</script x><img src=x>'; }}>{$s}</button>);
+}
+LYNP
+    unlike($html, qr{</script x}i, 'also with something after the tag name');
 };
 
 check 'H-44 exported cells are not formulas' => sub {

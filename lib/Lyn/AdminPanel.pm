@@ -15,11 +15,13 @@ use Time::HiRes qw(time);
 use Lyn;
 use Lyn::Admin;
 use Lyn::Auth;
+use Lyn::Cache;
 use Lyn::Db;
 use Lyn::Env;
 use Lyn::Errors;
 use Lyn::Permissions;
 use Lyn::Runtime::ComponentContext;
+use Lyn::Http::Request;
 use Lyn::Http::Response;
 
 use constant {
@@ -27,6 +29,7 @@ use constant {
     HEADER      => 'X-Lyn-Admin',
     HOSTS_ENV   => 'LYN_ADMIN_HOSTS',
     COOKIE_NAME => 'lyn_admin_session',
+    RBAC_ABILITY => 'admin.rbac',
 };
 
 my $JSON = JSON::PP->new->utf8(0)->allow_nonref(1)->convert_blessed(1);
@@ -69,7 +72,6 @@ sub new ($class, %opts) {
         title              => $opts{title} // 'Lyn Admin',
         guard              => $opts{guard},
         ability            => $opts{ability},
-        rbac_ability       => $opts{rbac_ability},
         authenticate       => $opts{authenticate},
         built_in_login     => exists($opts{built_in_login}) ? ($opts{built_in_login} ? 1 : 0) : 1,
         require_login      => exists($opts{require_login}) ? (defined($opts{require_login}) ? ($opts{require_login} ? 1 : 0) : undef) : undef,
@@ -789,6 +791,7 @@ sub _infer_input_type ($name, $perl_type) {
 
 sub _handle_api ($self, $action, $req) {
     my $res = eval {
+        return $self->_rbac_refused               if $action =~ m{\Arbac(?:/|\z)} && !$self->_may_manage($req);
         return $self->_api_schema($req)           if $action eq 'schema';
         return $self->_api_invoke($req)           if $action eq 'invoke';
         return $self->_api_rbac_state($req)       if $action eq 'rbac';
@@ -844,6 +847,7 @@ sub _api_schema ($self, $req) {
         loggedIn       => defined($user) ? JSON::PP::true : JSON::PP::false,
         loginAvailable => $self->_has_auth_backend ? JSON::PP::true : JSON::PP::false,
         user           => $user,
+        rbacAllowed    => $self->_may_manage($req) ? JSON::PP::true : JSON::PP::false,
         rbacSummary    => {
             permissions => scalar(@$perm_objects),
             roles       => $roles_cnt,
@@ -1001,28 +1005,39 @@ sub _bind_invoke_args ($params, $args, $req, $is_registered) {
 # -----------------------------------------------------------------------------
 # RBAC APIs
 
-# Managing roles and groups hands out access, so being let into the console is not enough. With `rbac_ability` set,
-# its holders manage everything and nobody else anything. Without it, administrators (an admin role, or the `*`
-# permission) manage everything; any other account can only touch roles and groups whose permissions it holds
-# itself, before and after the change, so it can neither raise its own access nor change a role above its own.
+# An administrator: an admin role, or the "admin" ability (a gate, a permission, or `*`)
+sub _is_administrator ($user) {
+    return 0 unless defined $user;
+    return 1 if $ADMIN_ROLES{ lc(_trim($user->{role} // '')) };
+    return Lyn::Auth->allows('admin', $user) ? 1 : 0;
+}
+
+# Signed in with LYN_ADMIN_PASSWORD, or through `authenticate` with no `ability` to narrow it down
+sub _is_vouched_for ($self, $session) {
+    return 0 unless defined $session;
+    my $src = $session->{_src} // 'app';
+    return ($src eq 'env' || ($src eq 'app' && defined($self->{authenticate}) && !defined($self->{ability}))) ? 1 : 0;
+}
+
+# Whether this request may change roles, groups and permissions, given the permissions the change is about (what the
+# roles and groups have before it and after it). Being let into the console is not enough: handing out access is
+# for administrators, and for holders of `admin.rbac`, who can only give, change or take away what they hold
+# themselves. Otherwise "may edit roles" would mean "may become administrator".
 sub _may_manage ($self, $req, @permissions) {
     my $user = $self->_active_admin_user($req);
-    if (defined $self->{rbac_ability}) {
-        return 1 if !defined($user) && $self->{allow_loopback_dev} && !$self->_has_explicit_security;
-        return Lyn::Auth->allows($self->{rbac_ability}, $user) ? 1 : 0;
-    }
-    return 1 unless defined $user;    # no account to measure: the guard, or localhost in development, decided
-    return 1 if $ADMIN_ROLES{ lc(_trim($user->{role} // '')) } || Lyn::Permissions::allowed('*', $user);
-    # split_keys: a stored "a|b" grants both, while allowed("a|b") asks for either
-    return (grep { !Lyn::Permissions::allowed($_, $user) } map { @{ Lyn::Permissions::split_keys($_) } } @permissions) ? 0 : 1;
+    return 1 if _is_administrator($user) || $self->_is_vouched_for($self->decode_admin_cookie($req));
+    return 1 if !defined($user) && defined($self->{guard});    # the guard has had its say
+    # The developer on their own machine (_access_error let only those through)
+    return 1 if $self->{allow_loopback_dev} && !defined($self->{guard}) && !defined($self->{ability}) && !$self->_should_require_login;
+    return 0 unless Lyn::Auth->allows(RBAC_ABILITY, $user);
+    # split_keys: a stored "a|b" grants both, while allows("a|b") asks for either
+    return (grep { !Lyn::Auth->allows($_, $user) } map { @{ Lyn::Permissions::split_keys($_) } } @permissions) ? 0 : 1;
 }
 
 sub _rbac_refused ($self) {
     return Lyn::Http::Response->json({
         ok    => JSON::PP::false,
-        error => defined($self->{rbac_ability})
-            ? "Managing roles and permissions requires '$self->{rbac_ability}'."
-            : 'You can only manage roles, groups and permissions within the access you have yourself.',
+        error => "Managing access control needs an administrator, or the '" . RBAC_ABILITY . "' permission for what you hold yourself.",
     }, status => 403);
 }
 
@@ -1034,7 +1049,6 @@ sub _permissions_of_roles ($self, @ids) {
 }
 
 sub _api_rbac_state ($self, $req) {
-    return $self->_rbac_refused if defined($self->{rbac_ability}) && !$self->_may_manage($req);
     if ($req->method ne 'GET') {
         return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Method Not Allowed' }, status => 405, headers => { 'Allow' => 'GET' });
     }
@@ -1150,7 +1164,6 @@ sub _api_rbac_inspect ($self, $req) {
     if ($req->method ne 'GET') {
         return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Method Not Allowed' }, status => 405, headers => { 'Allow' => 'GET' });
     }
-    return $self->_rbac_refused if defined($self->{rbac_ability}) && !$self->_may_manage($req);
     my $uid_raw = _trim($req->query('userId') // '');
     return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Specify userId' }, status => 400)
         unless length($uid_raw);
@@ -1293,6 +1306,13 @@ sub _access_error ($self, $req, $is_api, $raw_peer) {
             }
             return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Unauthenticated' }, status => 401);
         }
+        # Nothing says which ability the console needs, so it needs an administrator: an account of the app's users
+        # table is not one for having a password
+        unless ($self->_is_vouched_for($self->decode_admin_cookie($req)) || _is_administrator($admin_session)) {
+            return $is_api
+                ? Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Forbidden' }, status => 403)
+                : Lyn::Http::Response->html($self->_render_forbidden_html('Signed-in account is not an administrator.'), status => 403);
+        }
         return undef;
     }
 
@@ -1325,7 +1345,8 @@ sub _count_attempt ($buckets, $key, $max, $window) {
 }
 
 sub _login_rate_attempt ($ip) {
-    my $key = $ip // '127.0.0.1';
+    my $key = Lyn::Http::Request::rate_key($ip // '127.0.0.1');
+    return (0, 60) if (Lyn::Cache->within_limit("admin-login:$key", LOGIN_PER_ADDRESS, 60) // 1) == 0;
     # Bounded memory: drop idle buckets once the table grows; under a flood of new IPs, refuse new ones
     if (!$LOGIN_BUCKETS{$key} && keys(%LOGIN_BUCKETS) >= 10_000) {
         my $old = time() - 60;
@@ -1341,6 +1362,7 @@ sub _account_attempt ($key) {
         my $old = time() - ACCOUNT_WINDOW;
         delete @ACCOUNT_BUCKETS{ grep { my $b = $ACCOUNT_BUCKETS{$_}; @$b < 3 || $b->[-1] <= $old } keys %ACCOUNT_BUCKETS };
     }
+    return (0, ACCOUNT_WINDOW) if (Lyn::Cache->within_limit("admin-account:$key", LOGIN_PER_ACCOUNT, ACCOUNT_WINDOW) // 1) == 0;
     return _count_attempt(\%ACCOUNT_BUCKETS, $key, LOGIN_PER_ACCOUNT, ACCOUNT_WINDOW);
 }
 
@@ -1450,11 +1472,14 @@ sub _api_login ($self, $req) {
             status => 403,
         );
     }
+    if (!defined($self->{ability}) && !defined($self->{guard}) && $session{_src} eq 'db' && !_is_administrator($user)) {
+        return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'This account is not an administrator.' }, status => 403);
+    }
 
     # Only this attempt is forgiven: somebody with an account of their own could otherwise reset the address count
     # between guesses at another one
     delete $ACCOUNT_BUCKETS{$account_key};
-    pop @{ $LOGIN_BUCKETS{ $req->remote_addr // '127.0.0.1' } // [] };
+    pop @{ $LOGIN_BUCKETS{ Lyn::Http::Request::rate_key($req->remote_addr // '127.0.0.1') } // [] };
     my $tok    = Lyn::Auth->encode_session({ %$user, %session, _lyn_admin => 1 }, purpose => 'lyn.admin');
     my $cookie = Lyn::Auth->session_cookie($tok, cookie_name => COOKIE_NAME);
 
@@ -1678,7 +1703,8 @@ sub _slugify ($text) {
 sub _trim ($s) {
     return '' unless defined $s;
     my $t = "$s";
-    $t =~ s/^\s+|\s+$//g;
+    $t =~ s/\A\s+//;
+    $t =~ s/\s+\z//;
     return $t;
 }
 
@@ -2075,7 +2101,7 @@ function renderTopTabs() {
     html += `<button class="top-nav ${activeTab === g.slug ? 'active' : ''}" data-tab="${esc(g.slug)}" onclick="switchTab(${jsArg(g.slug)}, null)">${groupIcon(g, 14)}<span>${esc(g.name)}</span><span class="top-count">${g.count}</span></button>`;
   }
   const rbacSum = schema.rbacSummary || { roles: 0, permissions: 0, groups: 0 };
-  html += `<button class="top-nav ${activeTab === 'rbac' ? 'active' : ''}" data-tab="rbac" onclick="switchTab('rbac', 'roles')">${svgIcon('shield', 14)}<span>Access Control</span><span class="top-count">${rbacSum.roles}</span></button>`;
+  if (schema.rbacAllowed) html += `<button class="top-nav ${activeTab === 'rbac' ? 'active' : ''}" data-tab="rbac" onclick="switchTab('rbac', 'roles')">${svgIcon('shield', 14)}<span>Access Control</span><span class="top-count">${rbacSum.roles}</span></button>`;
   html += `<button class="top-nav ${activeTab === 'docs' ? 'active' : ''}" data-tab="docs" onclick="switchTab('docs', 'quickstart')">${svgIcon('book', 14)}<span>Docs</span></button>`;
   nav.innerHTML = html;
 

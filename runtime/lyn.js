@@ -408,10 +408,14 @@
     return out;
   }
 
+  const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
   /** v as JSON, objects' keys in their order (see ORDER). replacer as JSON.stringify's, applied first. */
   function toJson(v, space, replacer) {
     return JSON.stringify(v, function (k, x) {
       if (replacer) x = replacer.call(this, k, x);
+      // A lone surrogate (half of a UTF-16 pair: a string cut in the middle of an emoji) can't be UTF-8: the
+      // server gets U+FFFD in its place
+      if (typeof x === 'string') return x.replace(LONE_SURROGATE, '\uFFFD');
       if (x === null || typeof x !== 'object' || Array.isArray(x)) return x;
       const r = raw(x);
       // JSON.stringify lists a proxy's keys from its ownKeys trap
@@ -571,10 +575,40 @@
     if (v === Infinity) return 'Inf';
     if (v === -Infinity) return '-Inf';
     if (Number.isSafeInteger(v)) return String(v === 0 ? 0 : v); // (-0 is "0")
-    const [mant, e] = v.toExponential(14).split('e');
-    const exp = Number(e);
-    if (exp >= -4 && exp < 15) return String(Number(v.toPrecision(15)));
+    let [mant, e] = v.toExponential(14).split('e');
+    let exp = Number(e);
+    // JS rounds a half-way value up, Perl's "%.15g" to even: 100000000000000.5 is "100000000000000". It is a tie
+    // only when v's exact value has 16 digits, the last a 5
+    if (v.toExponential(15).split('e')[0].endsWith('5')) {
+      const [digits, x] = exactDigits(v);
+      if (digits.length === 16) {
+        let keep = digits.slice(0, 15);
+        exp = x;
+        if (Number(keep[14]) % 2 === 1) {
+          keep = (BigInt(keep) + 1n).toString();
+          if (keep.length > 15) [keep, exp] = [keep.slice(0, 15), x + 1];
+        }
+        mant = (v < 0 ? '-' : '') + keep[0] + '.' + keep.slice(1);
+      }
+    }
+    if (exp >= -4 && exp < 15) return String(Number(mant + 'e' + exp));
     return mant.replace(/\.?0+$/, '') + 'e' + (exp < 0 ? '-' : '+') + String(Math.abs(exp)).padStart(2, '0');
+  }
+
+  /** v's significant decimal digits, exactly (a double is a binary fraction: its decimal ends), and the first one's exponent. */
+  function exactDigits(v) {
+    const dv = new DataView(new ArrayBuffer(8));
+    dv.setFloat64(0, Math.abs(v));
+    const hi = dv.getUint32(0);
+    const eb = (hi >>> 20) & 0x7ff;
+    let m = (BigInt(hi & 0xfffff) << 32n) | BigInt(dv.getUint32(4));
+    let e = -1074;
+    if (eb) {
+      m |= 1n << 52n;
+      e = eb - 1075;
+    }
+    const s = e >= 0 ? (m << BigInt(e)).toString() : (m * 5n ** BigInt(-e)).toString();
+    return [s.replace(/0+$/, ''), s.length - 1 + (e < 0 ? e : 0)];
   }
 
   function utf8Length(s) {
@@ -1110,18 +1144,27 @@
       }
     }
 
-    function updateTexts() {
+    // The text each binding gave last time. At hydration the server's text stays when it is the same value, which
+    // the browser only writes with fewer digits (an integer beyond 2^53), until the binding gives another one; when
+    // the state is not the one the server rendered (hot reload keeps the old state), the binding's text replaces it.
+    const textLast = new Map();
+    function updateTexts(seed) {
       if (!def.texts) return;
       for (const [slotId, fn] of Object.entries(def.texts)) {
         const node = textSlots.get(slotId);
         if (!node) continue;
         try {
           const str = textOf(fn(state, props));
-          if (node.nodeValue !== str) {
+          if (seed) {
+            textLast.set(slotId, str);
+            const text = node.nodeValue;
+            if (text !== str && !(text.trim() !== '' && php.strval(Number(text)) === str)) node.nodeValue = str;
+          } else if (textLast.get(slotId) !== str) {
+            textLast.set(slotId, str);
             node.nodeValue = str;
           }
         } catch (err) {
-          report(err, compName, 'updating text binding ' + slotId);
+          if (!seed) report(err, compName, 'updating text binding ' + slotId);
         }
       }
     }
@@ -1207,6 +1250,7 @@
 
     // Blocks are rendered by the browser on mount so their elements get event handlers
     rendering(updateBlocks);
+    rendering(() => updateTexts(true));
     if (def.page) {
       for (let i = 0; i < def.page.length; i++) {
         if (def.page[i].kind === 'head') {
@@ -1235,7 +1279,12 @@
       if (inHtml(root)) return;
       const compName = root.getAttribute('data-pe-comp');
       if (compName && registry.has(compName)) {
-        hydrateIsland(root, registry.get(compName), compName);
+        // (one island that fails is reported; the others still hydrate)
+        try {
+          hydrateIsland(root, registry.get(compName), compName);
+        } catch (err) {
+          report(err, compName, 'hydrating');
+        }
       }
     });
   }

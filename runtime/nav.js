@@ -222,6 +222,16 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady, inHt
     while (oldSlot.childNodes.length) oldSlot.removeChild(oldSlot.childNodes[0]);
     for (const node of Array.from(newSlot.childNodes)) oldSlot.appendChild(node);
 
+    // The new page's island state. Its islands are numbered from i1 again, so the old page's state scripts would
+    // give them the old page's state: those go (the islands kept, the layout's, have read theirs), the new ones come.
+    for (const script of Array.from(document.querySelectorAll('script[data-pe-state]'))) {
+      if (!oldSlot.contains(script) && script.parentNode) script.parentNode.removeChild(script);
+    }
+    const stateHome = document.body || oldSlot;
+    for (const script of Array.from(next.querySelectorAll('script[data-pe-state]'))) {
+      if (!oldSlot.contains(script)) stateHome.appendChild(script);
+    }
+
     // One script, or while debugging, the runtime's part and then each component's
     for (const script of Array.from(next.querySelectorAll('script[data-lyn-components]'))) {
       if (allowedBy(nonces, script)) runScript(script.textContent);

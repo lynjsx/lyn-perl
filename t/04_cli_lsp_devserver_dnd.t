@@ -115,7 +115,8 @@ SKIP: {
     my $html = $res->body;
 
     # Extract compiled inline script & state JSON directly from SSR HTML
-    my ($inline_js)  = $html =~ m{<script data-lyn-components>\s*(.*?)\s*</script>}s;
+    my $inline_js = join "\n", $html =~ m{<script data-lyn-components>\s*(.*?)\s*</script>}sg;
+    undef $inline_js unless length $inline_js;
     my ($state_json) = $html =~ m{<script type="application/json" data-pe-state="i1">(.*?)</script>}s;
     ok(defined($inline_js) && defined($state_json), 'Extracted compiled TaskBoard inline JS + state JSON from SSR HTML');
 

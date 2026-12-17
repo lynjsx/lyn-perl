@@ -790,7 +790,8 @@ sub _serve_static ($self, $path) {
 # internal error whose details are shown only in dev (and logged to STDERR otherwise).
 sub _error_payload ($self, $err) {
     if (blessed($err) && $err->isa('Lyn::ValidationError')) {
-        return (422, { error => $err->message, errors => $err->errors });
+        # (also as data.errors: what an RPC error carries beyond its message, which call() gives as its error data)
+        return (422, { error => $err->message, errors => $err->errors, data => { errors => $err->errors } });
     }
     if (blessed($err) && $err->isa('Lyn::RpcError')) {
         my %body = (error => $err->message);

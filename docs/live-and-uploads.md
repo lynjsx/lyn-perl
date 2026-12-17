@@ -84,9 +84,9 @@ Lyn::Runtime::LiveHub->global->authorize('project:*', sub ($user, $ch, $req) { .
 
 See [Channel Authorization](live.md#channel-authorization).
 
-## 6-Slot `call()` & File Uploads with Progress
+## 8-Slot `call()` & File Uploads with Progress
 
-`call()` wraps external HTTP endpoints, multipart uploads, or server callbacks with reactive `$data`, `$status`, `$error`, `$loading`, `$run`, and live 0–100% `$progress`:
+`call()` wraps external HTTP endpoints, multipart uploads, or server callbacks with reactive `$data`, `$status`, `$error`, `$loading`, `$run`, live 0–100% `$progress`, the error's data `$err_data` and the HTTP status `$code`. The slots are positional: bind the ones you use, and leave out the ones at the end you don't (or write `undef` for one in between).
 
 ```perl
 my ($up_data, $up_status, $up_err, $up_loading, $upload, $progress) =
@@ -116,3 +116,37 @@ sub api_upload($req) {
     return { filename => $file->filename, size => $file->size };
 }
 ```
+
+### Field errors and the status code (`$err_data`, `$code`)
+
+The 7th slot is what the server said beyond the message when the call failed. For a `validate()` failure (HTTP 422),
+from an endpoint or from a server function called in a `call(sub { ... })`, it is `{ errors => { field => message } }`,
+so a form can show each message next to its field. It is `undef` when the server sent nothing more, and it goes back to
+`undef` each time the call starts.
+
+The 8th slot is the HTTP status of the last response: `200`, `201`... on success, `422`, `403`, `500`... on a failure
+(the server function's status, for a callback that calls one). It is `0` while the first call is loading, before any
+response, and after a network error. A callback that returns anything other than a response (a server function's
+result, a value) counts as `200`. A response that comes back after a newer call started, or after the call was
+aborted, changes nothing.
+
+```perl
+sub ContactForm() {
+    my $draft = state({ name => '', email => '' });
+    my ($saved, $status, $err, $loading, $save, undef, $err_data, $code) =
+        call(sub { save_contact($draft) }, lazy => 1);
+    my $field_errors = $err_data ? $err_data->{errors} : {};
+    return (
+        <form onSubmit={sub ($e) { $e->preventDefault; $save->(); }}>
+            <input value={$draft->{name}} onInput={sub ($e) { $draft = { %$draft, name => $e->target->value }; }} />
+            {$field_errors->{name} ? <p class="field-error">{$field_errors->{name}}</p> : undef}
+            <button disabled={$loading}>Save</button>
+            {$code == 422 ? <p>Check the fields above.</p> : undef}
+            {$status eq 'error' && $code != 422 ? <p>{$err} (HTTP {$code})</p> : undef}
+        </form>
+    );
+}
+```
+
+The same works for an endpoint: `call('/api/contacts', method => 'POST', body => $draft, lazy => 1)` gets the 422
+body's `errors` as `$err_data->{errors}` (see [validate()](endpoints.md#built-in-validate)).

@@ -117,9 +117,11 @@ browser, sort it: `sort keys %$h`.
   (`1000000000000000`) where the server writes a float that happens to be whole and from 1e15 on in exponent form
   (`2**53` is `9.00719925474099e+15` there). **Integers past ±(2^53 − 1)** keep their digits in the server's JSON
   (`9007199254740993` stays an integer, never a string), but the browser reads them as the nearest double
-  (`9007199254740992`): send such ids as strings when the browser must keep them exact. A text binding (`{$id}`) keeps the
-  digits the server wrote until its value changes in the browser; inside a block (a map, a condition) the browser
-  writes the nearest double (`9.00719925474099e+15`) when it hydrates.
+  (`9007199254740992`): send such ids as strings when the browser must keep them exact. Hydration keeps the text the
+  server wrote, in a text binding (`{$id}`) and inside a block (a map, a condition) alike, until its value changes in
+  the browser; then the browser writes the nearest double (`9.00719925474099e+15`). In development, with hot reload
+  on, a block's number is written the browser's way when the page loads: a hot reload keeps each island's state, which
+  the server's new HTML doesn't show, so the browser writes all of its text.
 - **A number used as a string.** Perl marks a number it has stringified (interpolated, compared with `eq`, sorted
   without a block) as a string too, and JSON::PP then sends it as `"10"`; in the browser it stays the number `10`. The
   value reads the same on both sides.

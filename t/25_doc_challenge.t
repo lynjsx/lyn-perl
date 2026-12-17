@@ -409,6 +409,44 @@ await settle();
 assert.strictEqual($('#inc').textContent, '1');
 assert.strictEqual($('#big').textContent, '9007199254740993', 'another binding changed, not this one');
 JS
+
+    # Inside a block (a condition, a map) blocks.js adopts the server's text: an integer past 2^53 keeps its digits
+    # there too, and so does a list's rows
+    $pages = pages_of({ index => <<'LYNP' }, '/');
+sub Index() {
+    my $big = state(9007199254740993);
+    my $ids = state([9007199254740993, 9007199254740995]);
+    my $show = state(1);
+    my $n = state(0);
+    return (<div>
+        {$show ? <p id="in-cond">{$big}</p> : undef}
+        <ul>{map { <li>{$_}</li> } @$ids}</ul>
+        <button id="inc" onClick={sub { $n++; }}>{$n}</button>
+        <button id="set" onClick={sub { $big = 12; }}>set</button>
+    </div>);
+}
+LYNP
+    like($pages->{'/'}{body}, qr{id="in-cond"[^>]*>(?:<!--[^>]*-->)*9007199254740993<}, 'the server writes all the digits in the block');
+    browser('hydration keeps the digits the server wrote inside a block', $pages, '/', <<'JS');
+start();
+await settle();
+assert.strictEqual($('#in-cond').textContent, '9007199254740993');
+assert.deepStrictEqual($$('li').map((li) => li.textContent), ['9007199254740993', '9007199254740995']);
+$('#inc').click();
+await settle();
+assert.strictEqual($('#inc').textContent, '1');
+assert.strictEqual($('#in-cond').textContent, '9007199254740993', 'another value changed, not this one');
+assert.deepStrictEqual($$('li').map((li) => li.textContent), ['9007199254740993', '9007199254740995']);
+$('#set').click();
+await settle();
+assert.strictEqual($('#in-cond').textContent, '12', 'its own value changed: the browser writes it');
+assert.deepStrictEqual(errors, []);
+JS
+    # (blocks.js keeps all the server's text with lyn.keepServerText, which pages get unless they hot reload: a hot
+    # reload keeps an island's state, which the server's new HTML doesn't show)
+    my $keep = qr{<script data-lyn-runtime>window\.__lyn&&\(window\.__lyn\.keepServerText=true\);</script>};
+    like(Lyn::Runtime::BrowserRuntime->runtime_tags(has_islands => 1), $keep, 'pages keep the server\'s text');
+    unlike(Lyn::Runtime::BrowserRuntime->runtime_tags(has_islands => 1, dev => 1), $keep, 'not with hot reload');
 };
 
 finding 'DC-12: <textarea>, <script> and <style> get no markers' => sub {

@@ -89,14 +89,14 @@ The cross-port decisions, beyond the findings:
 
 ## Needs a shared runtime change
 
-- **`runtime/blocks.js`, `adopt()`: keep the server's text when hydrating, when it is the same value.** In
-  `adopt(node, v, mounts)`, replace `if (node.nodeValue !== v.text) node.nodeValue = v.text;` with
-  `const t = node.nodeValue; if (t !== v.text && !(t.trim() !== '' && php.strval(Number(t)) === v.text)) node.nodeValue = v.text;`.
-  Reason: decision 3 (hydration must not change server-rendered text when the state is unchanged). Today an integer
-  beyond 2^53 inside a block (a map or a condition) is rewritten from `9007199254740993` to `9.00719925474099e+15` on
-  page load. The condition keeps the text only when it is the number the browser would write with fewer digits, so a
-  hot reload that keeps the old state still gets its text. Lyn Perl's own text bindings (`runtime/lyn.js`,
-  `updateTexts`) do exactly this; test "decision 3 and 4" in `t/25_doc_challenge.t`.
+- **`runtime/blocks.js`: keep the server's text when hydrating, when it is the same value (in development too).**
+  Lyn PHP's blocks.js (4f53e64, copied in, see "Runtime sync" below) keeps the server's text when `Number(a) ===
+  Number(b)`. That doesn't cover Perl: the browser writes `9007199254740993` as `9.00719925474099e+15` (`%.15g`), a
+  different double (`9007199254740990`). Lyn Perl now turns `lyn.keepServerText` on, so pages keep the digits, but not
+  with hot reload (development), where it would keep the server's text for a state the hot reload restored. The
+  narrow test would hold in development too: in `sameNumber(a, b)`, also accept
+  `NUMBER.test(a) && php.strval(Number(a)) === b` (the browser's own way of writing the server's number), as Lyn
+  Perl's `updateTexts` does. Test "decision 3 and 4" in `t/25_doc_challenge.t`.
 
 Decision 2 (one broken island) needed no shared change: Lyn Perl puts each component's code in its own script and
 `runtime/lyn.js` catches an island's error during hydration and reports it with the component's name.
@@ -110,3 +110,34 @@ None of the findings. Smaller gaps that remain, documented in `docs/browser-stdl
   says to move it into the file or out of the reactive part (the browser only has the file's own components).
 - A route parameter can't hold `/` (`%2F` is decoded before routing, as by most servers): documented, with the query
   string as the way to send such values.
+
+## Runtime sync (Lyn PHP 4f53e64)
+
+`runtime/blocks.js`, `call.js`, `components.js` and `hmr.js` are Lyn PHP's, byte for byte; `runtime/dist` was rebuilt
+(`node runtime/build.mjs`). `lyn.js`, `nav.js` and `live.js` stay Lyn Perl's own.
+
+- **`call()` slots 7 and 8.** `my ($data, $status, $err, $loading, $run, $progress, $err_data, $code) = call(...)`:
+  `$err_data` is a failed call's data (a 422's `{ errors => {...} }`, from an endpoint or a server function), `$code`
+  the HTTP status of the last response (0 while loading, before the first response and after a network error; 200
+  for a callback that returns something other than a response). Test: `t/26_call_error_data.t`. Docs:
+  `docs/live-and-uploads.md`.
+- **`lazy => 1` on a callback.** `call(sub { ... }, lazy => 1)` now waits for its `$run`; the option used to be
+  dropped for callbacks, which ran when the page loaded.
+- **Hydration keeps the server's text inside blocks** (decision 3): pages without hot reload get
+  `window.__lyn.keepServerText = true` (one more `<script data-lyn-runtime>` after `lyn.js`); `runtime/lyn.js`'s text
+  bindings honour it too.
+- **Shared runtime fixes.** An error while one block or component updates is reported and the rest of the page goes
+  on; a keyed row that moves keeps the focus and caret of its input; hot reload understands a `poll` event.
+
+### Upgrade notes
+
+- **422 body.** A validation error's JSON also carries `data: { errors: {...} }` (endpoints and RPC; `errors` stays).
+  RPC clients read it as the error's data, as Lyn PHP's do.
+- **`call(sub { ... }, lazy => 1)`** no longer runs on page load: call its `$run` (5th slot). Remove `lazy => 1` to keep
+  the old behaviour.
+- **Hydration.** On pages without hot reload, text the server rendered is no longer replaced on load when the browser
+  would write it differently (an integer past 2^53, a value Perl writes another way); it changes when its value does.
+  To have the browser rewrite it, set `window.__lyn.keepServerText = false` in a script of the page, after `lyn.js`
+  (hydration starts once the page has loaded).
+- **Page HTML.** Pages that load the runtime have one more inline `<script data-lyn-runtime>` (or, in development,
+  the `hmrPoll` one as before). A strict Content-Security-Policy that lists hashes of inline scripts must add it.

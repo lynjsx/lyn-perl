@@ -144,7 +144,7 @@ sub _emit_component ($self, $comp) {
     }
     for (my $ci = 0; $ci < @{ $comp->{call_specs} }; $ci++) {
         my $cs = $comp->{call_specs}[$ci];
-        for my $slot (qw(data status error loading progress)) {
+        for my $slot (qw(data status error loading progress errorData code)) {
             if (defined $cs->{vars}{$slot}) {
                 $reactive{ $cs->{vars}{$slot} } = 1;
                 $state_set{ $cs->{vars}{$slot} } = 1;
@@ -244,7 +244,7 @@ sub _emit_component ($self, $comp) {
         my $stmt_dir = $self->_line_dir(($comp->{stmt_lines} // [])->[$i]);
         push @body_lines, $stmt_dir if length $stmt_dir;
 
-        # 1. `my ($d, $st, $e, $l, $run, $prog) = call(...);`
+        # 1. `my ($d, $st, $e, $l, $run, $prog, $err_data, $code) = call(...);`
         if ($s =~ /\Amy\s*\(([^)]+)\)\s*=\s*call\s*\((.*)\)\s*;?\z/s) {
             my $spec = Lyn::Compiler::Analyzer::_parse_call_spec($1, $2, $self->{analysis}{file}, $comp->{line});
             my $v = $spec->{vars};
@@ -253,6 +253,8 @@ sub _emit_component ($self, $comp) {
             push @body_lines, "    \$$v->{error} = undef;"                if defined $v->{error};
             push @body_lines, "    \$$v->{loading} = JSON::PP::false;"    if defined $v->{loading};
             push @body_lines, "    \$$v->{progress} = 0;"                 if defined $v->{progress};
+            push @body_lines, "    \$$v->{errorData} = undef;"           if defined $v->{errorData};
+            push @body_lines, "    \$$v->{code} = 0;"                     if defined $v->{code};
             push @body_lines, "    my \$$v->{run} = sub { undef };"       if defined $v->{run};
             next;
         }

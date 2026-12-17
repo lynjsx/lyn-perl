@@ -5,16 +5,16 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 
-use JSON::PP ();
+use Encode ();
 use Socket ();
 use Lyn::Errors;
+use Lyn::Json;
 use Lyn::Http::UploadedFile;
 
 # Request JSON: nesting is bounded so a deeply nested body can't exhaust the stack or CPU
 our $MAX_JSON_DEPTH = 64;
 # Form/multipart bodies: at most this many fields (and file parts) per request
 our $MAX_FIELDS = 1000;
-my $JSON_IN = JSON::PP->new->utf8(1)->max_depth($MAX_JSON_DEPTH);
 
 sub new ($class, %opts) {
     my $headers = {};
@@ -33,8 +33,11 @@ sub new ($class, %opts) {
         body_too_large => $opts{body_too_large} ? 1 : 0,
         secure       => $opts{secure} ? 1 : 0,
         _parsed_q    => undef,
+        _q_lists     => undef,
         _parsed_json => undef,
+        _json_done   => 0,
         _parsed_form => undef,
+        _form_lists  => undef,
         _parsed_mp   => 0,
         _files       => {},
     }, $class;
@@ -194,15 +197,41 @@ sub route_params ($self, @val) {
     return $self->{route_params};
 }
 
+# Query string, form and multipart text arrive as UTF-8 and are decoded to characters, as JSON bodies are (a
+# malformed sequence becomes U+FFFD, as the browser's URLSearchParams reads it). With a repeated key
+# (`?tag=a&tag=b`), query('tag') is the last value and query_all('tag') all of them.
 sub query ($self, $key = undef) {
-    $self->{_parsed_q} //= _parse_urlencoded($self->{query_string});
+    $self->_parse_query unless $self->{_parsed_q};
     return defined($key) ? $self->{_parsed_q}{$key} : $self->{_parsed_q};
 }
 
+sub query_all ($self, $key) {
+    $self->_parse_query unless $self->{_parsed_q};
+    return @{ $self->{_q_lists}{$key} // [] };
+}
+
+sub _parse_query ($self) {
+    my %lists;
+    $self->{_parsed_q} = _parse_urlencoded($self->{query_string}, undef, \%lists);
+    $self->{_q_lists}  = \%lists;
+    return;
+}
+
+# The JSON body as data; undef when there is no body. A body that is not JSON, or nests deeper than
+# $MAX_JSON_DEPTH, dies with a Lyn::HttpError (400 "Invalid JSON body"), and one over max_json_body with a 413, so
+# a handler never runs on a request it can't read.
 sub json ($self) {
-    return $self->{_parsed_json} if defined $self->{_parsed_json};
+    return $self->{_parsed_json} if $self->{_json_done};
     return undef unless length($self->{raw_body});
-    my $val = eval { $JSON_IN->decode($self->{raw_body}) };
+    # (Lyn::Http::App sets max_json from max_json_body: JSON::PP decodes about a megabyte per CPU-second)
+    die Lyn::HttpError->new("JSON body too large (max $self->{max_json} bytes)", status => 413)
+        if $self->{max_json} && length($self->{raw_body}) > $self->{max_json};
+    my $val = eval { Lyn::Json->decode_request($self->{raw_body}, $MAX_JSON_DEPTH) };
+    if (my $err = $@) {
+        my $why = $err =~ /nesting/ ? " (nested deeper than $MAX_JSON_DEPTH levels)" : '';
+        die Lyn::HttpError->new("Invalid JSON body$why", status => 400);
+    }
+    $self->{_json_done}   = 1;
     $self->{_parsed_json} = $val;
     return $val;
 }
@@ -212,8 +241,14 @@ sub form ($self) {
         $self->_parse_multipart unless $self->{_parsed_mp};
         return $self->{_parsed_form} // {};
     }
-    $self->{_parsed_form} //= _parse_urlencoded($self->{raw_body}, $MAX_FIELDS);
+    $self->{_parsed_form} //= _parse_urlencoded($self->{raw_body}, $MAX_FIELDS, $self->{_form_lists} = {});
     return $self->{_parsed_form};
+}
+
+# Every value of a repeated form field (`<select multiple>`, checkboxes with one name)
+sub param_all ($self, $key) {
+    $self->form;
+    return @{ ($self->{_form_lists} // {})->{$key} // [] };
 }
 
 sub files ($self) {
@@ -272,20 +307,23 @@ sub _parse_multipart ($self) {
         my ($filename) = $disp =~ /\bfilename="([^"]*)"/;
         next unless defined $field;
 
+        $field = _utf8($field);
         if (defined $filename) {
             $self->{_files}{$field} = Lyn::Http::UploadedFile->new(
                 field        => $field,
-                filename     => $filename,
+                filename     => _utf8($filename),
                 content_type => $hdrs{'content-type'} // 'application/octet-stream',
                 bytes        => $body,
             );
         } else {
-            $self->{_parsed_form}{$field} = $body;
+            my $v = _utf8($body);
+            $self->{_parsed_form}{$field} = $v;
+            push @{ $self->{_form_lists}{$field} }, $v;
         }
     }
 }
 
-sub _parse_urlencoded ($str, $max = undef) {
+sub _parse_urlencoded ($str, $max = undef, $lists = undef) {
     my %out;
     return \%out unless defined($str) && length($str);
     my @pairs = defined($max) ? split(/&/, $str, $max + 1) : split(/&/, $str);
@@ -294,7 +332,9 @@ sub _parse_urlencoded ($str, $max = undef) {
     for my $pair (@pairs) {
         my ($k, $v) = split /=/, $pair, 2;
         next unless defined $k && length($k);
-        $out{ _uri_decode($k) } = defined($v) ? _uri_decode($v) : '';
+        my ($dk, $dv) = (_uri_decode($k), defined($v) ? _uri_decode($v) : '');
+        $out{$dk} = $dv;
+        push @{ $lists->{$dk} }, $dv if $lists;
     }
     return \%out;
 }
@@ -302,7 +342,14 @@ sub _parse_urlencoded ($str, $max = undef) {
 sub _uri_decode ($s) {
     $s =~ tr/+/ /;
     $s =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;
-    return $s;
+    return _utf8($s);
+}
+
+# UTF-8 bytes to characters; a malformed sequence becomes U+FFFD (as browsers decode URLs and forms)
+sub _utf8 ($bytes) {
+    return $bytes unless defined($bytes) && $bytes =~ /[\x80-\xff]/;
+    return $bytes if utf8::is_utf8($bytes);
+    return Encode::decode('UTF-8', $bytes, Encode::FB_DEFAULT());
 }
 
 1;

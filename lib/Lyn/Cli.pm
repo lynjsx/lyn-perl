@@ -8,6 +8,7 @@ no warnings 'experimental::signatures';
 use File::Spec;
 use File::Path qw(make_path);
 use File::Basename qw(basename);
+use Scalar::Util ();
 use JSON::PP qw(encode_json);
 
 use Lyn;
@@ -97,13 +98,22 @@ sub _cmd_new ($class, @argv) {
     }) . "\n");
 
     _write_new(File::Spec->catfile($root, 'app.psgi'), <<'PSGI');
+# The app: `lynp serve` runs this file, as plackup, Starman or any PSGI server does. Middleware goes here.
 use v5.34;
 use strict;
 use warnings;
-use FindBin qw($RealBin);
+use feature 'signatures';
+no warnings 'experimental::signatures';
+use Cwd qw(abs_path);
+use File::Basename qw(dirname);
 use Lyn::Http::App;
 
-Lyn::Http::App->from_dir($RealBin)->to_psgi;
+my $app = Lyn::Http::App->from_dir(dirname(abs_path(__FILE__)));
+
+# $app->use(Lyn::Auth->session_middleware(...));
+# $app->use(sub ($req, $next) { my $res = $next->($req); $res->set_header('X-Frame-Options', 'DENY'); $res });
+
+$app->to_psgi;
 PSGI
 
     _write_new(File::Spec->catfile($root, 'public', 'style.css'), <<'CSS');
@@ -174,14 +184,40 @@ sub _cmd_serve ($class, @argv) {
         $ENV{LYN_SPLIT_ROLE} = $split;
         print "Lyn Perl split service role: $split\n";
     }
-    my $app = Lyn::Http::App->from_dir($dir);
+    # The app's own app.psgi when it has one (its middleware, sessions...), otherwise the app as from_dir builds it
+    my ($app, $config) = _serve_app($dir);
     my $srv = Lyn::Http::DevServer->new(
         app  => $app,
-        host => $host // $app->config->host,
-        port => defined($port) ? int($port) : $app->config->port,
+        host => $host // $config->host,
+        port => defined($port) ? int($port) : $config->port,
     );
     $srv->run;
     return 0;
+}
+
+# (app, config) for `lynp serve`: app.psgi's answer (a PSGI app or a Lyn::Http::App) when the directory has one
+sub _serve_app ($dir) {
+    my $psgi = File::Spec->rel2abs(File::Spec->catfile($dir, 'app.psgi'));
+    unless (-f $psgi) {
+        my $app = Lyn::Http::App->from_dir($dir);
+        return ($app, $app->config);
+    }
+    print "Lyn Perl: running $psgi\n";
+    my $app = do {
+        package main;
+        local $0 = $psgi;
+        my $res = do $psgi;
+        die "lynp serve: $psgi failed: $@" if $@;
+        die "lynp serve: can't read $psgi: $!" if !defined($res) && $!;
+        $res;
+    };
+    if (ref($app) eq 'CODE') {
+        return ($app, Lyn::Config->load($dir));
+    }
+    if (Scalar::Util::blessed($app) && $app->isa('Lyn::Http::App')) {
+        return ($app, $app->config);
+    }
+    die "lynp serve: $psgi must return a PSGI app (Lyn::Http::App->from_dir(...)->to_psgi) or a Lyn::Http::App\n";
 }
 
 sub _cmd_queue_work ($class, @argv) {

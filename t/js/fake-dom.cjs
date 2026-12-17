@@ -191,13 +191,15 @@ function walk(root, visit) {
   }
 }
 
-// Supports: tag, .class, [attr], [attr="v"], and compounds of them (no combinators).
+// Supports: tag, #id, .class, [attr], [attr="v"], and compounds of them (no combinators).
 function matches(el, selector) {
   return selector.split(',').some((part) => {
-    const re = /^([a-zA-Z][\w-]*)?((?:\.[\w-]+)*)((?:\[[\w-]+(?:="[^"]*")?\])*)$/;
+    const re = /^([a-zA-Z][\w-]*)?(?:#([\w-]+))?((?:\.[\w-]+)*)((?:\[[\w-]+(?:="[^"]*")?\])*)$/;
     const m = part.trim().match(re);
     if (!m) throw new Error('fake-dom: unsupported selector ' + selector);
     if (m[1] && el.tagName.toUpperCase() !== m[1].toUpperCase()) return false;
+    if (m[2] !== undefined && FakeElement.prototype.getAttribute.call(el, 'id') !== m[2]) return false;
+    m.splice(2, 1);
     const classes = (FakeElement.prototype.getAttribute.call(el, 'class') || '').split(/\s+/);
     for (const c of m[2].split('.').slice(1)) {
       if (!classes.includes(c)) return false;

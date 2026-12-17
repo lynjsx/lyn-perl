@@ -144,18 +144,21 @@ LYNP
     is(eval "${pkg}::count_keys({ a => 1 }, [])", 1, 'arguments override defaults');
 };
 
-# ---------------------------------------------------------------- Analyzer: words in string literals are data
+# ---------------------------------------------------------------- Analyzer: a local that reads no state
+# (it is computed on the server, whatever words its code has, and the browser gets its value with the props: its code,
+# a real open() or system() call too, never reaches the page)
 subtest 'string literals do not look like server calls' => sub {
-    my $derived = sub ($lit) {
+    my $js = sub ($lit) {
         my $c = Lyn::Compiler::FileCompiler->compile_source(
             "sub Demo() {\n    my \$opts = $lit;\n    my \$n = state(0);\n    return <ul>{map { my \$o = \$_; <li>{\$o}{\$n}</li> } \@{\$opts}}</ul>;\n}\n",
             file => 'literals.lynp');
-        return scalar grep { $_->{name} eq 'opts' } @{ $c->{components}[0]{derived_vars} };
+        return $c->{js_components}{Demo};
     };
-    ok($derived->(q{[ 'open', 'closed' ]}),             "'open' in a string is data");
-    ok($derived->(q{[ "open", { system => "x" } ]}),     'double-quoted words and fat-comma keys are data');
-    ok(!$derived->(q{[ open(my $fh, '<', 'f') ]}),       'a real open() call stays on the server');
-    ok(!$derived->(q{[ "@{[ system('ls') ]}" ]}),        'an interpolating string stays on the server');
+    for my $lit (q{[ 'open', 'closed' ]}, q{[ "open", { system => "x" } ]}, q{[ open(my $fh, '<', 'f') ]}, q{[ "@{[ system('ls') ]}" ]}) {
+        my $got = $js->($lit);
+        like($got, qr/__pe\.pl\.map\(p\.opts,/, "$lit: the browser reads the value the server sends");
+        unlike($got, qr/open|system/, '... and none of its code');
+    }
 };
 
 subtest 'enum fields' => sub {

@@ -23,6 +23,7 @@ use Lyn::Runtime::ComponentContext;
 use Lyn::Runtime::Page;
 use Lyn::Runtime::ZIndex;
 use Lyn::Runtime::LiveHub;
+use Lyn::Http::Request ();
 use Lyn::Runtime::RawHtml;
 
 our $ACTIVE_PROJECT;
@@ -70,19 +71,74 @@ sub render_component ($name, $props = {}) {
 }
 
 sub load ($self) {
-    my $boot = $self->{config}->bootstrap;
-    if (!$self->{bootstrapped} && defined $boot && -f $boot) {
-        $self->{bootstrapped} = 1;
-        my $canon = File::Spec->canonpath($boot);
-        if (!$BOOTSTRAPPED_FILES{$canon}) {
-            $BOOTSTRAPPED_FILES{$canon} = 1;
-            local $ACTIVE_PROJECT = $self;
-            my $ok = do $boot;
-            die "Bootstrap $boot failed: " . ($@ || $!) unless defined $ok;
-        }
-    }
+    $self->_use_app_lib;
+    $self->_run_bootstrap;
     $self->rebuild;
+    $self->_reload_app_files;    # (what a hot reload compares with)
     return $self;
+}
+
+# The app's own modules (`lib/*.pm`) load like a CPAN module's: `use MyApp::Parse;` in a .lynp file or bootstrap.pl
+sub _use_app_lib ($self) {
+    my $lib = File::Spec->catdir($self->{config}->root, 'lib');
+    unshift @INC, $lib if -d $lib && !grep { !ref($_) && $_ eq $lib } @INC;
+    return $lib;
+}
+
+# Runs bootstrap.pl once per process (again with $again: hot reload after it changed)
+sub _run_bootstrap ($self, $again = 0) {
+    my $boot = $self->{config}->bootstrap;
+    return unless defined $boot && -f $boot;
+    return if $self->{bootstrapped} && !$again;
+    $self->{bootstrapped} = 1;
+    my $canon = File::Spec->canonpath($boot);
+    return if $BOOTSTRAPPED_FILES{$canon} && !$again;
+    $BOOTSTRAPPED_FILES{$canon} = 1;
+    local $ACTIVE_PROJECT = $self;
+    my $abs = File::Spec->rel2abs($boot);
+    my $ok = do $abs;
+    die "Bootstrap $boot failed: " . ($@ || $!) unless defined $ok;
+    return;
+}
+
+# Dev hot reload of what isn't a .lynp file: lyn.json (the config, read again), bootstrap.pl (run again) and the
+# app's lib/*.pm (the modules that changed are loaded again). After any of them, every .lynp file is compiled again,
+# since a compiled page holds the subs it imported. True when something changed.
+sub _reload_app_files ($self) {
+    my $cfg  = $self->{config};
+    my $root = $cfg->root;
+    my $lib  = $self->_use_app_lib;
+    my (%sig, @pms);
+    _scan_dir_files($lib, qr/\.pm\z/i, {}, \@pms) if -d $lib;
+    my $json = File::Spec->catfile($root, 'lyn.json');
+    for my $p (grep { defined && -f } $json, $cfg->bootstrap, @pms) {
+        my @st = Time::HiRes::stat($p);
+        $sig{$p} = join(':', $st[9] // 0, $st[7] // 0, $st[1] // 0);
+    }
+    my $prev = $self->{app_file_sigs};
+    $self->{app_file_sigs} = \%sig;
+    return 0 unless $prev;    # (the first look: what was loaded)
+    my @changed = grep { ($prev->{$_} // '') ne $sig{$_} } keys %sig;
+    push @changed, grep { !exists $sig{$_} } keys %$prev;
+    return 0 unless @changed;
+
+    my %is = map { $_ => 1 } @changed;
+    if ($is{$json} && $cfg->can('reload')) {
+        $cfg->reload;
+    }
+    # Modules from lib/ that changed: out of %INC and required again
+    my $lib_canon = File::Spec->canonpath($lib);
+    for my $mod (sort keys %INC) {
+        my $file = $INC{$mod};
+        next unless defined($file) && !ref($file) && $is{ File::Spec->canonpath($file) };
+        next unless index(File::Spec->canonpath($file), "$lib_canon/") == 0;
+        delete $INC{$mod};
+        local $SIG{__WARN__} = sub ($w) { warn $w unless $w =~ /\ASubroutine .* redefined/ };
+        eval { require $mod; 1 } or die $@;
+    }
+    $self->_run_bootstrap(1) if defined($cfg->bootstrap) && $is{ $cfg->bootstrap };
+    $self->{files} = {};    # (every .lynp file is compiled again)
+    return 1;
 }
 
 sub _file_sig_parts ($self, $path) {
@@ -185,8 +241,9 @@ sub hmr_fingerprint ($self) {
 
 sub reload_if_changed ($self) {
     return 0 unless $self->{config}->dev && !Lyn::Env->is_production;
+    my $changed = $self->_reload_app_files ? 1 : 0;
     my $found   = $self->_discover_files;
-    my $changed = defined($self->{compile_error}) ? 1 : 0;
+    $changed ||= defined($self->{compile_error}) ? 1 : 0;
 
     if (!$changed && scalar(@$found) != scalar(keys %{ $self->{files} })) {
         $changed = 1;
@@ -384,7 +441,7 @@ sub rebuild ($self) {
     if (%{ $self->{admin_functions} }) {
         my $all_js = join("\n", map { $_->{js} // '' } values %{ $self->{components} });
         for my $fname (keys %{ $self->{admin_functions} }) {
-            if ($all_js =~ /\b\Q$fname\E\s*\(/) {
+            if ($all_js =~ /\b\Q$fname\E\s*\(|__lyn\.callServer\("\Q$fname\E"/) {
                 my $af = delete $self->{admin_functions}{$fname};
                 $self->{server_reg}->register(
                     $fname,
@@ -513,6 +570,31 @@ sub _check_component_guards ($self, $files) {
                 if ref($comp->{admin}) eq 'HASH' && defined $comp->{admin}{ability};
         }
     }
+    $self->_check_extern_calls($files);
+    return 1;
+}
+
+# The browser calls a function that isn't in its file as a server function of another .lynp file
+# (Lyn::Compiler::PerlToJs::extern_calls): one of the app's files must have it, else it is a compile error there.
+sub _check_extern_calls ($self, $files) {
+    my (%callable, %endpoint);
+    for my $compiled (values %$files) {
+        for my $fn (@{ $compiled->{functions} // [] }) {
+            next if Lyn::Runtime::ServerRegistry->is_private_name($fn->{name});
+            (defined $fn->{route} ? $endpoint{ $fn->{name} } : $callable{ $fn->{name} }) = 1;
+        }
+    }
+    for my $path (sort keys %$files) {
+        my $calls = $files->{$path}{extern_calls} // {};
+        for my $name (sort keys %$calls) {
+            next if $callable{$name};
+            my $why = $endpoint{$name}
+                ? "$name() is an endpoint (route(...)), which the browser reaches by its URL: use call(), or a server function"
+                : "$name() is not defined: it is not a sub of this .lynp file, nor a server function of another one, nor a "
+                    . 'builtin of docs/browser-stdlib.md';
+            die Lyn::CompileError->new("in browser code, $why", file => $path, line => $calls->{$name} // 1, col => 1);
+        }
+    }
     return 1;
 }
 
@@ -546,7 +628,7 @@ sub match_page ($self, $path) {
             for (my $i = 0; $i < @{ $r->{params} }; $i++) {
                 my $idx = $i + 1;
                 no strict 'refs';
-                $params{ $r->{params}[$i] } = ${$idx};
+                $params{ $r->{params}[$i] } = Lyn::Http::Request::_utf8(${$idx});
             }
             return ($r, \%params);
         }
@@ -570,7 +652,7 @@ sub match_endpoint ($self, $method, $path) {
             for (my $i = 0; $i < @{ $ep->{params} }; $i++) {
                 my $idx = $i + 1;
                 no strict 'refs';
-                $params{ $ep->{params}[$i] } = ${$idx};
+                $params{ $ep->{params}[$i] } = Lyn::Http::Request::_utf8(${$idx});
             }
             return ($ep, \%params);
         }
@@ -641,17 +723,18 @@ sub render_component_fragment ($self, $comp_name, $props = {}, %opts) {
 }
 
 sub runtime_scripts_for_ctx ($self, $ctx, %opts) {
-    my ($bfn_js, $reg_js) = ('', '');
+    # Each file's functions and each component in a script of its own: one that fails does not stop the others
+    my (@bfn_js, @reg_js);
     my %seen_bfn;
     for my $cname (@{ $ctx->used_components }) {
         my $c = $self->{components}{$cname};
         next unless $c;
         if (length($c->{browser_fn}) && !$seen_bfn{$c->{file}}++) {
-            $bfn_js .= $c->{browser_fn};
+            push @bfn_js, $c->{browser_fn};
         }
-        $reg_js .= $c->{js};
+        push @reg_js, $c->{js} if length($c->{js} // '');
     }
-    my $comp_js = $bfn_js . $reg_js;
+    my $comp_js = [ @bfn_js, @reg_js ];
     my $dev = defined($opts{dev}) ? ($opts{dev} ? 1 : 0) : ($self->{config}->dev ? 1 : 0);
     $dev = 0 if Lyn::Env->is_production;
     return Lyn::Runtime::BrowserRuntime->runtime_tags(
@@ -759,6 +842,12 @@ sub check_all ($self) {
     my $paths = $self->_discover_files;
     my @diags;
     my %files;
+    # What the app loads before its pages: lib/ on @INC, then bootstrap.pl
+    $self->_use_app_lib;
+    if (!eval { $self->_run_bootstrap; 1 }) {
+        push @diags, { file => $self->{config}->bootstrap, line => _error_line("$@", $self->{config}->bootstrap) // 1,
+            col => 1, severity => 'error', message => "$@" =~ s/\s+\z//r };
+    }
     # (the last round checks the files together)
     for my $path (@$paths, undef) {
         eval {
@@ -778,7 +867,8 @@ sub check_all ($self) {
                     line     => $err->line // 1,
                     col      => $err->col  // 1,
                     severity => 'error',
-                    message  => $err->message,
+                    # (the message without the file:line:col the report puts in front of it)
+                    message  => $err->can('raw_message') ? $err->raw_message : $err->message,
                 };
             } else {
                 push @diags, {

@@ -554,9 +554,11 @@ sub csrf_middleware ($class, %opts) {
                 return Lyn::Http::Response->json({ error => 'CSRF token mismatch' }, status => 419);
             }
         }
+        # (known before the page renders, so a form on this very page can carry it: csrf_field())
+        my $tok = $have // $class->generate_csrf_token;
+        $req->{lyn_csrf_token} = $tok;
         my $res = $next->($req);
         if (!defined($have) && ref($res) && $res->can('add_cookie')) {
-            my $tok = $class->generate_csrf_token;
             my $secure = Lyn::Env->is_production ? '; Secure' : '';
             $res->add_cookie("$cookie=$tok; Path=/; SameSite=Lax$secure");
         }

@@ -6,7 +6,8 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 
 use JSON::PP ();
-my $JSON = JSON::PP->new->utf8(0)->allow_nonref(1)->convert_blessed(1);
+use Lyn::Json;
+my $JSON = Lyn::Json->encoder;
 use Lyn::Runtime::ContextStore;
 use Lyn::Runtime::LiveHub;
 

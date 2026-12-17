@@ -251,11 +251,29 @@ sub _analyze_component ($self, %args) {
     my (@state_vars, @context_vars, @live_vars, @call_specs, @derived_vars, @local_handlers, @page_bindings);
     my %reactive;
     my %prop_names = map { $_->{name} => 1 } @{ $args{params} // [] };
+    # Plain locals (`my $x = ...` that reads no state): the browser gets their value from the server, frozen, as it
+    # was when the page rendered. A local that a later statement changes and that depends on state can't be followed
+    # in the browser: the browser code that reads it is a compile error ($server_locals{name} says why).
+    my (%plain, %server_locals, %derived_at);
 
-    for my $st (@$stmts) {
-        my $s = $st;
+    for my $si (0 .. $#$stmts) {
+        my $s = $stmts->[$si];
         $s =~ s/^\s+|\s+$//g;
         next unless length($s);
+
+        # A statement that changes an earlier local (`$acc += $_ for @{$items};`, `$x =~ s/a/b/;`, `push @$list, ...`)
+        if ($s !~ /\Amy\b/) {
+            for my $vn (grep { $plain{$_} || $derived_at{$_} } _changed_vars($s)) {
+                my $line = $stmt_lines[$si];
+                if ($derived_at{$vn} || _reads_any_var($s, \%reactive) || $s =~ /\bPage->path\b/) {
+                    $server_locals{$vn} //= "it is changed after its my, on line $line, from state; the browser "
+                        . "can't follow that: compute it in its my (my \$$vn = ...; with sum(), map, grep or join), or in a sub";
+                    $reactive{$vn} = 1;
+                    delete $plain{$vn};
+                    @derived_vars = grep { $_->{name} ne $vn } @derived_vars;
+                }
+            }
+        }
 
         # 1. `my ($data, $status, $err, $loading, $run, $progress) = call(...);`
         if ($s =~ /\Amy\s*\(([^)]+)\)\s*=\s*call\s*\((.*)\)\s*;?\z/s) {
@@ -314,17 +332,22 @@ sub _analyze_component ($self, %args) {
             next;
         }
 
-        # 6. Derived reactive local: `my $double = $count * 2;`
-        if ($s =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?)\s*;?\z/s) {
-            my ($vname, $expr) = ($1, $2);
+        # 6. Derived reactive local: `my $double = $count * 2;` (computed again in the browser); any other local is
+        # plain (its value is sent)
+        if ($s =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*(.+?))?\s*;?\z/s) {
+            my ($vname, $expr) = ($1, $2 // 'undef');
+            delete $server_locals{$vname};
             if (_reads_any_var($expr, \%reactive) || $expr =~ /\bPage->path\b/) {
+                @derived_vars = grep { $_->{name} ne $vname } @derived_vars;
                 push @derived_vars, { name => $vname, expr_code => $expr };
                 $reactive{$vname} = 1;
-            } elsif (_pure_browser_fn($expr) && (_reads_any_var($expr, \%prop_names) || $expr !~ /[\$\@%]/)) {
-                # A local computed only from props (or from literals) is not reactive, but browser-rendered blocks
-                # may still read it, so the browser needs its expression too (dropped below if it calls server code)
-                push @derived_vars, { name => $vname, expr_code => $expr, from_props => 1 };
-                $reactive{$vname} = 1;
+                $derived_at{$vname} = 1;
+                delete $plain{$vname};
+            } else {
+                delete $reactive{$vname};
+                delete $derived_at{$vname};
+                @derived_vars = grep { $_->{name} ne $vname } @derived_vars;
+                $plain{$vname} = 1;
             }
             next;
         }
@@ -361,6 +384,8 @@ sub _analyze_component ($self, %args) {
         live_vars      => \@live_vars,
         call_specs     => \@call_specs,
         derived_vars   => \@derived_vars,
+        server_locals  => \%server_locals,
+        plain_locals   => [ sort keys %plain ],
         local_handlers => \@local_handlers,
         page_bindings  => \@page_bindings,
         uses_page_path => $uses_page_path,
@@ -681,6 +706,23 @@ sub _unquote ($s) {
     return $s;
 }
 
+# The scalar variables a statement assigns or changes in place: `$x = ...`, `$x .= ...`, `$x++`, `$x =~ s///`,
+# `$x->{k} = ...`, `push @{$x}, ...`, `push @$x, ...`, `my ($a, $x) = ...`
+sub _changed_vars ($s) {
+    my %out;
+    my $tail = qr/(?:->\s*(?:\{[^{}]*\}|\[[^\[\]]*\]))*/;
+    $out{$1} = 1 while $s =~ /\$([A-Za-z_]\w*)$tail\s*(?:\*\*|\/\/|\|\||&&|<<|>>|[-+*\/.x%|&^])?=(?![=~>])/g;
+    $out{$1} = 1 while $s =~ /\$([A-Za-z_]\w*)$tail\s*(?:\+\+|--)/g;
+    $out{$1} = 1 while $s =~ /(?:\+\+|--)\s*\$([A-Za-z_]\w*)/g;
+    $out{$1} = 1 while $s =~ /\$([A-Za-z_]\w*)$tail\s*=~\s*(?:s|tr|y)\W/g;
+    $out{$1} = 1 while $s =~ /\b(?:push|unshift|pop|shift|splice|delete)\s*\(?\s*\@\{?\s*\$([A-Za-z_]\w*)/g;
+    $out{$1} = 1 while $s =~ /\b(?:delete)\s*\(?\s*\$([A-Za-z_]\w*)\s*->/g;
+    if ($s =~ /\A\s*(?:my\s*)?\(([^()]*)\)\s*=(?!=)/) {
+        $out{$1} = 1 for $1 =~ /\$([A-Za-z_]\w*)/g;
+    }
+    return keys %out;
+}
+
 sub _reads_any_var ($expr, $set) {
     return 0 unless %$set;
     while ($expr =~ /\$([A-Za-z_][A-Za-z0-9_]*)/g) {
@@ -689,14 +731,75 @@ sub _reads_any_var ($expr, $set) {
     return 0;
 }
 
+# Where a regex or quote-like literal starting at $i ends (`/re/`, `m{re}`, `s/a/b/g`, `qr(...)`, `tr/a/b/`, `q(...)`,
+# `qw(...)`), or -1 when none starts there. A `/` is a regex where a term is expected (not after a variable, a number
+# or a closing bracket), so `#`, `;`, `,` and brackets inside it are not read as code.
+my %QL_PAIR = ('(' => ')', '[' => ']', '{' => '}', '<' => '>');
+my %REGEX_AFTER_WORD = map { $_ => 1 } qw(split grep map if unless and or not return when while until x lt gt le ge eq ne cmp);
+sub _quotelike_end ($src, $i) {
+    my $c = substr($src, $i, 1);
+    my ($kind, $at);
+    if ($c eq '/') {
+        return -1 if $i > 0 && substr($src, $i - 1, 1) eq '/';    # (the second / of //)
+        my $before = substr($src, 0, $i);
+        $before =~ s/\s+\z//;
+        if ($before =~ /([A-Za-z_]\w*)\z/) {
+            my $w = $1;
+            return -1 unless $REGEX_AFTER_WORD{$w} && $before !~ /[\$\@%&]\Q$w\E\z|->\Q$w\E\z/;
+        } elsif ($before =~ /[\w\)\]\}\$\@%]\z/) {
+            return -1;
+        }
+        ($kind, $at) = ('m', $i);
+    } elsif ($c =~ /[mqsty]/) {
+        return -1 if $i > 0 && substr($src, $i - 1, 1) =~ /[\w\$\@%&:>{-]/;
+        my $rest = substr($src, $i, 6);
+        return -1 unless $rest =~ /\A(qr|qw|qq|q|m|s|tr|y)(\s*)([^\w\s=,;\)\]\}>])/;
+        ($kind, $at) = ($1, $i + length($1) + length($2));
+        return -1 if length($2) && $3 eq '#';
+        return -1 if $3 eq '=' || ($3 eq '-' && substr($src, $at + 1, 1) eq '>');
+    } else {
+        return -1;
+    }
+    my $read = sub ($from) {
+        my $open = substr($src, $from, 1);
+        my $close = $QL_PAIR{$open} // $open;
+        my ($depth, $j, $len) = (1, $from + 1, length($src));
+        while ($j < $len) {
+            my $d = substr($src, $j, 1);
+            if ($d eq '\\') { $j += 2; next; }
+            if ($open ne $close && $d eq $open) { $depth++; }
+            elsif ($d eq $close) { return $j + 1 if --$depth == 0; }
+            $j++;
+        }
+        return -1;
+    };
+    my $end = $read->($at);
+    return -1 if $end < 0;
+    if ($kind eq 's' || $kind eq 'tr' || $kind eq 'y') {
+        if ($QL_PAIR{ substr($src, $at, 1) }) {
+            my $j = $end;
+            $j++ while $j < length($src) && substr($src, $j, 1) =~ /\s/;
+            $end = $read->($j);
+        } else {
+            $end = $read->($end - 1);
+        }
+        return -1 if $end < 0;
+    }
+    $end++ while $end < length($src) && substr($src, $end, 1) =~ /[a-z]/;
+    return $end;
+}
+
 sub _find_matching_brace ($src, $open_pos) {
     my $len = length($src);
     my $depth = 0;
     my $i = $open_pos;
     while ($i < $len) {
         my $c = substr($src, $i, 1);
-        if ($c eq '#') {
+        if ($c eq '#' && ($i == 0 || substr($src, $i - 1, 1) ne '$')) { # (`$#array` is no comment)
             $i++ while $i < $len && substr($src, $i, 1) ne "\n";
+        } elsif ($c =~ m{[/mqsty]} && (my $qe = _quotelike_end($src, $i)) > 0) {
+            $i = $qe;
+            next;
         } elsif ($c eq "'" || $c eq '"') {
             my $q = $c;
             $i++;
@@ -722,11 +825,15 @@ sub _read_statement ($src, $start) {
     my $len = length($src);
     my ($pd, $bd, $sd) = (0, 0, 0);
     my $i = $start;
-    my $compound = (substr($src, $start, 200) =~ /\A(?:if|unless)\s*\(/) ? 1 : 0;
+    my $compound = (substr($src, $start, 200) =~ /\A(?:(?:if|unless)\s*\(|(?:for|foreach|while|until)\b)/) ? 1 : 0;
     while ($i < $len) {
         my $c = substr($src, $i, 1);
-        if ($c eq '#') {
+        if ($c eq '#' && ($i == 0 || substr($src, $i - 1, 1) ne '$')) { # (`$#array` is no comment)
             $i++ while $i < $len && substr($src, $i, 1) ne "\n";
+            next;
+        }
+        if ($c =~ m{[/mqsty]} && (my $qe = _quotelike_end($src, $i)) > 0) {
+            $i = $qe;
             next;
         }
         if ($c eq "'" || $c eq '"') {
@@ -748,7 +855,7 @@ sub _read_statement ($src, $start) {
             # A compound `if (...) { ... } [elsif/else ...]` statement ends at its last block, without a `;`
             if ($pd == 0 && $bd == 0 && $sd == 0 && $compound) {
                 my $rest = substr($src, $i + 1);
-                if ($rest !~ /\A(?:\s|#[^\n]*)*(?:elsif|else)\b/) {
+                if ($rest !~ /\A(?:\s|#[^\n]*)*(?:elsif|else|continue)\b/) {
                     $rest =~ /\A[ \t]*;?/;
                     my $end = $i + 1 + length($&);
                     return (substr($src, $start, $end - $start), $end);
@@ -816,6 +923,11 @@ sub _split_args ($raw) {
                 $i++;
                 last if $cc eq $q;
             }
+            next;
+        }
+        if ($c =~ m{[/mqsty]} && (my $qe = _quotelike_end($raw, $i)) > 0) {
+            $buf .= substr($raw, $i, $qe - $i);
+            $i = $qe;
             next;
         }
         if ($c eq '(')    { $pd++; }

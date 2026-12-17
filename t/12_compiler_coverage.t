@@ -188,6 +188,8 @@ subtest 'PerlToJs comprehensive translation coverage' => sub {
     my $src = <<'LYNP';
 sub save_it ($v) { return $v; }
 
+sub ChildComp ($label = '', $active = 0, $children = '') { return <b>{$label}{$children}</b>; }
+
 sub Widget ($items = [], $obj = {}, $perm = 'a.b') {
     my $count = state(0);
     my $show  = state(1);
@@ -239,13 +241,14 @@ LYNP
     like($js, qr/__pe\.pl\.is_allowed\(/, 'Permissions->allowed translated');
     like($js, qr/__pe\.pl\.scalar\(/, 'scalar(grep ...) translated');
     like($js, qr/__pe\.frag\(/, 'fragment JSX vnode translated');
-    like($js, qr/__pe\.comp\("ChildComp"/, 'component JSX vnode translated');
+    like($js, qr/__pe\.c\(__pe\.cmp\.ChildComp, /, 'component JSX vnode translated');
+    like($compiled->{js_browser_fn}, qr/__pe\.cmp = __pe\.cmp \|\| \{\}\)\.ChildComp = \{ name: "ChildComp"/, 'with its browser render');
     like($js, qr/s\.__call\(/, 'call_runner direct ref and invocation translated');
 
     # Direct unit tests for PerlToJs internal helpers & edge cases
     my $p2j = Lyn::Compiler::PerlToJs->new(
         state_vars     => { count => 1 },
-        props          => { obj => 1 },
+        prop_vars      => { obj => 1 },
         call_runners   => { run => 0 },
         local_handlers => { h => 'sub { $count++ }' },
         jsx_nodes      => [ { type => 'text', text => 'hi' } ],
@@ -263,16 +266,21 @@ LYNP
     });
     like($v_null_ev, qr/"onClick":\s*null/, 'non-expr event attr emits null');
 
-    # Arrow followed by non-ident/bracket/brace
-    my $arr_edge = $p2j->emit_expr('$obj->+1');
-    ok(defined $arr_edge, 'arrow followed by operator handled cleanly');
+    # Perl the browser can't run is a compile error, not JS that does something else
+    ok(!eval { $p2j->emit_expr('$obj->+1'); 1 }, 'arrow followed by an operator is a compile error');
+    like($@, qr/in browser code/, '... that says so');
 
     # Inline map/grep inside expressions (hits scanner loop + _read_list_target)
     like($p2j->emit_expr('0 + map { $_ * 2 } grep { $_ > 0 } @{$count}'), qr/__pe\.pl\.map/, 'inline chained map/grep over @{$count}');
     like($p2j->emit_expr('0 + map { $_ } (1, 2)'), qr/__pe\.pl\.map/, 'inline map over paren list');
     like($p2j->emit_expr('0 + map { $_ } @$count'), qr/__pe\.pl\.map/, 'inline map over @$count');
     like($p2j->emit_expr('0 + map { $_ } $count->{a}->[0]->x'), qr/__pe\.pl\.map/, 'inline map over $count->{a}->[0]->x');
-    like($p2j->emit_expr('foo(@$count, %$count)'), qr/s\.count/, 'inline @$count and %$count deref');
+    like($p2j->emit_expr('foo(@$count, %$count)'), qr/await __lyn\.callServer\("foo", \[\.\.\.__pe\.pl\.list\(s\.count\)/,
+        'a function of no sub here: a server function of another file, called with a list');
+    is_deeply($p2j->extern_calls, { foo => 1 }, '... which the project checks (Lyn::Project::_check_extern_calls)');
+    ok(!eval { $p2j->emit_expr('localtime(1)'); 1 }, 'a Perl builtin the browser has not is a compile error');
+    like($@, qr/localtime\(\.\.\.\) is not supported/, '... naming it');
+    like($p2j->emit_expr('join(",", @$count, %$count)'), qr/__pe\.pl\.list\(s\.count\).*__pe\.pl\.pairs\(s\.count\)/, 'inline @$count and %$count deref');
 
     # _read_list_target edge cases
     my ($t_eof, $p_eof) = Lyn::Compiler::PerlToJs::_read_list_target('', 0);

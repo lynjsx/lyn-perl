@@ -44,8 +44,18 @@ sub manifest ($class) {
     return $MANIFEST;
 }
 
+# The runtime's version in asset URLs (`lyn.js?v=...`): production serves assets as immutable for a year, so it
+# changes whenever any runtime file does (a hash of runtime/dist/manifest.json, which lists their sources' hashes)
+my $VERSION;
 sub version ($class) {
-    return $class->manifest->{version} // 'dev';
+    return $VERSION if defined $VERSION;
+    my $m = $class->manifest;
+    return $VERSION = $m->{version} if defined $m->{version};
+    my $path = File::Spec->catfile($class->dist_dir, 'manifest.json');
+    require Digest::SHA;
+    my $id = -f $path ? Digest::SHA::sha256_hex(_slurp($path)) : '';
+    require Lyn;
+    return $VERSION = length($id) ? substr($id, 0, 12) : Lyn->version;
 }
 
 sub asset_js ($class, $name) {
@@ -111,6 +121,9 @@ sub runtime_tags ($class, %opts) {
     my $modules     = $opts{modules}     // [];
     my $used_pl     = $opts{used_pl}     // [];
     my $comp_js     = $opts{comp_js}     // '';
+    # (a list: one script each, so a component whose code fails leaves the others working)
+    my @comp_chunks = grep { length } (ref($comp_js) eq 'ARRAY' ? @$comp_js : ($comp_js));
+    $comp_js = join('', @comp_chunks);
     my $asset_base  = $opts{asset_base}  // '/_lyn/assets';
     my $dev         = ($opts{dev} && !Lyn::Env->is_production) ? 1 : 0;
     my $spa         = $opts{spa}         ? 1 : 0;
@@ -147,8 +160,7 @@ sub runtime_tags ($class, %opts) {
     }
 
     my $pl_bundle = $class->emit_perl_helpers($used_pl);
-    my $inline = $pl_bundle . $comp_js;
-    if (length($inline)) {
+    for my $inline (grep { length } $pl_bundle, @comp_chunks) {
         $inline =~ s{</(script)}{<\\/$1}gi;    # (`</script ` and `</script/` end the element too)
         $inline =~ s{<!--}{<\\!--}g;           # with a <script> after it, this would keep the element open
         push @tags, qq{<script data-lyn-components>\n$inline\n</script>};

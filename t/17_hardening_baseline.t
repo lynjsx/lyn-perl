@@ -150,7 +150,7 @@ Lyn::Auth->secret($SECRET);
     is($res->status, 413, 'H-06 RPC JSON above max_json_body (1 MiB) gets 413');
     my $deep = ('[' x 100) . (']' x 100);
     my $r = req(method => 'POST', path => '/x', body => $deep, headers => { 'Content-Type' => 'application/json' });
-    is($r->json, undef, 'H-06 JSON nested deeper than 64 levels is refused');
+    ok(!eval { $r->json; 1 } && $@->status == 400, 'H-06 JSON nested deeper than 64 levels is refused (a 400)');
     my $form = join('&', map { "f$_=1" } 1 .. 1001);
     my $fr = req(method => 'POST', path => '/x', body => $form, headers => { 'Content-Type' => 'application/x-www-form-urlencoded' });
     ok(!eval { $fr->form; 1 } && $@->status == 413, 'H-06 more than 1000 form fields is a 413');

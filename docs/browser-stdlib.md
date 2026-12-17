@@ -8,13 +8,57 @@ When interactive `.lynp` components call idiomatic Perl builtins inside reactive
 
 | Category | Supported Perl Functions & Idioms |
 | --- | --- |
-| **Strings** | `uc`, `lc`, `ucfirst`, `lcfirst`, `trim`, `chomp`, `length`, `substr`, `index`, `rindex`, `join`, `split`, `sprintf`, `.` concat, `.=` append, `"$var / $h->{k}"` interpolation |
-| **Lists & Arrays** | `map { ... } @{$arr}`, `grep { ... } @{$arr}`, `[ grep { ... } @{$arr} ]`, `scalar(@{$arr})`, `reverse`, `sort`, `sort { $a <=> $b } @{$arr}`, `push @{$arr}, $val`, `$arr->[-1]`, `$arr->[$i]`, `min`, `max`, `sum`, `sort_by($rows, $key, $dir)`, `slice($arr, $offset, $len)` |
+| **Strings** | `uc`, `lc`, `ucfirst`, `lcfirst`, `trim`, `chomp`, `length`, `substr`, `index`, `rindex`, `join`, `split`, `sprintf`, `.` concat, `.=` append, `"$var / $h->{k} / @{[ expr ]} / $#list / $1"` interpolation |
+| **Regexes** | `$s =~ /re/` and `!~` (1 or `""`, and `$1`, `$2`, `$&` after a match), `m{re}i`, `qr//`, `$s =~ s/re/repl/g` as a statement, `(my $t = $s) =~ s/.../.../`, `s///r`, `s///e`, flags `i m s x g`; `\A`, `\z`, `\Z` and `$` as in Perl |
+| **Statements** | `my $x`, `my @list`, `my %h`, `my ($a, $b) = ...`, `($a, $b) = ($b, $a)`, `for my $x (LIST) { }`, `foreach`, C-style `for (;;)`, `while`, `until`, `next`, `last`, statement modifiers (`... if`, `unless`, `for`, `while`, `until`), `return`, `die`, `$x++` (also on strings: `"az"++` is `"ba"`) |
+| **Lists & Arrays** | `1 .. $n` and `'a' .. 'e'`, `push`/`unshift`/`pop`/`shift`, `$#{$arr}`, `qw(...)`, `map { ($_ => 1) } ...`, `map { ... } @{$arr}`, `grep { ... } @{$arr}`, `[ grep { ... } @{$arr} ]`, `scalar(@{$arr})`, `reverse`, `sort`, `sort { $a <=> $b } @{$arr}`, `push @{$arr}, $val`, `$arr->[-1]`, `$arr->[$i]`, `min`, `max`, `sum`, `sort_by($rows, $key, $dir)`, `slice($arr, $offset, $len)` |
 | **Copies** | `[ @{$arr}, $new ]` and `[ @{$arr} ]` (array copies), `{ %{$h}, key => $v }` and `{ %{$h} }` (hash copies); edit a copy so the original stays unchanged until you assign it |
 | **Hashes** | `$h->{key}`, `$h->{$dyn}`, `keys %$h`, `sort keys %$h`, `values %$h`, `exists($h->{key})`, `delete $h->{key}`, `{ k => $v }` literals, `"$k=$h->{$k}"` |
 | **Numbers & Checks** | `int`, `abs`, `defined`, `ref`, `+ - * / % ** x`, `== != < > <= >= <=>`, `eq`/`ne`/`lt`/`gt`/`le`/`ge`/`cmp`, `.`, `.=`/`+=`/`-=`/`*=`/`/=`/`x=`, `\|\|`/`&&`/`//`, `and`/`or`/`not`/`!`, `if`/`elsif`/`else`/`unless`, `eval { ... }; if ($@) { ... }` |
 | **Truthiness** | Exact Perl truthiness (`undef`, `""`, `0`, `"0"`, `false` are falsy; all other values are truthy!) |
 | **Z-Index** | `z_index('modal', 0)`, `z_index_next('modal')`, `z_index_release('modal', $z)` |
+
+## What Doesn't Compile
+
+Browser code is the code of event handlers, of markup that reads state (text, attributes, `map`/`grep` blocks,
+conditions) and of the subs those call. Perl the browser compiler has no translation for is a **compile error** at its
+file and line, in `lynp check`, `lynp compile` and the dev server, never JavaScript that fails or does something else
+in the browser:
+
+```
+ui/pages/report.lynp:14:1: error: in browser code, this declaration is not supported: local $n = 1
+ui/pages/report.lynp:21:1: error: in browser code, triple() is a server function: it can't be called in a map, grep or sort block (call it in a for loop)
+ui/pages/report.lynp:30:1: error: in browser code, $acc can't be computed in the browser: it is changed after its my, on line 28, from state; ...
+```
+
+Among them: `local`, `our`, `wantarray`, `each`, `splice`, `printf`, `open` and other I/O, `sleep`, `time`,
+`localtime`, package functions (`Foo::bar()`), method calls on classes, bitwise operators, `<<`/`>>`, `tr///`,
+`m//g` in scalar context, a variable inside a regex, labels, `redo`, `goto`, and functions that are neither a sub of the
+app's `.lynp` files nor a builtin of the table above.
+
+A handler may call the server functions of **other** `.lynp` files too (`ui/api/orders.lynp`): the call goes to the
+server, as for one of the same file, and `lynp check` makes sure one of the app's files has it:
+
+```
+ui/pages/checkout.lynp:12:1: error: in browser code, wiz_review() is not defined: it is not a sub of this .lynp file, nor a server function of another one, nor a builtin of docs/browser-stdlib.md
+```
+
+A server function can't be called in markup the browser renders again (`<p>{total($n)}</p>` with `$n` state): the
+browser can't wait for the server there. Call it in a handler and keep its answer in state, or use `call()`.
+
+A local that a later statement changes from state is an error where the browser reads it:
+
+```perl
+my $items = state([1, 2, 3]);
+my $acc = 0;
+$acc += $_ for @{$items};   # the browser can't follow this
+my $sum = sum(@{$items});   # this it recomputes when $items changes
+```
+
+A plain local (one that reads no state, such as `my $q = Page->query('q') // '';` or `my $label = 'Total';`) is sent
+to the browser as it was when the page rendered, with the component's props: browser code reads that value and never
+runs the expression (so `Page->query`, database calls and the like stay on the server). `Page->title(...)` and
+`Page->head(...)` with such a local are rendered on the server only: they don't make the page an island.
 
 ## Perl's Semantics in the Browser
 
@@ -32,8 +76,25 @@ code through Perl and, compiled, through the browser runtime in Node, and compar
 - **Two references are equal only when they are the same one** (`$e->{target} == $e->{currentTarget}`): a DOM
   element, an event or a hash is compared by identity, as Perl compares addresses. Only plain objects are hashes;
   other objects are passed through copies and spreads untouched.
-- **Numbers are written as Perl writes them** (15 significant digits): `0.1 + 0.2` is `0.3`, `1/3` is
-  `0.333333333333333`, `1e-5` is `1e-05`, `9**9**9` is `Inf`. Text and attributes the browser renders use the same form.
+- **Numbers are written as Perl writes them** (15 significant digits, half-way cases to even as C's printf):
+  `0.1 + 0.2` is `0.3`, `1/3` is `0.333333333333333`, `1e-5` is `1e-05`, `100000000000000.5` is `100000000000000`,
+  `9**9**9` is `Inf`. Text and attributes the browser renders use the same form, so hydration leaves the server's text
+  as it is.
+- **`sprintf`** takes Perl's formats: flags `-+ 0#`, width, `.precision`, `*`, `%N$`, and `%c %s %d %i %u %o %x %X %b
+  %B %e %E %f %F %g %G %%`. Numbers are rounded from their exact value, half-way cases to even (`sprintf('%.0f', 2.5)`
+  is `2`, `sprintf('%.2f', 0.125)` is `0.12`, `sprintf('%.2f', 2.675)` is `2.67`), as on the server. `%v` and `%a` are
+  not supported (they are written as they are).
+- **`split`** is Perl's: the pattern is a regex even when written as a string (`split('\|', 'x|y|z')` gives
+  `x`, `y`, `z`), `' '` splits on whitespace and drops leading whitespace, captures are fields, trailing empty fields
+  are dropped (unless the limit is negative), an empty string gives an empty list, and `split('', $s)` gives characters.
+- **Strings are characters (code points)**, as on the server: `length('😀a')` is 2, and `substr`, `index`, `rindex`,
+  `reverse`, `split('')` and regexes (compiled with JS's `u` flag) never cut an emoji in two. `ucfirst` gives the
+  titlecase (`ucfirst('ǆungla')` is `ǅungla`, `ucfirst('ß')` is `Ss`), `lc` has no final-sigma rule, as Perl's.
+- **`$x++` is Perl's**: undef gives 1, a string like `"az"`, `"Zz"` or `"a9"` gives `"ba"`, `"AAa"`, `"b0"`; `'a' ..
+  'e'` and `'aa' .. 'ad'` are ranges too.
+- **Text the browser sends is UTF-8**: a lone surrogate (half an emoji, cut by JS code of your own) is sent as U+FFFD.
+- **A server function's answer is awaited before the statement reads state**: `$total = $total + rpc();` adds to the
+  total as it is when the answer comes, so quick clicks all count.
 - **Hash keys are strings**, as in Perl: `$h->{1}`, `$h->{"1"}` and `$h->{1.0}` are the same key, `$h->{0.1 + 0.2}`
   is `"0.3"` and `$h->{undef}` is `""`. A negative or computed index reads from the end or the integer part
   (`$a->[-1]`, `$a->[1.7]`).
@@ -54,15 +115,19 @@ browser, sort it: `sort keys %$h`.
 
 - **Large and whole-number floats.** The browser has one number type: a whole number is written in full
   (`1000000000000000`) where the server writes a float that happens to be whole and from 1e15 on in exponent form
-  (`2**53` is `9.00719925474099e+15` there). Integers past 2^53 lose precision in the browser.
+  (`2**53` is `9.00719925474099e+15` there). **Integers past ±(2^53 − 1)** keep their digits in the server's JSON
+  (`9007199254740993` stays an integer, never a string), but the browser reads them as the nearest double
+  (`9007199254740992`): send such ids as strings when the browser must keep them exact. A text binding (`{$id}`) keeps the
+  digits the server wrote until its value changes in the browser; inside a block (a map, a condition) the browser
+  writes the nearest double (`9.00719925474099e+15`) when it hydrates.
 - **A number used as a string.** Perl marks a number it has stringified (interpolated, compared with `eq`, sorted
   without a block) as a string too, and JSON::PP then sends it as `"10"`; in the browser it stays the number `10`. The
   value reads the same on both sides.
 - **JSON booleans.** `true`/`false` from JSON are `JSON::PP::Boolean` on the server: they read as `"1"`/`"0"` in strings
   and render as nothing in text, which the browser matches. A comparison's result is `1`/`""` on both sides; newer Perls
   (5.36+) may send it to the browser as JSON `true`/`false`.
-- **String lengths** count UTF-16 units in the browser (`length`, `substr`, `index`), characters on the server: they
-  differ only for characters outside the Basic Multilingual Plane (emoji).
+- **NaN and infinities** are numbers in the browser, as on the server, but JSON has no form for them: what the server
+  sends (state, RPC answers, endpoints) has `null` in their place.
 
 ## Lyn List Helpers: `sort_by` and `slice`
 

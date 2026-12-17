@@ -206,8 +206,15 @@ function installBrowser(pages, startUrl, origin) {
   global.document = doc;
 
   const runComponents = (d) => {
-    // One script, or while debugging, one per component, run in order as a browser does
-    for (const s of d.querySelectorAll('script[data-lyn-components]')) runScript(s.textContent);
+    // One script, or one per component, run in order as a browser does: a script that fails (one that doesn't
+    // parse, or throws) is reported in the console, and the next one still runs
+    for (const s of d.querySelectorAll('script[data-lyn-components]')) {
+      try {
+        runScript(s.textContent);
+      } catch (err) {
+        console.error(err);
+      }
+    }
   };
   return {
     document: doc,

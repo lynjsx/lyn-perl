@@ -34,6 +34,29 @@ sub Counter($initial = 1) {
 }
 ```
 
+A derived value is one `my` statement that reads state: the browser computes it again from that expression. A local
+that later statements change (`$acc += $_ for @{$items};`) can't be followed in the browser, so markup reading it is
+a compile error: write it as one expression (`my $acc = sum(@{$items});`). A local that reads no state is computed
+once, on the server, and the browser gets its value:
+
+```perl
+sub Search() {
+    my $q    = Page->query('q') // '';     # on the server only; the browser gets the value
+    my $hits = state([]);
+    Page->title("Search: $q");             # no state in it: rendered on the server, the page stays static
+    return <p>{scalar(@{$hits})} results for {$q}</p>;
+}
+```
+
+A component without state, event handlers or a `Page->title`/`head`/`redirect` that reads state is static: it ships
+no JavaScript, even when a component inside it is an island.
+
+### Text elements
+
+`<textarea>{$v}</textarea>` shows `$v` as its initial text; when `$v` is state, the browser sets the textarea's value
+when it changes. `<script>` and `<style>` content is written as it is (not HTML-escaped: `</` is written `<\/` so a
+value can't end the element), and is not updated by the browser.
+
 ## Shared Context Across Islands
 
 Use `context('key', $default)` to share reactive state between multiple islands on the same page (and across SPA navigations):
@@ -76,7 +99,28 @@ sub TodoList() {
 }
 ```
 
-Supported Perl-in-browser helpers (tree-shaken via `runtime/dist/perl.json`): `uc`, `lc`, `ucfirst`, `lcfirst`, `trim`, `chomp`, `length`, `substr`, `index`, `rindex`, `join`, `split`, `sprintf`, `int`, `abs`, `scalar`, `keys`, `values`, `exists`, `defined`, `ref`, `map`, `grep`, `reverse`, `sort`, `min`, `max`, `sum`, `z_index`, `z_index_next`, `z_index_release`.
+Supported Perl-in-browser helpers (tree-shaken via `runtime/dist/perl.json`): `uc`, `lc`, `ucfirst`, `lcfirst`, `trim`, `chomp`, `length`, `substr`, `index`, `rindex`, `join`, `split`, `sprintf`, `int`, `abs`, `scalar`, `keys`, `values`, `exists`, `defined`, `ref`, `map`, `grep`, `reverse`, `sort`, `min`, `max`, `sum`, `z_index`, `z_index_next`, `z_index_release`, and regexes, loops and the statements in [Perl Functions in the Browser](browser-stdlib.md). Anything else is a compile error.
+
+### Components inside reactive markup
+
+A component of the **same `.lynp` file** without state of its own can be used inside markup the browser renders again
+(a `map`, a condition, or with props that read state): the browser renders it again with the new props.
+
+```perl
+sub Badge($label = 'x') { return <span class="badge">{uc($label)}</span>; }
+
+sub Tags() {
+    my $items = state(['a', 'b']);
+    return (<div>
+        <button onClick={sub { $items = [ @{$items}, 'c' ]; }}>add</button>
+        <p>{map { <Badge label={$_} /> } @{$items}}</p>
+        <p><Badge label={scalar(@{$items}) . ' items'} /></p>
+    </div>);
+}
+```
+
+A component of another file, or one with `state`/`context`/`live`/`call`, inside such markup is a compile error. Outside
+it (`<Counter />` directly in the markup), any component works: one with state is an island of its own.
 
 ## HTML5 Drag-and-Drop (Zero JavaScript)
 

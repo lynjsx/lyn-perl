@@ -31,6 +31,7 @@ sub compile_source ($class, $source, %opts) {
         perl_code      => $perl_code,
         js_components  => $js->{components},
         js_browser_fn  => $js->{browser_fn},
+        extern_calls   => $js->{extern_calls} // {},    # other files' server functions the browser calls (Lyn::Project checks them)
         meta           => $js->{meta},
         components     => $analysis->{components},
         functions      => $analysis->{functions},

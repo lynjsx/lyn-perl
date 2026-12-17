@@ -66,15 +66,16 @@ sub Static() {
 sub Inter() {
     my $n = state(0);
     my $label = 'go';
+    my $t = { 5 => $ENV{LYN_T5}, 6 => $ENV{LYN_T6}, 7 => $ENV{LYN_T7} };
     die "M4" if $ENV{LYN_T4};
     return (
         <div>
             <button onClick={sub { $n++ }}>
                 {$label}
             </button>
-            <span title={$ENV{LYN_T5} ? die("M5") : 'ok'}>{$n}</span>
-            <Child name={$ENV{LYN_T6} ? die("M6") : 'kid'} />
-            {$ENV{LYN_T7} ? die("M7") : $n}
+            <span title={$t->{5} ? die("M5") : 'ok'}>{$n}</span>
+            <Child name={$t->{6} ? die("M6") : 'kid'} />
+            {$t->{7} ? die("M7") : $n}
         </div>
     );
 }

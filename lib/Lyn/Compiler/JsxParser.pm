@@ -98,8 +98,8 @@ sub _scan_perl ($self, $stop_on_rbrace) {
             next;
         }
 
-        # Line comment
-        if ($ch eq '#') {
+        # Line comment (`$#array` and `$#{$list}` are the last index, no comment)
+        if ($ch eq '#' && $out !~ /\$\z/) {
             while (!$self->_eof && $self->_peek ne "\n") {
                 $out .= $self->_advance;
             }

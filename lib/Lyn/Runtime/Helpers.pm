@@ -30,7 +30,7 @@ use Lyn::Runtime::ComponentContext;
 our @EXPORT = qw(
     Page Env Db Cache Queue Schedule Storage Mail Auth Events Service Permissions Admin
     env dispatch_job job_progress emit_event
-    raw_html z_index z_index_next z_index_release live_notify navigate
+    raw_html csrf_token csrf_field z_index z_index_next z_index_release live_notify navigate
     is_allowed isAllowed
     trim validate min max sum sort_by slice
     route auth rate_limit admin permission
@@ -75,6 +75,19 @@ sub raw_html ($html = '') {
     $s =~ s/(data-pe)-/$1&#45;/gi;
     $s =~ s{<(!(?:--)?(?=/?pe:)|/(?=/pe:))}{<$1 }g;
     return Lyn::Runtime::RawHtml->new($s);
+}
+
+# The CSRF token of this request (Lyn::Auth->csrf_middleware), '' without the middleware. A server-rendered
+# <form method="post"> sends it as `_token`: write {csrf_field()} inside the form.
+sub csrf_token () {
+    my $ctx = Lyn::Runtime::ComponentContext->current;
+    my $req = $ctx ? $ctx->request : undef;
+    return ref($req) ? ($req->{lyn_csrf_token} // '') : '';
+}
+
+sub csrf_field () {
+    my $tok = csrf_token();
+    return Lyn::Runtime::RawHtml->new(length($tok) ? '<input type="hidden" name="_token" value="' . _lyn_esc($tok) . '">' : '');
 }
 
 # Markup the compiler wrote
@@ -373,6 +386,18 @@ sub _lyn_render_attr ($name, $val) {
         return qq{ $attr="} . _lyn_attr(_lyn_safe_srcset($val)) . '"';
     }
     return qq{ $attr="} . _lyn_attr($URL_ATTRS{ lc($attr) } ? _lyn_safe_url($val) : $val) . '"';
+}
+
+# The text of a <script> or <style> element: not escaped (entities aren't read there), but it can't end the element
+# or open a comment: "</" is written "<\/" (the same character in JS, JSON and CSS strings) and "<!--" "<\!--"
+sub _lyn_raw_text ($val) {
+    return '' unless defined $val;
+    return join('', map { _lyn_raw_text($_) } @$val) if ref($val) eq 'ARRAY';
+    return '' if ref($val) eq 'JSON::PP::Boolean';
+    my $s = blessed($val) && $val->isa('Lyn::Runtime::RawHtml') ? $val->html : "$val";
+    $s =~ s{</}{<\\/}g;
+    $s =~ s{<!--}{<\\!--}g;
+    return $s;
 }
 
 sub _lyn_render_child (@vals) {

@@ -1,0 +1,19 @@
+sub double_on_server($n) {
+    return $n * 2;
+}
+
+sub Home() {
+    my $count = state(1);
+    Page->title("Lyn Perl — Count $count");
+
+    return (
+        <section class="card">
+            <h1>Hello from Lyn Perl (.lynp)</h1>
+            <p>Count: <strong>{$count}</strong></p>
+            <button onClick={sub { $count++; }}>+1 (Client)</button>
+            {" "}
+            <button onClick={sub { $count = double_on_server($count); }}>x2 (Perl RPC)</button>
+            <p><a href="/_lyn/studio" data-reload>Open Lyn Studio &rarr;</a></p>
+        </section>
+    );
+}

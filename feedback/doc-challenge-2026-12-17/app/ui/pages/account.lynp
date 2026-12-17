@@ -1,0 +1,10 @@
+auth();
+sub Account() {
+    my $u = Auth->user;
+    return (
+        <section id="account">
+            <p id="who">{$u->{name}} ({$u->{role}})</p>
+            <form method="post" action="/auth/logout"><button id="logout" type="submit">Sign out</button></form>
+        </section>
+    );
+}

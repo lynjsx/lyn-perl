@@ -1,0 +1,119 @@
+# Minimal parity probes: SSR prints "0:<expr>", after clicking #flip the browser prints "1:<expr>".
+sub MiniParity() {
+    my $t = state(0);
+    my $csv = state('a,,b,,');
+    my $empty = state('');
+    my $pipe = state('x|y|z');
+    my $title = state('ǅungla');
+    my $n = state(2.5);
+    my $big = state(10);
+    my $word = state('az');
+    my $list = state([10, 9, 2, 33, 'abc', -1]);
+    my $h = state({ b => 2, a => 1, 10 => 'ten', 9 => 'nine' });
+    return (
+        <div id="mini">
+            <button id="flip" onClick={sub { $t = 1; }}>flip</button>
+            <pre data-k="sprintf_multi">{$t}:{sprintf('%s-%s|%5.1f|%03d', 'a', 'b', 3.14159, 7)}</pre>
+            <pre data-k="sprintf_one">{$t}:{sprintf('%05.1f', $n)}</pre>
+            <pre data-k="sprintf_round">{$t}:{sprintf('%.0f', $n)},{sprintf('%.0f', 0.5)},{sprintf('%.2f', 0.125)},{sprintf('%.1f', 0.25)}</pre>
+            <pre data-k="sprintf_misc">{$t}:{sprintf('%+d', $big)} {sprintf('%b', $big)} {sprintf('%o', $big)} {sprintf('%X', 255)} {sprintf('%.3s', 'abcdef')} {sprintf('%e', 0)}</pre>
+            <pre data-k="split_trailing">{$t}:{scalar(@{[ split(',', $csv) ]})}</pre>
+            <pre data-k="split_empty">{$t}:{scalar(@{[ split(',', $empty) ]})}</pre>
+            <pre data-k="split_regex_str">{$t}:{join('/', split('\|', $pipe))}</pre>
+            <pre data-k="split_regex">{$t}:{join('/', split(/\|/, $pipe))}</pre>
+            <pre data-k="split_limit">{$t}:{join('/', split(',', 'a,b,c,d', 2))}</pre>
+            <pre data-k="ucfirst">{$t}:{ucfirst(lc($title))}</pre>
+            <pre data-k="mod_float">{$t}:{$big % 3.7}</pre>
+            <pre data-k="mod_neg">{$t}:{-$big % 3},{$big % -3}</pre>
+            <pre data-k="int_div">{$t}:{int(-7 / 2)},{-7 / 2}</pre>
+            <pre data-k="pow">{$t}:{2 ** 63},{2 ** 53 + 1},{9 ** 9 ** 9},{-(9 ** 9 ** 9)}</pre>
+            <pre data-k="numify">{$t}:{'inf' + 0},{'nan' + 0},{'1_000' + 0},{' 12abc' + 0},{'.5' + 0},{'0x1A' + 0},{'1e3' + 0}</pre>
+            <pre data-k="sort_default">{$t}:{join(',', sort @{$list})}</pre>
+            <pre data-k="sort_num_desc">{$t}:{join(',', sort { $b <=> $a } @{$list})}</pre>
+            <pre data-k="sort_by_mixed">{$t}:{join(',', map { $_->{v} } @{sort_by([ map { { v => $_ } } @{$list} ], 'v', 'asc')})}</pre>
+            <pre data-k="sort_keys">{$t}:{join(',', sort keys %{$h})}</pre>
+            <pre data-k="reverse_scalar">{$t}:{scalar(reverse('abc'))}</pre>
+            <pre data-k="repeat_neg">{$t}:[{'ab' x -1}][{'ab' x 2.7}]</pre>
+            <pre data-k="substr_neg">{$t}:{substr('abcdef', -2)},{substr('abcdef', 1, -2)},{substr('abc', 5) // 'U'}</pre>
+            <pre data-k="lc_undef">{$t}:[{lc(undef)}][{length(undef) // 'U'}]</pre>
+            <pre data-k="cmp_ops">{$t}:{1 <=> 2},{'b' cmp 'a'},{'10' == 10.0},{'1e3' == 1000},{'abc' lt 'abd'}</pre>
+            <pre data-k="float_fmt">{$t}:{1e15},{1e16},{123456789012345678},{0.1 * 3},{1 / 7},{-0.0},{0 * -1},{1e-7}</pre>
+            <pre data-k="join_nested">{$t}:{join(';', map { my $x = $_; join(',', map { $x * $_ } grep { $_ % 2 } (1, 2, 3, 4, 5)) } (1, 2, 3))}</pre>
+            <pre data-k="defined_or">{$t}:{undef // 'd'},{0 // 'd'},{'' || 'e'},{'0.0' || 'e'},{'00' || 'e'},{0.0 || 'e'}</pre>
+            <pre data-k="exists">{$t}:{exists($h->{a}) ? 'y' : 'n'},{exists($h->{zz}) ? 'y' : 'n'},{defined($h->{zz}) ? 'y' : 'n'}</pre>
+            <pre data-k="unicode_case">{$t}:{uc('straße')},{lc('İ')},{length(lc('İ'))},{uc('ﬁ')}</pre>
+            <pre data-k="index_unicode">{$t}:{index('héllo wörld', 'w')},{rindex('aXbXc', 'X')},{index('abc', '')},{index('abc', 'z')}</pre>
+        </div>
+    );
+}
+
+sub MiniHashMap() {
+    my $t = state(0);
+    my $words = state(['a', 'bb', 'a']);
+    my $h = { map { $_ => length($_) } @{$words} };
+    return <div id="hashmap"><button id="hm" onClick={sub { $t = 1; }}>x</button><pre>{$t}:{join(',', map { "$_=$h->{$_}" } sort keys %{$h})}</pre></div>;
+}
+
+sub MiniAccum() {
+    my $items = state([1, 2, 3]);
+    my $acc = 0;
+    $acc += $_ for @{$items};
+    my $sum = sum(@{$items});
+    return <div id="accum"><button id="acc" onClick={sub { $items = [ @{$items}, 4 ]; }}>+</button><pre>acc={$acc} sum={$sum}</pre></div>;
+}
+
+sub MiniRange() {
+    my $n = state(3);
+    return <div id="range"><button id="rg" onClick={sub { $n = 4; }}>x</button><pre>{join(',', map { $_ * 2 } 1 .. $n)}</pre></div>;
+}
+
+sub MiniRegex() {
+    my $v = state('abc123');
+    my $out = state('');
+    return (
+        <div id="regex">
+            <button id="rx" onClick={sub {
+                my $s = $v;
+                if ($s =~ /^[a-z]+(\d+)$/) { $out = "digits=$1"; } else { $out = 'nomatch'; }
+                (my $r = $s) =~ s/\d/#/g;
+                $out = $out . " repl=$r";
+            }}>x</button>
+            <pre>{$out}</pre>
+        </div>
+    );
+}
+
+sub MiniLoop() {
+    my $out = state('');
+    return (
+        <div id="loop">
+            <button id="lp" onClick={sub {
+                my $acc = '';
+                foreach my $i (1, 2, 3, 4, 5) {
+                    next if $i == 2;
+                    last if $i == 5;
+                    $acc .= $i;
+                }
+                $out = $acc;
+            }}>x</button>
+            <pre>{$out}</pre>
+        </div>
+    );
+}
+
+sub MiniStrInc() {
+    my $w = state('az');
+    my $z = state('Zz');
+    my $n9 = state('a9');
+    return <div id="strinc"><button id="si" onClick={sub { $w++; $z++; $n9++; }}>x</button><pre>{$w},{$z},{$n9}</pre></div>;
+}
+
+sub Mini() {
+    return (
+        <div>
+            <MiniParity />
+            <MiniAccum />
+            <MiniStrInc />
+        </div>
+    );
+}

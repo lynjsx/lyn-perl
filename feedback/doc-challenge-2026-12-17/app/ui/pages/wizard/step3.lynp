@@ -1,0 +1,14 @@
+auth();
+sub WizardStep3() {
+    my $data = Lyn::Cache->get('wiz:' . Auth->user->{id}) // {};
+    my $err = Page->query('err');
+    return (
+        <form id="w3" method="post" action="/wizard/save/3">
+            <h2>Step 3 of 3</h2>
+            {defined($err) ? <p class="err">{$err}</p> : ''}
+            <label><input type="checkbox" name="agree" value="yes" /> I agree</label>
+            <textarea name="notes">{$data->{step3}{notes} // ''}</textarea>
+            <button type="submit">Review</button>
+        </form>
+    );
+}

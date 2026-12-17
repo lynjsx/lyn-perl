@@ -1,0 +1,26 @@
+sub triple($n = 0) { return $n * 3; }
+sub chain_a($s = '') { return { next => uc($s), n => length($s) }; }
+sub chain_b($s = '', $n = 0) { return "$s:" . ($n * 2); }
+
+sub Burst() {
+    my $nums = state([ 1 .. 200 ]);
+    my $out = state('');
+    my $chain = state('');
+    my $total = state(0);
+    my $total2 = state(0);
+    my $calls = state(0);
+    return (
+        <div id="burst">
+            <button id="inc" onClick={sub { $total = $total + triple(1); $calls++; }}>inc</button>
+            <button id="inc2" onClick={sub { my $t = triple(1); $total2 = $total2 + $t; }}>inc2</button>
+            <p id="tot">{$total}|{$calls}|{$total2}</p>
+            <button id="chain" onClick={sub {
+                my $a = chain_a('abc');
+                my $b = chain_b($a->{next}, $a->{n});
+                $chain = $b;
+            }}>chain</button>
+            <p id="bout">{$out}</p>
+            <p id="cout">{$chain}</p>
+        </div>
+    );
+}

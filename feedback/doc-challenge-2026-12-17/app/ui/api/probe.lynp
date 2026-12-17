@@ -1,0 +1,13 @@
+sub probe_validate($data = {}) {
+    my $r = eval { validate($data, { name => 'required|max:5', email => 'required|email' }) };
+    my $e = $@;
+    return { ok => $r, str => "$e", ref => ref($e), msg => (ref $e && $e->can('message') ? $e->message : undef) };
+}
+sub probe_len($s = '') { return { len => length($s), ok => (eval { validate({ s => $s }, { s => 'max:5' }); 1 } ? 1 : 0) } }
+route('/api/form-len', methods => ['POST']);
+sub api_form_len($req) {
+    my $s = $req->param('s') // '';
+    return { len => length($s), valid_max5 => (eval { validate({ s => $s }, { s => 'max:5' }); 1 } ? 1 : 0), json_len => length(($req->json // {})->{s} // '') };
+}
+
+sub need_two($a, $b) { return "$a-$b"; }

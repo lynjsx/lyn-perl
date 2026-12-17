@@ -1,0 +1,59 @@
+# The same computation three ways: SSR (Perl), browser (compiled), server function (RPC).
+sub parity_server($s = '', $bump = 0) {
+    my $parts = [ split(',', $s) ];
+    my $n = sum(map { $_ + 0 } @{$parts}) // 0;
+    my $h = { map { $_ => length($_) } @{$parts} };
+    return join(' ¦ ',
+        "$bump",
+        length($s), uc($s), lc($s), ucfirst(lc($s)), trim($s),
+        scalar(@{$parts}),
+        join('/', sort @{$parts}),
+        join('/', sort { $a <=> $b } @{$parts}),
+        $n, max(map { $_ + 0 } @{$parts}) // 'none', min(map { $_ + 0 } @{$parts}) // 'none',
+        index($s, ','), rindex($s, ','), substr($s, 1, 3),
+        sprintf('%.2f|%5s|%-4s|%03d|%x|%e|%g|%.1f%%', $n, 'ab', 'c', 7, 255, $n, $n, 12.345),
+        sprintf('%.2f|%d|%s', 1.005, 3.99, 0.1 + 0.2),
+        $n / 3, -7 % 3, 2 ** 0.5, 10 . 2, ('10' lt '9'), ('abc' == 0), ('3 apples' * 2),
+        join('', reverse(split('', $s))),
+        'ab' x 3, int(-3.7), abs(-2.5),
+        ($s || 'EMPTY'),
+        join(',', map { "$_=$h->{$_}" } sort keys %{$h}),
+        (scalar(@{$parts}) > 2 ? 'many' : scalar(@{$parts}) == 1 ? 'one' : 'few'),
+        join(',', grep { length($_) > 1 } @{$parts}),
+    );
+}
+
+sub ParityCase($src = '', $idx = 0) {
+    my $s    = state($src);
+    my $bump = state(0);
+    my $srv  = state('');
+    my $parts = [ split(',', $s) ];
+    my $n = sum(map { $_ + 0 } @{$parts}) // 0;
+    my $h = { map { $_ => length($_) } @{$parts} };
+    my $out = join(' ¦ ',
+        "$bump",
+        length($s), uc($s), lc($s), ucfirst(lc($s)), trim($s),
+        scalar(@{$parts}),
+        join('/', sort @{$parts}),
+        join('/', sort { $a <=> $b } @{$parts}),
+        $n, max(map { $_ + 0 } @{$parts}) // 'none', min(map { $_ + 0 } @{$parts}) // 'none',
+        index($s, ','), rindex($s, ','), substr($s, 1, 3),
+        sprintf('%.2f|%5s|%-4s|%03d|%x|%e|%g|%.1f%%', $n, 'ab', 'c', 7, 255, $n, $n, 12.345),
+        sprintf('%.2f|%d|%s', 1.005, 3.99, 0.1 + 0.2),
+        $n / 3, -7 % 3, 2 ** 0.5, 10 . 2, ('10' lt '9'), ('abc' == 0), ('3 apples' * 2),
+        join('', reverse(split('', $s))),
+        'ab' x 3, int(-3.7), abs(-2.5),
+        ($s || 'EMPTY'),
+        join(',', map { "$_=$h->{$_}" } sort keys %{$h}),
+        (scalar(@{$parts}) > 2 ? 'many' : scalar(@{$parts}) == 1 ? 'one' : 'few'),
+        join(',', grep { length($_) > 1 } @{$parts}),
+    );
+    return (
+        <div class="pcase" data-idx={$idx}>
+            <pre class="out">{$out}</pre>
+            <pre class="srv">{$srv}</pre>
+            <button class="recompute" onClick={sub { $bump++; }}>client</button>
+            <button class="ask" onClick={sub { $srv = parity_server($s, $bump); }}>server</button>
+        </div>
+    );
+}

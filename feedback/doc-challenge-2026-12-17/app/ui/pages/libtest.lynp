@@ -1,0 +1,2 @@
+use ChalTop;
+sub LibTest() { return <p id="lib">{ChalTop::msg()}</p>; }

@@ -1,0 +1,44 @@
+sub SprintfProbe() {
+    my $t = state(0);
+    my $x = state(3.14159);
+    my $i = state(42);
+    my $s = state('ab');
+    my $c = state(65);
+    my $half = state(2.5);
+    my $tie = state(0.125);
+    return (
+        <div id="sp">
+            <button id="spf" onClick={sub { $t = 1; }}>x</button>
+            <pre data-f="ps">{$t}:{sprintf('%s', $s)}</pre>
+            <pre data-f="pd">{$t}:{sprintf('%d', $i)}</pre>
+            <pre data-f="p.2f">{$t}:{sprintf('%.2f', $x)}</pre>
+            <pre data-f="p5.1f">{$t}:{sprintf('%5.1f', $x)}</pre>
+            <pre data-f="p05.1f">{$t}:{sprintf('%05.1f', $x)}</pre>
+            <pre data-f="p-6s|">{$t}:{sprintf('%-6s|', $s)}</pre>
+            <pre data-f="p6s|">{$t}:{sprintf('%6s|', $s)}</pre>
+            <pre data-f="p03d">{$t}:{sprintf('%03d', $i)}</pre>
+            <pre data-f="p+d">{$t}:{sprintf('%+d', $i)}</pre>
+            <pre data-f="px">{$t}:{sprintf('%x', $i)}</pre>
+            <pre data-f="pX">{$t}:{sprintf('%X', $i)}</pre>
+            <pre data-f="po">{$t}:{sprintf('%o', $i)}</pre>
+            <pre data-f="pb">{$t}:{sprintf('%b', $i)}</pre>
+            <pre data-f="pe">{$t}:{sprintf('%e', $x)}</pre>
+            <pre data-f="pg">{$t}:{sprintf('%g', $x)}</pre>
+            <pre data-f="p.3e">{$t}:{sprintf('%.3e', $x)}</pre>
+            <pre data-f="p5spp">{$t}:{sprintf('%5s%%', $s)}</pre>
+            <pre data-f="pc">{$t}:{sprintf('%c', $c)}</pre>
+            <pre data-f="p.0f">{$t}:{sprintf('%.0f', $half)}</pre>
+            <pre data-f="p.2f">{$t}:{sprintf('%.2f', $tie)}</pre>
+            <pre data-f="two">{$t}:{sprintf('%s=%d', $s, $i)}</pre>
+            <pre data-f="three">{$t}:{sprintf('%s|%5.2f|%03d', $s, $x, $i)}</pre>
+        </div>
+    );
+}
+
+sub LocalList() {
+    my $t = state(0);
+    my $labels = ['x', 'y'];
+    return <div id="ll"><button id="llb" onClick={sub { $t++; }}>x</button><ul>{map { <li>{$_}{$t}</li> } @{$labels}}</ul></div>;
+}
+
+sub MiniSprintf() { return <div><SprintfProbe /><LocalList /></div>; }

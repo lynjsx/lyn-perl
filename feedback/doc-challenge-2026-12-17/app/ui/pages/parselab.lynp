@@ -1,0 +1,33 @@
+use LynChal::Parse qw(md_ast);
+
+sub lab_expr($src = '') {
+    my $v = eval { LynChal::Parse::expr_eval($src) };
+    if ($@) { (my $m = $@) =~ s/\s+\z//; die Lyn::ValidationError->new($m) }
+    return $v;
+}
+sub lab_md($text = '') { return LynChal::Parse::md_ast($text) }
+sub lab_csv($text = '') {
+    my $rows = eval { LynChal::Parse::csv_parse($text) };
+    die Lyn::ValidationError->new("Bad CSV: $@") if $@;
+    return $rows;
+}
+
+sub ParseLab() {
+    my $src = state('');
+    my $val = state('');
+    my $err = state('');
+    my $ast = state(md_ast("# Title **bold *nested*** `code`\n- one\n  - two [link](javascript:alert(1))\n    - three\n- four"));
+    my $rows = state([]);
+    return (
+        <div id="lab">
+            <input id="src" value={$src} onInput={sub ($e) { $src = $e->target->value; }} />
+            <button id="ev" onClick={sub { $err = ''; eval { $val = lab_expr($src); }; if ($@) { $err = $@; $val = ''; } }}>eval</button>
+            <button id="md" onClick={sub { $err = ''; eval { $ast = lab_md($src); }; if ($@) { $err = $@; } }}>md</button>
+            <button id="csv" onClick={sub { $err = ''; eval { $rows = lab_csv($src); }; if ($@) { $err = $@; } }}>csv</button>
+            <p id="val">{$val}</p>
+            <p id="lerr">{$err}</p>
+            <div id="mdout">{map { <MdBlock b={$_} /> } @{$ast}}</div>
+            <table id="csvout">{map { my $r = $_; <tr>{map { <td>{$_}</td> } @{$r}}</tr> } @{$rows}}</table>
+        </div>
+    );
+}

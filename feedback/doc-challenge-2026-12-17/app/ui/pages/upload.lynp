@@ -1,0 +1,14 @@
+sub Upload() {
+    my ($data, $status, $err, $loading, $upload, $progress) = call('/api/upload', method => 'POST', lazy => 1);
+    return (
+        <div id="up">
+            <input id="file" type="file" onChange={sub ($e) {
+                my $f = $e->target->files->[0];
+                $upload->($f) if defined($f);
+            }} />
+            <p id="ustatus">{$status}|{$progress}|{$loading ? 'loading' : 'idle'}</p>
+            <p id="uerr">{defined($err) ? "ERR: $err" : ''}</p>
+            {defined($data) ? <p id="udata">{$data->{filename}} {$data->{size}} {$data->{sniffed} // 'undef'} {$data->{stored}}</p> : ''}
+        </div>
+    );
+}

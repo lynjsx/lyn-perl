@@ -1,0 +1,5 @@
+sub StaticTitled() {
+    my $n = 3;
+    Page->title("Static with title $n");
+    return <section id="st"><h1>Titled {$n}</h1></section>;
+}

@@ -1,0 +1,2 @@
+route('/api/len', methods => ['POST']);
+sub api_len($req) { my $d = $req->json; return { len => length($d->{s} // '') }; }

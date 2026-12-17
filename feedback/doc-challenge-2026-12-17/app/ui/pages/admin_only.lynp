@@ -1,0 +1,2 @@
+auth('admin');
+sub AdminOnly() { return <p id="adm">admin area for {Auth->user->{name}}</p>; }

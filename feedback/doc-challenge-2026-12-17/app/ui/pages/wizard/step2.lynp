@@ -1,0 +1,15 @@
+auth();
+sub WizardStep2() {
+    my $data = Lyn::Cache->get('wiz:' . Auth->user->{id}) // {};
+    my $d = $data->{step2} // {};
+    my $err = Page->query('err');
+    return (
+        <form id="w2" method="post" action="/wizard/save/2">
+            <h2>Step 2 of 3 for {$data->{step1}{name} // '?'}</h2>
+            {defined($err) ? <p class="err">{$err}</p> : ''}
+            <select name="plan">{map { <option value={$_} selected={($d->{plan} // '') eq $_ ? 'selected' : undef}>{$_}</option> } qw(free pro team)}</select>
+            <input name="seats" value={$d->{seats} // 1} />
+            <button type="submit">Next</button>
+        </form>
+    );
+}

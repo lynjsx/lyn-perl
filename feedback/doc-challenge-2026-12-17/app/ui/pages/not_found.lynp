@@ -1,0 +1,4 @@
+sub NotFound($path = '') {
+    Page->title('Not found');
+    return <section id="nf"><h1>Nothing at {$path}</h1><p>len={length($path)}</p></section>;
+}

@@ -1,0 +1,9 @@
+sub Static() {
+    my $rows = [ map { { n => $_, sq => $_ * $_ } } 1 .. 5 ];
+    return (
+        <section id="static">
+            <h1>Static page</h1>
+            <ul>{map { <li>{$_->{n}}^2={$_->{sq}}</li> } @{$rows}}</ul>
+        </section>
+    );
+}

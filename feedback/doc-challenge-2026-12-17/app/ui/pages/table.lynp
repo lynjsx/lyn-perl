@@ -1,0 +1,57 @@
+sub _rows() {
+    state $rows;
+    return $rows if $rows;
+    my @cities = ('Zürich', 'Ōsaka', 'Québec', 'São Paulo', 'Lagos', 'أبوظبي', 'Kyiv', 'oslo', 'Berlin', 'İzmir');
+    my @out;
+    for my $i (1 .. 10_000) {
+        push @out, {
+            id    => $i,
+            name  => sprintf('user-%05d', ($i * 7919) % 10_007),
+            city  => $cities[$i % @cities],
+            score => (($i * 37) % 1000) / 10 - 20,
+            big   => $i * 1_000_003,
+        };
+    }
+    $rows = \@out;
+    return $rows;
+}
+
+sub _clean_int($v, $default, $min, $max) {
+    return $default unless defined $v && $v =~ /\A\d{1,9}\z/;
+    return $v < $min ? $min : $v > $max ? $max : int($v);
+}
+
+sub Table() {
+    my $q    = Page->query('q') // '';
+    my $sort = Page->query('sort') // 'id';
+    $sort = 'id' unless $sort =~ /\A(?:id|name|city|score|big)\z/;
+    my $dir  = (Page->query('dir') // 'asc') eq 'desc' ? 'desc' : 'asc';
+    my $per  = _clean_int(Page->query('per'), 50, 1, 10_000);
+    my $all  = _rows();
+    my $lcq  = lc $q;
+    my $filtered = length($q) ? [ grep { index(lc($_->{name}), $lcq) >= 0 || index(lc($_->{city}), $lcq) >= 0 } @{$all} ] : $all;
+    my $sorted = sort_by($filtered, $sort, $dir);
+    my $total = scalar(@{$sorted});
+    my $last  = int(($total + $per - 1) / $per) || 1;
+    my $page  = _clean_int(Page->query('page'), 1, 1, $last);
+    my $rows  = slice($sorted, ($page - 1) * $per, $per);
+    my $sum = 0;
+    $sum += $_->{score} for @{$rows};
+    return (
+        <section id="table">
+            <p id="meta">q=[{$q}] sort={$sort} dir={$dir} page={$page}/{$last} total={$total} shown={scalar(@{$rows})} sum={$sum}</p>
+            <table>
+                <thead><tr>{map { <th><a href={"/table?sort=$_&dir=" . ($sort eq $_ && $dir eq 'asc' ? 'desc' : 'asc')}>{$_}</a></th> } qw(id name city score big)}</tr></thead>
+                <tbody>
+                    {map {
+                        my $r = $_;
+                        <tr key={$r->{id}} class={$r->{score} < 0 ? 'neg' : $r->{score} == 0 ? 'zero' : 'pos'}>
+                            <td>{$r->{id}}</td><td>{$r->{name}}</td><td>{$r->{city}}</td><td>{$r->{score}}</td><td>{$r->{big}}</td>
+                        </tr>
+                    } @{$rows}}
+                </tbody>
+            </table>
+            <Pagination page={$page} last_page={$last} total={$total} per_page={$per} base_url={"/table?sort=$sort&dir=$dir&per=$per&page="} />
+        </section>
+    );
+}

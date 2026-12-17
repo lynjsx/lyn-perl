@@ -1,0 +1,43 @@
+sub echo_back($s = '') {
+    return { s => $s, len => length($s), html => "<i>$s</i>" };
+}
+
+sub HostileIsland($init = '') {
+    my $v = state($init);
+    my $r = state({ s => '', len => 0 });
+    my $href = state($init);
+    return (
+        <div id="island">
+            <input id="hin" value={$v} onInput={sub ($e) { $v = $e->target->value; $href = $e->target->value; }} />
+            <p id="htext" title={$v} data-x={$v}>{$v}</p>
+            <a id="hlink" href={$href}>link</a>
+            <img id="himg" src={$href} alt="x" />
+            <div id="hstyle" style={{ color => $v }}>styled</div>
+            <div id="hstyle2" style={"color: $v"}>styled2</div>
+            <button id="hrpc" onClick={sub { $r = echo_back($v); }}>rpc</button>
+            <p id="hrtext">{$r->{s}}|{$r->{len}}|{$r->{html}}</p>
+            <button id="hnav" onClick={sub { navigate($v); }}>nav</button>
+        </div>
+    );
+}
+
+sub Hostile() {
+    my $q = Page->query('q') // '';
+    my $u = Page->query('u') // '';
+    Page->title("Echo: $q");
+    return (
+        <div id="hostile">
+            <p id="t">{$q}</p>
+            <p id="a" title={$q} class={"c $q"} data-q={$q}>attr</p>
+            <a id="l" href={$u}>user link</a>
+            <a id="l2" href={"/hostile?q=" . $q}>self</a>
+            <form id="f" action={$u}><input name="q" value={$q} /></form>
+            <iframe id="ifr" src={$u}></iframe>
+            <div id="s" style={{ background => $q }}>s</div>
+            <textarea id="ta">{$q}</textarea>
+            <script type="application/json" id="js">{$q}</script>
+            <style id="css">{".x { content: '$q' }"}</style>
+            <HostileIsland init={$q} />
+        </div>
+    );
+}

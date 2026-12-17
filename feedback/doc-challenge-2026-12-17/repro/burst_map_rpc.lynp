@@ -1,0 +1,25 @@
+sub triple($n = 0) { return $n * 3; }
+sub chain_a($s = '') { return { next => uc($s), n => length($s) }; }
+sub chain_b($s = '', $n = 0) { return "$s:" . ($n * 2); }
+
+sub Burst() {
+    my $nums = state([ 1 .. 200 ]);
+    my $out = state('');
+    my $chain = state('');
+    my $ms = state(0);
+    return (
+        <div id="burst">
+            <button id="go" onClick={sub {
+                my $r = [ map { triple($_) } @{$nums} ];
+                $out = scalar(@{$r}) . ' sum=' . sum(@{$r});
+            }}>map rpc</button>
+            <button id="chain" onClick={sub {
+                my $a = chain_a('abc');
+                my $b = chain_b($a->{next}, $a->{n});
+                $chain = $b;
+            }}>chain</button>
+            <p id="bout">{$out}</p>
+            <p id="cout">{$chain}</p>
+        </div>
+    );
+}

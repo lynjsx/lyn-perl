@@ -1,0 +1,10 @@
+import { launch, sleep } from './cdp.mjs';
+const b = await launch(); const p = await b.newPage();
+await p.goto('http://127.0.0.1:9240/mini_range', 1500);
+console.log('range ssr', await p.text('#range pre')); await p.click('#rg', 300); console.log('range after n=4', JSON.stringify(await p.text('#range pre')), p.logs);
+const q = await b.newPage();
+await q.goto('http://127.0.0.1:9240/mini_break', 1500);
+console.log('hashmap ssr', await q.text('#hashmap pre'), 'accum ssr', await q.text('#accum pre'));
+await q.click('#acc', 300); await q.click('#hm', 300);
+console.log('after clicks: hashmap', await q.text('#hashmap pre'), '| accum', await q.text('#accum pre'), q.logs);
+await b.close();

@@ -1,0 +1,31 @@
+sub list_orders() {
+    return Lyn::Cache->get('orders-list') // [];
+}
+
+sub add_order($what = '') {
+    my $clean = validate({ what => $what }, { what => 'required|max:50' });
+    my $list = Lyn::Cache->get('orders-list') // [];
+    push @{$list}, { id => scalar(@{$list}) + 1, what => $clean->{what} };
+    Lyn::Cache->put('orders-list', $list, ttl => 3600);
+    live_notify('orders', { n => scalar(@{$list}) });
+    return $list;
+}
+
+sub LiveBoard() {
+    my $orders = live('orders', list_orders());
+    my $draft = state('');
+    my $err = state('');
+    return (
+        <section id="live">
+            <p id="count">{scalar(@{$orders})} orders</p>
+            <ul id="olist">{map { <li key={$_->{id}}>{$_->{id}}: {$_->{what}}</li> } @{$orders}}</ul>
+            <input id="draft" value={$draft} onInput={sub ($e) { $draft = $e->target->value; }} />
+            <button id="addo" onClick={sub {
+                $err = '';
+                eval { $orders = add_order($draft); $draft = ''; };
+                if ($@) { $err = $@; }
+            }}>add</button>
+            <p id="lerr">{$err}</p>
+        </section>
+    );
+}

@@ -1,0 +1,52 @@
+# server functions used by the review island (chain: review -> submit)
+auth();
+sub wiz_review() {
+    my $data = Lyn::Cache->get('wiz:' . Auth->user->{id}) // {};
+    die Lyn::ValidationError->new('Wizard is incomplete.') unless $data->{step1} && $data->{step2} && $data->{step3};
+    my $price = { free => 0, pro => 12, team => 30 }->{ $data->{step2}{plan} } * $data->{step2}{seats};
+    my $token = Lyn::Auth->encode_session({ uid => Auth->user->{id}, price => $price }, purpose => 'wizard', ttl => 300);
+    return { summary => $data, price => $price, token => $token };
+}
+
+auth();
+rate_limit(max => 5, per => 60);
+sub wiz_submit($token = '') {
+    my $t = Lyn::Auth->decode_session($token, purpose => 'wizard');
+    die Lyn::ValidationError->new('Review expired, review again.') unless $t && $t->{uid} == Auth->user->{id};
+    Lyn::Cache->add("wiz-used:$t->{_jti}", 1, ttl => 600) or die Lyn::ValidationError->new('Already submitted.');
+    my $n = Lyn::Cache->increment('wiz-orders', 1);
+    live_notify('orders', { n => $n, price => $t->{price}, who => Auth->user->{name} });
+    Lyn::Cache->forget('wiz:' . Auth->user->{id});
+    return { order => $n, price => $t->{price} };
+}
+
+auth();
+sub WizardReview() {
+    my $review = state(undef);
+    my $done = state(undef);
+    my $err = state('');
+    my $clicks = state(0);
+    return (
+        <section id="review">
+            <button id="load" onClick={sub {
+                $err = '';
+                eval { $review = wiz_review(); };
+                if ($@) { $err = $@; }
+            }}>Load review</button>
+            {defined($review) ? (
+                <div id="sum">
+                    <p>{$review->{summary}{step1}{name}} / {$review->{summary}{step1}{email}}</p>
+                    <p>{$review->{summary}{step2}{plan}} x {$review->{summary}{step2}{seats}} = {$review->{price}}</p>
+                    <button id="submit" onClick={sub {
+                        $clicks++;
+                        $err = '';
+                        eval { $done = wiz_submit($review->{token}); };
+                        if ($@) { $err = $@; }
+                    }}>Submit</button>
+                </div>
+            ) : <p id="nosum">not loaded</p>}
+            <p id="werr">{$err}</p>
+            <p id="wdone">{defined($done) ? "order #$done->{order} price $done->{price}" : ''} clicks={$clicks}</p>
+        </section>
+    );
+}

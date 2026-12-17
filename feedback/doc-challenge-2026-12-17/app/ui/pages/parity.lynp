@@ -1,0 +1,9 @@
+sub Parity() {
+    my @cases = ('a,b,c', '10,9,100,-3.5,abc', '  Héllo Wörld  ', '👩‍👩‍👧‍👦,😀,x', '0,0.0,00,-0,1e3',
+                 '0.1,0.2', '9007199254740993,2', '<b>x</b>&amp;', '', 'a,,b,,', 'שלום,مرحبا', 'ǅungla,ß,ﬁ', '1e400,-1e400', ' 12 ,0x1f,1_000');
+    return (
+        <div id="parity">
+            {map { <ParityCase src={$cases[$_]} idx={$_} /> } 0 .. (scalar(@cases) - 1)}
+        </div>
+    );
+}

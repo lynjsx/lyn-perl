@@ -750,7 +750,7 @@ check 'H-45 every guard is enforced on every target, or refused at compile time'
         is($rpc->($fn, '{"fn":"e","args":[]}'), '401', "$kw: server function");
         is($rpc->($fn, '{"batch":[{"fn":"e","args":[]}]}'), '200', "$kw: in a batch");
         like($req->($app_of->('pages/layout.lynp' => $lay->('Layout'), 'pages/admin/layout.lynp' => $g . $lay->('Layout'), 'pages/admin/index.lynp' => $sub->('AdminIndex')), '/admin'),
-            qr/$kw\(\.\.\.\) on Layout would be lost/, "$kw: a layout whose name another layout takes");
+            qr{<Layout> is also defined at \S+admin/layout\.lynp:2}, "$kw: a layout whose name another layout takes");
     }
     is($req->($app_of->('pages/index.lynp' => "sub Index() {\n    return (<div><Box /></div>);\n}\n", 'box.lynp' => "auth('admin');\n" . $sub->('Box')), '/', user => { id => 1, role => 'admin' }), '200!', 'a component shows to whom it may');
 

@@ -545,6 +545,7 @@ sub _build_file_routes ($self, $paths) {
 #     everything below that layout
 #   - rate_limit() counts requests, and an admin item is a function: neither means anything on a component in a page
 sub _check_component_guards ($self, $files) {
+    $self->_check_same_names($files);
     my $pages_dir = File::Spec->canonpath(File::Spec->catdir($self->{config}->ui_dir, 'pages'));
     my (%last, %routed);
     for my $path (sort keys %$files) {
@@ -571,6 +572,34 @@ sub _check_component_guards ($self, $files) {
         }
     }
     $self->_check_extern_calls($files);
+    return 1;
+}
+
+# Components and server functions are known by their name in the whole app: of two with one name, the one of the file
+# loaded last would replace the other, with its guards (a permission() on one, none on the other). A compile error.
+# Endpoints (route()) are known by their URL, and `_name` subs stay in their file: those may share a name.
+sub _check_same_names ($self, $files) {
+    my %seen;    # kind\0name => [file, line]
+    for my $path (sort keys %$files) {
+        my $compiled = $files->{$path};
+        my @named = (
+            (map { [ "<$_->{name}>", $_ ] } @{ $compiled->{components} // [] }),
+            (map { [ "$_->{name}()", $_ ] }
+                grep { !defined $_->{route} && !Lyn::Runtime::ServerRegistry->is_private_name($_->{name}) }
+                @{ $compiled->{functions} // [] }),
+        );
+        for my $item (@named) {
+            my ($what, $decl) = @$item;
+            if (my $first = $seen{$what}) {
+                my $kind = $what =~ /\A</ ? 'component' : 'server function';
+                die Lyn::CompileError->new("$what is also defined at $first->[0]:$first->[1]. A $kind is known by its name in "
+                    . 'the whole app, so one would replace the other (and its guards). Give one of them another name'
+                    . ($kind eq 'server function' ? ', or make it private with a leading _' : ''),
+                    file => $path, line => $decl->{line} // 1, col => 1);
+            }
+            $seen{$what} = [ $path, $decl->{line} // 1 ];
+        }
+    }
     return 1;
 }
 

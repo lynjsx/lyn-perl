@@ -266,4 +266,40 @@ subtest 'with a DBI handle, insert gives the new id and create the new row' => s
     Lyn::Db->reset;
 };
 
+{
+    # A DBI handle of another database: records the SQL, answers what it is told to
+    package AlignFakeDbh;
+    sub new ($class, $driver) { bless { Driver => { Name => $driver }, log => [], rows => [] }, $class }
+    sub prepare ($self, $sql) { push @{ $self->{log} }, $sql; AlignFakeSth->new($self) }
+    sub last_insert_id { 9 }
+    package AlignFakeSth;
+    sub new ($class, $dbh) { bless { dbh => $dbh, rows => [] }, $class }
+    sub execute ($self, @p) { push @{ $self->{dbh}{binds} }, \@p; $self->{rows} = [ @{ $self->{dbh}{rows} } ]; 1 }
+    sub fetchrow_hashref ($self) { shift @{ $self->{rows} } }
+}
+
+subtest 'MySQL/MariaDB and PostgreSQL through a DBI handle' => sub {
+    require Lyn::Db;
+    for my $case ([ mysql => '`notes`', 'DATABASE()' ], [ MariaDB => '`notes`', 'DATABASE()' ], [ Pg => '"notes"', 'current_schema()' ]) {
+        my ($driver, $quoted, $schema) = @$case;
+        my $dbh = AlignFakeDbh->new($driver);
+        my $conn = Lyn::Db::Connection->new(driver => 'dbi', native => $dbh);
+        is($conn->quote_ident('notes'), $quoted, "$driver: identifiers");
+        is($conn->table('notes')->insert({ title => 'a' }), 9, "$driver: insert gives the new id");
+        like($dbh->{log}[-1], qr/\AINSERT INTO \Q$quoted\E/, "$driver: quoted in SQL");
+        $dbh->{rows} = [ { name => 'notes' } ];
+        ok($conn->has_table('notes'), "$driver: has_table");
+        like($dbh->{log}[-1], qr/information_schema\.tables WHERE table_name = \? AND table_schema = \Q$schema\E/, "$driver: from information_schema");
+        $dbh->{rows} = [ { name => 'id' }, { name => 'title' } ];
+        is_deeply($conn->columns('notes'), [qw(id title)], "$driver: columns");
+        like($dbh->{log}[-1], qr/information_schema\.columns .* ORDER BY ordinal_position/, "$driver: in their order");
+        $dbh->{rows} = [];
+        ok(!$conn->has_table('nope'), "$driver: no table");
+    }
+    my $sqlite = Lyn::Db::Connection->new(driver => 'dbi', native => AlignFakeDbh->new('SQLite'));
+    is($sqlite->dialect, 'sqlite', 'DBD::SQLite is SQLite');
+    $sqlite->has_table('x');
+    like($sqlite->{native}{log}[-1], qr/sqlite_master/, 'and reads sqlite_master');
+};
+
 done_testing;

@@ -248,10 +248,19 @@ sub transaction ($self, $cb) {
     return $want ? @result : $result[0];
 }
 
+# The SQL dialect: 'sqlite' (the sqlite3 CLI, or DBD::SQLite), 'pg' (DBD::Pg), 'mysql' (DBD::mysql, DBD::MariaDB),
+# or 'other' (any other DBI driver: standard SQL and information_schema)
+sub dialect ($self) {
+    return 'sqlite' unless $self->{native};
+    my $name = eval { $self->{native}{Driver}{Name} } // '';
+    return $name eq 'SQLite' ? 'sqlite' : $name eq 'Pg' ? 'pg' : $name =~ /\A(?:mysql|MariaDB)\z/ ? 'mysql' : 'other';
+}
+
 sub quote_ident ($self, $name) {
     my $clean = "$name";
     $clean =~ s/[^A-Za-z0-9_]//g;
-    return qq{"$clean"};
+    # (MySQL quotes names with backticks: "name" is a string there, unless ANSI_QUOTES is on)
+    return $self->dialect eq 'mysql' ? "`$clean`" : qq{"$clean"};
 }
 
 # Values are inlined for the sqlite3 CLI driver, which reads SQL line by line as C strings. A quoted literal
@@ -388,21 +397,32 @@ sub has_table ($self, $name) {
     my $clean = "$name";
     $clean =~ s/[^A-Za-z0-9_]//g;
     return 0 unless length($clean);
-    my $rows = eval {
-        $self->query(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?;",
-            [$clean],
-        );
-    };
+    my $dialect = $self->dialect;
+    my $sql = $dialect eq 'sqlite' ? "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?;"
+        : 'SELECT table_name AS name FROM information_schema.tables WHERE table_name = ?' . _schema_filter($dialect);
+    my $rows = eval { $self->query($sql, [$clean]) };
     return (ref($rows) eq 'ARRAY' && @$rows > 0) ? 1 : 0;
+}
+
+# (the tables of the database the handle is connected to, not those of every schema the user can see)
+sub _schema_filter ($dialect) {
+    return $dialect eq 'pg' ? ' AND table_schema = current_schema()' : $dialect eq 'mysql' ? ' AND table_schema = DATABASE()' : '';
 }
 
 sub columns ($self, $name) {
     return [] unless defined($name) && length($name);
-    my $q = $self->quote_ident($name);
-    my $rows = eval { $self->query("PRAGMA table_info($q);") };
+    my $dialect = $self->dialect;
+    my $rows;
+    if ($dialect eq 'sqlite') {
+        my $q = $self->quote_ident($name);
+        $rows = eval { $self->query("PRAGMA table_info($q);") };
+    } else {
+        (my $clean = "$name") =~ s/[^A-Za-z0-9_]//g;
+        $rows = eval { $self->query('SELECT column_name AS name FROM information_schema.columns WHERE table_name = ?'
+            . _schema_filter($dialect) . ' ORDER BY ordinal_position', [$clean]) };
+    }
     return [] unless ref($rows) eq 'ARRAY';
-    return [ map { $_->{name} } grep { ref($_) eq 'HASH' && defined $_->{name} } @$rows ];
+    return [ map { $_->{name} // $_->{NAME} } grep { ref($_) eq 'HASH' && defined($_->{name} // $_->{NAME}) } @$rows ];
 }
 
 package Lyn::Db::Query;
@@ -625,7 +645,7 @@ sub new ($class, $conn = undef) {
 }
 
 sub run ($self, $migrations) {
-    $self->{conn}->execute('CREATE TABLE IF NOT EXISTS _lyn_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL);');
+    $self->{conn}->execute('CREATE TABLE IF NOT EXISTS _lyn_migrations (name VARCHAR(255) PRIMARY KEY, applied_at VARCHAR(32) NOT NULL);');
     my %done = map { $_->{name} => 1 } @{ $self->{conn}->query('SELECT name FROM _lyn_migrations;') };
     my @ran;
     for my $m (@$migrations) {

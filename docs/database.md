@@ -21,6 +21,20 @@ Lyn::Db->register(sub {
 # Lyn::Db->connect(':dbi:', dbh => $dbh);
 ```
 
+### MySQL, MariaDB and PostgreSQL
+
+```perl
+use DBI;
+my $dbh = DBI->connect('dbi:Pg:dbname=app', $user, $pass, { RaiseError => 1, AutoCommit => 1 });
+Lyn::Db->connect(':dbi:', dbh => $dbh);
+
+my $id = Db->table('notes')->insert({ title => 'Hi' });   # last_insert_id (Pg: the table's sequence)
+Db->connection->dialect;                                  # 'pg', 'mysql' (DBD::mysql, DBD::MariaDB), 'sqlite' or 'other'
+Db->connection->columns('notes');                         # information_schema, in column order
+```
+
+Names are quoted with backticks on MySQL/MariaDB and double quotes elsewhere. DBD drivers are CPAN modules: Lyn does not install them, and its tests cover these dialects with stand-in handles only.
+
 ### Multiple Named Connections
 
 ```perl

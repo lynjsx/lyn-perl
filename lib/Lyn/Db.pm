@@ -502,7 +502,10 @@ sub insert ($self, $attrs) {
         return $row ? int($row->{id}) : undef;
     }
     $self->{conn}->execute($sql, \@vals);
-    return 1;
+    # A DBI handle: the id the database gave the row (SQLite, MySQL/MariaDB, and Pg by the table's sequence)
+    my $dbh = $self->{conn}{native};
+    my $id = eval { $dbh->last_insert_id(undef, undef, $self->{table}, 'id') };
+    return defined($id) && length($id) ? ($id =~ /\A\d+\z/ ? int($id) : $id) : undef;
 }
 
 sub update ($self, $attrs) {

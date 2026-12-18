@@ -246,4 +246,24 @@ assert.strictEqual($('#job').textContent, 'completed 100%');
 JS
 };
 
+subtest 'with a DBI handle, insert gives the new id and create the new row' => sub {
+    plan skip_all => 'DBD::SQLite not installed' unless eval { require DBI; require DBD::SQLite; 1 };
+    require Lyn::Db;
+    my $dbh = DBI->connect('dbi:SQLite:dbname=:memory:', '', '', { RaiseError => 1, PrintError => 0, AutoCommit => 1 });
+    $dbh->do('CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT)');
+    Lyn::Db->reset;
+    Lyn::Db->connect('sqlite', dbh => $dbh);
+    is(Lyn::Db->table('notes')->insert({ title => 'a' }), 1, 'the first id');
+    is(Lyn::Db->table('notes')->insert({ title => 'b' }), 2, 'the second id');
+    {
+        package AlignNote;
+        our @ISA = ('Lyn::Db::Model');
+        sub table_name { 'notes' }
+        sub fillable { qw(title) }
+    }
+    my $row = AlignNote->create({ title => 'c' });
+    is_deeply([ @$row{qw(id title)} ], [ 3, 'c' ], 'create returns the new row');
+    Lyn::Db->reset;
+};
+
 done_testing;

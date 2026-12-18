@@ -33,7 +33,7 @@ my $events = Lyn::Db->table('page_views', 'analytics')->limit(50)->get;
 ## Fluent Query Builder
 
 ```perl
-# Insert (returns new integer row id on SQLite)
+# Insert: the new row id (sqlite3 CLI, or DBI last_insert_id: SQLite, MySQL, Pg sequences)
 my $id = Lyn::Db->table('tasks')->insert({
     title    => 'Ship v0.2',
     col      => 'todo',

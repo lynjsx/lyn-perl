@@ -43,7 +43,16 @@ $msg = $@ if $@;            # postfix form
 my $err = $@;               # '' when the eval succeeded
 ```
 
-`$@` is the error of the last `eval` before it in the same block; reading it with no `eval` before it is a compile error.
+```perl
+eval { save_contact($draft); };
+if ($@) {
+    $status = $@->{status};                 # 422, or the status of a Lyn::RpcError / Lyn::HttpError
+    $errors = $@->{data}{errors};           # validate()'s errors by field, or the error's data
+    $msg    = "Could not save: $@";         # the message
+}
+```
+
+`$@` is the error of the last `eval` before it in the same block; reading it with no `eval` before it is a compile error. `$@->status` and `$@->data` work too.
 
 ### Auth & Rate Limiting Guards
 

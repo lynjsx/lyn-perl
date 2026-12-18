@@ -423,6 +423,38 @@ subtest 'schedule: without_overlapping, schedule:list' => sub {
     Lyn::Schedule->reset;
 };
 
+subtest 'in a handler, $@->{status} and $@->{data} are the server error' => sub {
+    my $page = <<'LYNP';
+sub save_contact($draft = {}) {
+    return validate($draft, { name => 'required' });
+}
+
+sub Index() {
+    my $msg = state('-');
+    return (<div>
+        <button id="save" onClick={sub {
+            eval { save_contact({}); };
+            if ($@) { $msg = "$@->{status} $@->{data}{errors}{name} / " . $@->status . " / $@"; }
+        }}>save</button>
+        <p id="msg">{$msg}</p>
+    </div>);
+}
+LYNP
+    my $app = app_of('ui/pages/index.lynp' => $page);
+    my $html = $app->handle(Lyn::Http::Request->new(path => '/'));
+    my $rpc = $app->handle(Lyn::Http::Request->new(method => 'POST', path => '/_lyn/rpc', headers => { 'x-lyn-rpc' => 1, 'content-type' => 'application/json' },
+        body => '{"fn":"save_contact","args":[{}]}'));
+    is($rpc->status, 422, 'a validation error');
+    browser('status and data in the handler', { '/' => page_of($html), '/_lyn/rpc' => served($rpc) }, '/', <<'JS');
+start();
+await settle();
+$('#save').click();
+await until(() => $('#msg').textContent !== '-');
+assert.deepStrictEqual(errors, []);
+assert.match($('#msg').textContent, /^422 name is required \/ 422 \/ .*required/);
+JS
+};
+
 # A loopback SMTP server on $port that offers STARTTLS (with $cert/$key) and AUTH PLAIN LOGIN, for $n sessions.
 # Writes each session's commands and message to $log.
 sub smtp_server ($port, $n, $log, $cert, $key) {

@@ -822,6 +822,11 @@ sub emit_expr ($self, $raw) {
     my $code = $raw // '';
     $code =~ s/^\s+|\s+$//g;
     return 'null' unless length($code);
+    # `$@->{status}`, `$@->{data}{errors}{name}`, `$@->status`: the HTTP status and data the server function died with
+    # (Lyn::RpcError, a validation error's errors), as variables _var_ref knows; `$@->{message}` is `$@`
+    $code =~ s/\$\@\s*->\s*(?:\{\s*(['"]?)(status|data|message)\1\s*\}|(status|data|message)\b(?:\s*\(\s*\))?)(\s*->)?(?=(\s*[\{\[])?)/
+        my $f = $2 \/\/ $3;
+        $f eq 'message' ? '$@' : "\$__lyn_err_$f" . (defined($4) || defined($5) ? '->' : '')/ge if index($code, '$@') >= 0;
 
     # Unwrap outer parens if balanced
     while ($code =~ /\A\((.*)\)\z/s && _balanced_parens($1)) {
@@ -1617,6 +1622,12 @@ sub emit_jsx_vnode ($self, $node) {
 
 sub _var_ref ($self, $vn) {
     return "\$$vn" if $self->{locals}{$vn};
+    if ($vn =~ /\A__lyn_err_(status|data)\z/) {    # (see emit_expr)
+        my $v = $self->{in_catch} ? '__err' : $self->{eval_err};
+        $self->_fail('$@ is read where no eval { ... } before it in this block sets it: write eval { ... }; if ($@) { ... }')
+            unless defined $v;
+        return "($v ? ($v.$1 ?? null) : null)";
+    }
     if (my $v = $self->_value_of("\$$vn")) {
         return $self->emit_value($v, "\$$vn");
     }
@@ -1663,6 +1674,11 @@ sub _emit_interpolated_string ($self, $inner) {
                 $target = "\$#$1";
             }
             $add->($self->emit_expr($target));
+            next;
+        }
+        # "$@": the error of the eval before it
+        if ($inner =~ /\G\$\@/gc) {
+            $add->($self->emit_expr('$@'));
             next;
         }
         # $1, $2..., $&: the last match's

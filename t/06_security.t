@@ -71,6 +71,13 @@ sub AdminHome() {
 }
 LYNP
 
+# (only functions some browser code calls answer at /_lyn/rpc)
+write_file("$dir/ui/api/callers.lynp", <<'LYNP');
+sub Callers() {
+    return <button onClick={sub { ping(); boom(); admin_only(); }}>x</button>;
+}
+LYNP
+
 write_file("$dir/ui/api/endpoints.lynp", <<'LYNP');
 route('/api/remove', methods => ['POST']);
 auth('admin');

@@ -235,7 +235,7 @@ sub Home() {
             <h1>Hello v2</h1>
             <Greeting label="Initial Badge" />
             <p class="count">{$count}</p>
-            <button onClick={sub { $count++; }}>+1</button>
+            <button onClick={sub { $count = server_bump($count); }}>+1</button>
         </section>
     );
 }
@@ -348,7 +348,7 @@ sub Home() {
             <h1>Hello v3 Recovered</h1>
             <Greeting label="Recovered Badge" />
             <p class="count">{$count}</p>
-            <button onClick={sub { $count++; }}>+1</button>
+            <button onClick={sub { $count = server_bump($count); }}>+1</button>
         </section>
     );
 }

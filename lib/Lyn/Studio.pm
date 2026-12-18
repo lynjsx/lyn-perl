@@ -188,7 +188,7 @@ sub _overview_payload ($self) {
         staticComponentsCount      => scalar(@comps) - $int,
         pagesCount                 => scalar(@{ $proj->page_routes }),
         endpointsCount             => scalar(@{ $proj->endpoints }),
-        serverFunctionsCount       => scalar(@{ $proj->server_registry->all }),
+        serverFunctionsCount       => scalar(@{ $proj->server_registry->callable }),
         liveChannelsCount          => scalar(@{ $hub->{channels} }),
         liveCursor                 => $hub->{cursor},
         env                        => $self->_redacted_env,
@@ -228,7 +228,7 @@ sub _routes_payload ($self) {
             auth      => $_->{auth} ? ($_->{auth}{ability} // 'authenticated') : undef,
             rateLimit => $_->{rate_limit} ? "$_->{rate_limit}{max}/$_->{rate_limit}{per}s" : undef,
         }
-    } @{ $proj->server_registry->all };
+    } @{ $proj->server_registry->callable };
 
     return { pages => \@pages, endpoints => \@endpoints, rpcs => \@rpcs };
 }

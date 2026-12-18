@@ -342,6 +342,46 @@ sub find_account ($class, %by) {
     return ref($row) eq 'HASH' ? $class->_without_password($row) : undef;
 }
 
+# The user with this email and password (its row without the password), or undef. `by => 'username'` looks in another
+# column, and `where => { active => 1 }` adds conditions. An unknown email costs as much time as a wrong password, so
+# the answer doesn't tell which emails have an account. Put rate_limit(...) above the route that calls it.
+sub attempt ($class, $login, $password, %opts) {
+    return undef if !defined($login) || ref($login) || !length($login) || length($login) > 255;
+    return undef if !defined($password) || ref($password);
+    require Lyn::Db;
+    my $q = Lyn::Db->table($class->table_name)->where($opts{by} // 'email', $login);
+    $q->where($_, $opts{where}{$_}) for sort keys %{ $opts{where} // {} };
+    my $row = $q->first;
+    my $hash = ref($row) eq 'HASH' ? $row->{ $class->password_column } : undef;
+    my $iters = $opts{iterations} // DEFAULT_ITERATIONS;
+    my $known = defined _parse_hash($hash);
+    my $ok = $class->verify_password($password, $known ? $hash : "pbkdf2\$$iters\$" . ('0' x 32) . '$' . ('0' x 64));
+    return undef unless $ok && $known;
+    if ($class->needs_rehash($hash, iterations => $iters)) {
+        Lyn::Db->table($class->table_name)->where($class->id_column, $row->{ $class->id_column })
+            ->update({ $class->password_column => $class->hash_password($password, iterations => $iters) });
+    }
+    return $class->_without_password($row);
+}
+
+# Signs $user in on this response: a new session holding its id (and the `keep` columns) in an HttpOnly cookie, which
+# session_middleware reads on the next request.
+sub sign_in ($class, $res, $user, %opts) {
+    my $id = $user->{ $class->id_column } // die "Lyn::Auth: sign_in needs a user with an id\n";
+    my $ttl = int($opts{ttl} // 86_400);
+    my %data = ($class->id_column => $id, map { $_ => $user->{$_} } grep { exists $user->{$_} } @{ $opts{keep} // [] });
+    $res->add_cookie($class->session_cookie($class->encode_session(\%data, ttl => $ttl), max_age => $ttl,
+        defined($opts{cookie_name}) ? (cookie_name => $opts{cookie_name}) : ()));
+    return $res;
+}
+
+# Signs out: revokes the request's session (session_middleware) and removes its cookie.
+sub sign_out ($class, $req, $res, %opts) {
+    $class->revoke_session($req->{lyn_session_token}) if defined $req->{lyn_session_token};
+    $res->add_cookie($class->clear_session_cookie(%opts));
+    return $res;
+}
+
 # ---- Impersonation (development only) ------------------------------------------------------------------------
 # Studio's "view the app as this account". It is a cookie of its own next to the session, which is never changed:
 # it affects one browser, and removing it brings the real user back. It holds only the signed account id. The
@@ -563,6 +603,24 @@ sub csrf_middleware ($class, %opts) {
             $res->add_cookie("$cookie=$tok; Path=/; SameSite=Lax$secure");
         }
         return $res;
+    };
+}
+
+# `Authorization: Bearer <token>` for API clients: a token made with encode_session($user, purpose => 'api', ttl => ...).
+# A session cookie's value is not accepted (another purpose). A token that is there but isn't valid is a 401.
+sub bearer_middleware ($class, %opts) {
+    my $purpose = $opts{purpose} // 'api';
+    return sub ($req, $next) {
+        if (($req->header('authorization') // '') =~ /\ABearer\s+(\S+)\s*\z/i) {
+            my $data = $class->decode_session($1, purpose => $purpose);
+            unless (defined $data) {
+                my $res = Lyn::Http::Response->json({ error => 'Invalid or expired token' }, status => 401);
+                $res->set_header('WWW-Authenticate', 'Bearer error="invalid_token"');
+                return $res;
+            }
+            $req->user($data);
+        }
+        return $next->($req);
     };
 }
 

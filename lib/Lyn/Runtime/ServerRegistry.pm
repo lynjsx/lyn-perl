@@ -49,13 +49,28 @@ sub register ($self, $name, $code, %meta) {
         doc         => $meta{doc}         // '',
         rate_limit  => $meta{rate_limit},
         has_signature => $meta{has_signature} ? 1 : 0,
+        callers     => [ @{ $meta{callers} // [] } ],
+        param_types => $meta{param_types},
+        middleware  => $meta{middleware} // [],
     };
     return $self;
 }
 
-sub has ($self, $name) { exists $self->{fns}{$name} ? 1 : 0 }
-sub get ($self, $name) { $self->{fns}{$name} }
-sub all ($self)        { [ sort { $a->{name} cmp $b->{name} } values %{ $self->{fns} } ] }
+# The files whose browser code calls a function: it is reachable at /_lyn/rpc only then (see invoke)
+sub add_callers ($self, $name, @files) {
+    my $fn = $self->{fns}{$name} or return $self;
+    my %have = map { $_ => 1 } @{ $fn->{callers} };
+    push @{ $fn->{callers} }, grep { !$have{$_}++ } @files;
+    @{ $fn->{callers} } = sort @{ $fn->{callers} };
+    return $self;
+}
+
+sub has ($self, $name)       { exists $self->{fns}{$name} ? 1 : 0 }
+sub get ($self, $name)       { $self->{fns}{$name} }
+sub all ($self)              { [ sort { $a->{name} cmp $b->{name} } values %{ $self->{fns} } ] }
+sub is_callable ($self, $fn) { @{ $fn->{callers} // [] } ? 1 : 0 }
+# The functions a browser may call: those some browser code calls
+sub callable ($self)         { [ grep { $self->is_callable($_) } @{ $self->all } ] }
 
 # Default ability check when no `set_auth_check` callback is installed. Fails closed: a named ability must
 # be granted explicitly by the user record (`role`, `roles`, `abilities`, `permissions`, or `->has_ability`).
@@ -157,8 +172,11 @@ sub _sweep ($self, $now) {
     return;
 }
 
+# A call over /_lyn/rpc. Only a function that some browser code calls answers; any other is for the app's own code (and
+# for signed calls between the app's services: `service => 1`), and is as unknown as a name no file has.
 sub invoke ($self, $name, $args = [], %ctx) {
     my $fn = $self->is_private_name($name) ? undef : $self->{fns}{ "$name" };
+    undef $fn if $fn && !$ctx{service} && !$self->is_callable($fn);
     die Lyn::HttpError->new('Unknown server function: ' . (defined($name) ? "$name" : ''), status => 404)
         unless $fn;
 
@@ -181,7 +199,41 @@ sub invoke ($self, $name, $args = [], %ctx) {
         die Lyn::HttpError->new("Missing arguments for $name()", status => 400)
             if @call_args < $required;
     }
-    return $fn->{code}->(@call_args);
+    # params(id => 'int', ...): each typed argument as its type, or a 400
+    if (my $types = $fn->{param_types}) {
+        my @p = @{ $fn->{params} // [] };
+        for my $i (0 .. $#call_args) {
+            my $t = $types->{ ($p[$i] // {})->{name} // '' } or next;
+            my ($ok, $v) = Lyn::Runtime::ServerRegistry->coerce($t, $call_args[$i]);
+            die Lyn::HttpError->new("Argument $p[$i]{name} of $name() must be " . _type_name($t), status => 400) unless $ok;
+            $call_args[$i] = $v;
+        }
+    }
+    my $code = $fn->{code};
+    my $mw = $fn->{middleware} // [];
+    return $code->(@call_args) unless @$mw && $ctx{middleware};
+    return $ctx{middleware}->($mw, sub { $code->(@call_args) });
+}
+
+my %TYPE_NAME = (int => 'an integer', num => 'a number', bool => 'true or false', str => 'text');
+sub _type_name ($t) { $TYPE_NAME{$t} // $t }
+
+# (ok, value) of $v as a params() type: int, num, bool, str. undef stays undef (a default or a missing argument).
+sub coerce ($class, $type, $v) {
+    return (1, undef) unless defined $v;
+    return (0, undef) if ref($v) && !(ref($v) eq 'JSON::PP::Boolean' && $type eq 'bool');
+    if ($type eq 'int') {
+        return "$v" =~ /\A[+-]?\d{1,18}\z/ ? (1, 0 + $v) : (0, undef);
+    }
+    if ($type eq 'num') {
+        return "$v" =~ /\A[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\z/ ? (1, 0 + $v) : (0, undef);
+    }
+    if ($type eq 'bool') {
+        return (1, $v ? 1 : 0) if ref($v);
+        my $s = lc("$v");
+        return $s =~ /\A(?:1|true|yes|on)\z/ ? (1, 1) : $s =~ /\A(?:0|false|no|off|)\z/ ? (1, 0) : (0, undef);
+    }
+    return (1, "$v");
 }
 
 1;

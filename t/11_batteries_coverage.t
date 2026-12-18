@@ -188,6 +188,7 @@ subtest 'Auth coverage' => sub {
 
     package CovFakeDbi;
     sub new { bless { log => [], next_rows => [] }, $_[0] }
+    sub last_insert_id { 41 }
     sub prepare {
         my ($s, $sql) = @_;
         push @{ $s->{log} }, $sql;
@@ -220,7 +221,7 @@ subtest 'Db native adapter, query edges, and Model base' => sub {
 
     # QueryBuilder insert + delete_count on non-sqlite_cli driver
     my $qb = Lyn::Db::Query->new($native_conn, 'items');
-    is($qb->insert({ name => 'z' }), 1, 'non-sqlite_cli insert executes and returns 1');
+    is($qb->insert({ name => 'z' }), 41, "non-sqlite_cli insert executes and returns the handle's last_insert_id");
 
     $dbh->{next_rows} = [ { cnt => 3 } ];
     my $qb2 = Lyn::Db::Query->new($native_conn, 'items')->select('id', 'name')->where_in('id', [])->offset(5);

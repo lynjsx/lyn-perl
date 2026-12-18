@@ -16,6 +16,13 @@ The `lynp` executable ships with `lyn-perl` and runs on stock Perl 5.34+ with ze
 | `lynp clear [dir]` | Remove `.lyn-cache/` |
 | `lynp queue:work [dir] [--once]` | Process durable background jobs (`--once` drains queued jobs and exits) |
 | `lynp schedule:run [dir]` | Execute all due cron tasks registered in `Lyn::Schedule` |
+| `lynp schedule:work [dir]` / `lynp schedule:list [dir]` | Run due tasks every minute without system cron / list the tasks and their next run |
+| `lynp queue:status [dir]` / `lynp queue:failed [dir]` | Count jobs by status / list failed jobs with their errors |
+| `lynp queue:retry <id\|all> [dir]` | Queue failed job(s) again |
+| `lynp migrate [dir]` / `lynp migrate:status [dir]` | Run the files of `database/migrations` not run yet / list them |
+| `lynp migrate:rollback [dir] [--steps=N]` | Undo the last batch of migrations (or the last N) |
+| `lynp make:migration <name> [dir]` | Create `database/migrations/<time>_<name>.pl` (`create_notes`, `add_color_to_notes`) |
+| `lynp make:model <Model> [dir] [--migration] [--force]` | Create `lib/<Model>.pm`, and the migration of its table |
 | `lynp lsp` | Start the built-in stdio LSP 3.17 language server |
 | `lynp make:crud <Model> [dir] [--fields=...] [--virtual] [--auth] [--force]` | Generate a database-backed CRUD page (`ui/pages/<models>.lynp`) with search, sort and paging in SQL, a validated create/edit form, and delete. See [Generate a CRUD Page](crud-generator.md) |
 | `lynp ui:list` | List the built-in UI components (DataTable, Pagination, VirtualList, CrudPanel) |

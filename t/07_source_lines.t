@@ -116,7 +116,8 @@ is_at(error_of(sub { local $ENV{LYN_T3} = 1; Lyn::Project::render_component('Sta
 is_at(error_of(sub { local $ENV{"LYN_T$_"} = 1; Lyn::Project::render_component('Inter', {}) }), "M$_") for 4 .. 7;
 
 # RPC errors surface the mapped location in dev
-my $err = error_of(sub { $proj->server_registry->invoke('rpc_fail', [1]) });
+# (no browser code calls rpc_fail: as a signed call between services, it answers)
+my $err = error_of(sub { $proj->server_registry->invoke('rpc_fail', [1], service => 1) });
 like($err, qr/M2 at \Q$page\E line ${\ line_of('M2') }\./, 'RPC invocation error is mapped to the .lynp line');
 
 # Rendering still works when nothing throws

@@ -2,7 +2,7 @@
 
 ## Server Functions (Auto-Awaited RPCs)
 
-Any lowercase `sub` defined in a `.lynp` file that is called inside an event handler automatically becomes a server RPC at `POST /_lyn/rpc`. The handler may be in another `.lynp` file (a page calling a sub of `ui/api/tasks.lynp`); `lynp check` reports a call of a sub that no file has:
+Any lowercase `sub` defined in a `.lynp` file that is called inside an event handler automatically becomes a server RPC at `POST /_lyn/rpc`. The handler may be in another `.lynp` file (a page calling a sub of `ui/api/tasks.lynp`); `lynp check` reports a call of a sub that no file has. A sub no browser code calls is not an RPC (`404`), and two server functions with one name are a compile error:
 
 ```perl
 sub move_task($id, $col) {
@@ -36,6 +36,23 @@ Server validation errors (`validate(...)` -> HTTP 422) or `die` messages propaga
     }
 }}>Create</button>
 ```
+
+```perl
+eval { save_note($text); };
+$msg = $@ if $@;            # postfix form
+my $err = $@;               # '' when the eval succeeded
+```
+
+```perl
+eval { save_contact($draft); };
+if ($@) {
+    $status = $@->{status};                 # 422, or the status of a Lyn::RpcError / Lyn::HttpError
+    $errors = $@->{data}{errors};           # validate()'s errors by field, or the error's data
+    $msg    = "Could not save: $@";         # the message
+}
+```
+
+`$@` is the error of the last `eval` before it in the same block; reading it with no `eval` before it is a compile error. `$@->status` and `$@->data` work too.
 
 ### Auth & Rate Limiting Guards
 

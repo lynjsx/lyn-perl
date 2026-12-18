@@ -29,7 +29,7 @@ sub whoami() { my $u = Auth->user; return { name => $u ? $u->{name} : undef, rol
 auth('admin');
 sub admin_only() { return 'secret report'; }
 
-sub Home() { my $u = Auth->user; return <p>Hello {$u ? $u->{name} : 'guest'}</p>; }
+sub Home() { my $u = Auth->user; return <p onClick={sub { admin_only(); }}>Hello {$u ? $u->{name} : 'guest'}</p>; }
 LYNP
 close $fh;
 

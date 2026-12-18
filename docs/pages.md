@@ -34,6 +34,18 @@ sub ArticleShow($slug = '') {
 }
 ```
 
+## Typed Route and Query Parameters
+
+```perl
+# ui/pages/users/[id].lynp        /users/42?page=2&tab=likes
+params(id => 'int', page => 'int');
+sub UserPage($id, $page = 1, $tab = 'posts') {
+    return <h1>User {$id}, page {$page}, {$tab}</h1>;
+}
+```
+
+The page's arguments come from the route, then from the query string. `/users/abc` is a 404 and `?page=x` a 400; types are `int`, `num`, `bool` and `str`.
+
 ## Persistent Layouts (`layout.lynp`)
 
 Create `ui/pages/layout.lynp` (and optional nested `layout.lynp` files in subdirectories). Lyn wraps `{$children}` in `<lyn-slot data-pe-slot="Layout">` so SPA navigation swaps only inner page markup while keeping layout island state alive (the new page's islands start from the state its server render gave them):

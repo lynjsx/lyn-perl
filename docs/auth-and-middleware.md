@@ -23,6 +23,36 @@ rate_limit(max => 5, per => 60);
 sub login_post($req) { ... }
 ```
 
+## Sign In and Out
+
+```perl
+# app.psgi: $app->use(Lyn::Auth->session_middleware);
+route('/login', methods => ['POST']);
+rate_limit(max => 5, per => 60);
+sub login_post($req) {
+    my $user = Lyn::Auth->attempt($req->param('email'), $req->param('password'), where => { active => 1 })
+        or die Lyn::HttpError->new('Wrong email or password', status => 422);
+    return Lyn::Auth->sign_in(Lyn::Http::Response->redirect('/'), $user, keep => ['name', 'role']);
+}
+
+route('/logout', methods => ['POST']);
+sub logout($req) {
+    return Lyn::Auth->sign_out($req, Lyn::Http::Response->redirect('/'));   # revokes the session, removes the cookie
+}
+```
+
+`attempt` reads the `users` table (`Lyn::Auth->configure(table => ..., password_column => ...)` names another), takes as long for an unknown email as for a wrong password, and renews hashes below the current cost. `Auth->user` is then the id and the `keep` columns.
+
+### API clients: `Authorization: Bearer`
+
+```perl
+$app->use(Lyn::Auth->bearer_middleware);                                                   # app.psgi
+my $token = Lyn::Auth->encode_session({ id => $user->{id} }, purpose => 'api', ttl => 30 * 86_400);
+# curl -H "Authorization: Bearer $token" https://myapp.com/api/notes
+```
+
+An invalid, expired or revoked token is a 401; a session cookie's value is not accepted as one.
+
 ## Signed Stateless Session Cookies
 
 In production (`LYN_ENV=production`), Lyn refuses to sign anything unless `LYN_APP_SECRET` is set to at least 32 bytes. Development without `LYN_APP_SECRET` uses a random secret kept in `.lyn-cache/dev-secret` (mode 0600), so sessions survive restarts of the dev server; it is never a known constant.
@@ -114,7 +144,7 @@ To see the app as another account during development, use [Account Impersonation
 
 Customize authorization logic with `$app->project->server_registry->set_auth_check(sub ($user, $ability, $req) { ... })`. `$ability` is `undef` for a plain `auth()`.
 
-Subs whose names start with `_` are private helpers: they are never callable over RPC. `route()` endpoints are reachable only through their HTTP route.
+Only subs that some browser code calls answer at `/_lyn/rpc`; others are `404` (see [security.md](security.md#which-functions-answer-at-_lynrpc)). Subs whose names start with `_` are private helpers: they are never callable over RPC. `route()` endpoints are reachable only through their HTTP route.
 
 ## Granular RBAC: Permission Objects, Roles & User Groups
 

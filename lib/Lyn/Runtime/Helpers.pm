@@ -26,6 +26,7 @@ use Lyn::Runtime::Page;
 use Lyn::Runtime::ZIndex;
 use Lyn::Runtime::LiveHub;
 use Lyn::Runtime::ComponentContext;
+use Lyn::Context;
 
 our @EXPORT = qw(
     Page Env Db Cache Queue Schedule Storage Mail Auth Events Service Permissions Admin

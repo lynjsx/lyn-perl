@@ -20,6 +20,22 @@ sub BuyButton($sku = 'PERL-1') {
 }
 ```
 
+### Server context and access policies
+
+```perl
+# bootstrap.pl
+Lyn::Context->define('cart',   resolve => sub ($req, $user) { Cart->items_for($user) });   # once per page
+Lyn::Context->define('plan',   default => 'free', allow => ['billing.view']);              # or allow => sub ($user) { ... }
+Lyn::Context->define('tenant', resolve => sub ($req, $user) { Tenant->of($req) }, server_only => 1);
+Lyn::Context->define('beta',   default => 0, guard => sub ($user) { $user && $user->{staff} });
+Lyn::Context->strict(1);       # context('other', ...) with no define is an error
+
+# a middleware: this request only
+Lyn::Context->set('theme', 'dark');
+```
+
+`context('cart', [])` reads the request's value, then the resolver, then the default. The server renders with every value; the islands' state carries a `server_only` value, or one `allow`/`guard` refuses this user, as `undef`.
+
 ## Reactive `Page->title`, `Page->head`, `Page->path` & `Page->redirect`
 
 Any `Page->*` call referencing reactive variables updates during both SSR **and** client-side state transitions:

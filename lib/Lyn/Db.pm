@@ -248,10 +248,19 @@ sub transaction ($self, $cb) {
     return $want ? @result : $result[0];
 }
 
+# The SQL dialect: 'sqlite' (the sqlite3 CLI, or DBD::SQLite), 'pg' (DBD::Pg), 'mysql' (DBD::mysql, DBD::MariaDB),
+# or 'other' (any other DBI driver: standard SQL and information_schema)
+sub dialect ($self) {
+    return 'sqlite' unless $self->{native};
+    my $name = eval { $self->{native}{Driver}{Name} } // '';
+    return $name eq 'SQLite' ? 'sqlite' : $name eq 'Pg' ? 'pg' : $name =~ /\A(?:mysql|MariaDB)\z/ ? 'mysql' : 'other';
+}
+
 sub quote_ident ($self, $name) {
     my $clean = "$name";
     $clean =~ s/[^A-Za-z0-9_]//g;
-    return qq{"$clean"};
+    # (MySQL quotes names with backticks: "name" is a string there, unless ANSI_QUOTES is on)
+    return $self->dialect eq 'mysql' ? "`$clean`" : qq{"$clean"};
 }
 
 # Values are inlined for the sqlite3 CLI driver, which reads SQL line by line as C strings. A quoted literal
@@ -348,10 +357,30 @@ sub _run_sqlite_cli ($self, $sql, $as_json) {
     return $stdout;
 }
 
+# DBI binds every value as text, and SQLite compares text with a number as greater (COUNT(*) > '1' is false):
+# numbers Perl holds as numbers are bound as numbers
+sub _bind ($self, $sth, $params) {
+    return $sth->execute(@$params) unless $sth->can('bind_param') && grep { _is_number($_) } @$params;
+    require DBI;
+    for my $i (0 .. $#$params) {
+        my $v = $params->[$i];
+        my $type = !_is_number($v) ? undef : "$v" =~ /\A-?\d{1,18}\z/ ? DBI::SQL_INTEGER() : DBI::SQL_DOUBLE();
+        defined($type) ? $sth->bind_param($i + 1, $v, $type) : $sth->bind_param($i + 1, $v);
+    }
+    return $sth->execute;
+}
+
+sub _is_number ($v) {
+    return 0 if !defined($v) || ref($v);
+    require B;
+    my $flags = B::svref_2object(\$v)->FLAGS;
+    return ($flags & (B::SVp_IOK() | B::SVp_NOK())) && !($flags & B::SVp_POK()) ? 1 : 0;
+}
+
 sub execute ($self, $sql, $params = []) {
     if ($self->{native}) {
         my $sth = $self->{native}->prepare($sql);
-        $sth->execute(@$params);
+        $self->_bind($sth, $params);
         return 1;
     }
     $self->_ensure_wal;
@@ -362,7 +391,7 @@ sub execute ($self, $sql, $params = []) {
 sub query ($self, $sql, $params = []) {
     if ($self->{native}) {
         my $sth = $self->{native}->prepare($sql);
-        $sth->execute(@$params);
+        $self->_bind($sth, $params);
         my @rows;
         while (my $r = $sth->fetchrow_hashref) { push @rows, $r; }
         return \@rows;
@@ -388,21 +417,32 @@ sub has_table ($self, $name) {
     my $clean = "$name";
     $clean =~ s/[^A-Za-z0-9_]//g;
     return 0 unless length($clean);
-    my $rows = eval {
-        $self->query(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?;",
-            [$clean],
-        );
-    };
+    my $dialect = $self->dialect;
+    my $sql = $dialect eq 'sqlite' ? "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?;"
+        : 'SELECT table_name AS name FROM information_schema.tables WHERE table_name = ?' . _schema_filter($dialect);
+    my $rows = eval { $self->query($sql, [$clean]) };
     return (ref($rows) eq 'ARRAY' && @$rows > 0) ? 1 : 0;
+}
+
+# (the tables of the database the handle is connected to, not those of every schema the user can see)
+sub _schema_filter ($dialect) {
+    return $dialect eq 'pg' ? ' AND table_schema = current_schema()' : $dialect eq 'mysql' ? ' AND table_schema = DATABASE()' : '';
 }
 
 sub columns ($self, $name) {
     return [] unless defined($name) && length($name);
-    my $q = $self->quote_ident($name);
-    my $rows = eval { $self->query("PRAGMA table_info($q);") };
+    my $dialect = $self->dialect;
+    my $rows;
+    if ($dialect eq 'sqlite') {
+        my $q = $self->quote_ident($name);
+        $rows = eval { $self->query("PRAGMA table_info($q);") };
+    } else {
+        (my $clean = "$name") =~ s/[^A-Za-z0-9_]//g;
+        $rows = eval { $self->query('SELECT column_name AS name FROM information_schema.columns WHERE table_name = ?'
+            . _schema_filter($dialect) . ' ORDER BY ordinal_position', [$clean]) };
+    }
     return [] unless ref($rows) eq 'ARRAY';
-    return [ map { $_->{name} } grep { ref($_) eq 'HASH' && defined $_->{name} } @$rows ];
+    return [ map { $_->{name} // $_->{NAME} } grep { ref($_) eq 'HASH' && defined($_->{name} // $_->{NAME}) } @$rows ];
 }
 
 package Lyn::Db::Query;
@@ -424,6 +464,10 @@ sub new ($class, $conn, $table) {
         orders => [],
         limit  => undef,
         offset => undef,
+        joins  => [],
+        groups => [],
+        havings => [],
+        having_params => [],
     }, $class;
 }
 
@@ -432,9 +476,61 @@ sub select ($self, @cols) {
     return $self;
 }
 
+# A column name, quoted: `title`, `notes.title`, `notes.*`
+sub _qi ($self, $name) {
+    return CORE::join('.', map { $_ eq '*' ? '*' : $self->{conn}->quote_ident($_) } split /\./, "$name", 2);
+}
+
+# `or_where(...)`: as where(), joined with OR (AND binds tighter, as in SQL: a AND b OR c)
+sub or_where ($self, @args) {
+    my $n = @{ $self->{wheres} };
+    $self->where(@args);
+    $self->{wheres}[$n] = "OR $self->{wheres}[$n]" if $n && $n < @{ $self->{wheres} };
+    return $self;
+}
+
+sub where_null ($self, $col)     { push @{ $self->{wheres} }, $self->_qi($col) . ' IS NULL';     return $self }
+sub where_not_null ($self, $col) { push @{ $self->{wheres} }, $self->_qi($col) . ' IS NOT NULL'; return $self }
+
+# CORE::join('users', 'notes.user_id', '=', 'users.id'), left_join(...): columns on both sides, never values
+sub join ($self, $table, $left, $op, $right, $type = 'INNER') {
+    $op = '=' unless $op =~ /\A(?:=|!=|<>|<|<=|>|>=)\z/;
+    push @{ $self->{joins} }, "$type JOIN " . $self->{conn}->quote_ident($table) . ' ON ' . $self->_qi($left) . " $op " . $self->_qi($right);
+    return $self;
+}
+sub left_join ($self, @args) { return $self->join(@args[0 .. 3], 'LEFT') }
+
+sub group_by ($self, @cols) { push @{ $self->{groups} }, map { $self->_qi($_) } @cols; return $self }
+
+# having('COUNT(*)', '>', 2), having('SUM(total)', '>=', 100), or having('alias', '>', 1)
+sub having ($self, $expr, $op, $val) {
+    $op = uc($op);
+    $op = '=' unless $ALLOWED_OPS{$op} && $op ne 'IN';
+    my $lhs = $expr =~ /\A\s*(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[\w.]+)\s*\)\s*\z/i ? uc($1) . '(' . ($2 eq '*' ? '*' : $self->_qi($2)) . ')'
+            : $self->_qi($expr);
+    push @{ $self->{havings} }, "$lhs $op ?";
+    push @{ $self->{having_params} }, $val;
+    return $self;
+}
+
+sub _where_sql ($self) {
+    my @w = @{ $self->{wheres} } or return '';
+    my $sql = ' WHERE ' . ($w[0] =~ s/\AOR //r);
+    $sql .= ($_ =~ /\AOR / ? " $_" : " AND $_") for @w[ 1 .. $#w ];
+    return $sql;
+}
+
+sub _from_sql ($self) {
+    return ' FROM ' . $self->{conn}->quote_ident($self->{table}) . CORE::join('', map { " $_" } @{ $self->{joins} }) . $self->_where_sql
+        . (@{ $self->{groups} } ? ' GROUP BY ' . CORE::join(', ', @{ $self->{groups} }) : '')
+        . (@{ $self->{havings} } ? ' HAVING ' . CORE::join(' AND ', @{ $self->{havings} }) : '');
+}
+
+sub _all_params ($self) { [ @{ $self->{params} }, @{ $self->{having_params} } ] }
+
 sub where ($self, $col, $op_or_val, @rest) {
     if (!@rest) {
-        push @{ $self->{wheres} }, $self->{conn}->quote_ident($col) . ' = ?';
+        push @{ $self->{wheres} }, $self->_qi($col) . ' = ?';
         push @{ $self->{params} }, $op_or_val;
     } else {
         my $op  = uc($op_or_val);
@@ -444,12 +540,12 @@ sub where ($self, $col, $op_or_val, @rest) {
             if (!@$val) {
                 push @{ $self->{wheres} }, '1 = 0';
             } else {
-                my $qs = join(', ', map { '?' } @$val);
-                push @{ $self->{wheres} }, $self->{conn}->quote_ident($col) . " IN ($qs)";
+                my $qs = CORE::join(', ', map { '?' } @$val);
+                push @{ $self->{wheres} }, $self->_qi($col) . " IN ($qs)";
                 push @{ $self->{params} }, @$val;
             }
         } else {
-            push @{ $self->{wheres} }, $self->{conn}->quote_ident($col) . " $op ?";
+            push @{ $self->{wheres} }, $self->_qi($col) . " $op ?";
             push @{ $self->{params} }, $val;
         }
     }
@@ -462,7 +558,7 @@ sub where_in ($self, $col, $vals) {
 
 sub order_by ($self, $col, $dir = 'ASC') {
     my $d = uc($dir) eq 'DESC' ? 'DESC' : 'ASC';
-    push @{ $self->{orders} }, $self->{conn}->quote_ident($col) . " $d";
+    push @{ $self->{orders} }, $self->_qi($col) . " $d";
     return $self;
 }
 
@@ -470,31 +566,94 @@ sub limit ($self, $n)  { $self->{limit}  = int($n); return $self; }
 sub offset ($self, $n) { $self->{offset} = int($n); return $self; }
 
 sub _select_sql ($self) {
-    my $cols = join(', ', map { $_ eq '*' ? '*' : $self->{conn}->quote_ident($_) } @{ $self->{cols} });
-    my $sql  = "SELECT $cols FROM " . $self->{conn}->quote_ident($self->{table});
-    $sql .= ' WHERE ' . join(' AND ', @{ $self->{wheres} }) if @{ $self->{wheres} };
-    $sql .= ' ORDER BY ' . join(', ', @{ $self->{orders} }) if @{ $self->{orders} };
+    my $cols = CORE::join(', ', map { $self->_col_sql($_) } @{ $self->{cols} });
+    my $sql  = "SELECT $cols" . $self->_from_sql;
+    $sql .= ' ORDER BY ' . CORE::join(', ', @{ $self->{orders} }) if @{ $self->{orders} };
     $sql .= ' LIMIT '  . $self->{limit}  if defined $self->{limit};
     $sql .= ' OFFSET ' . $self->{offset} if defined $self->{offset};
     return $sql;
 }
 
-sub get ($self)   { $self->{conn}->query($self->_select_sql, $self->{params}) }
+# A selected column: `title`, `notes.title`, `notes.*`, `title AS name`, `COUNT(*) AS n`, `SUM(total) AS total`
+sub _col_sql ($self, $c) {
+    my ($expr, $alias) = $c =~ /\A\s*(.+?)(?:\s+AS\s+(\w+))?\s*\z/si;
+    my $sql = $expr eq '*' ? '*'
+        : $expr =~ /\A(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[\w.]+)\s*\)\z/i ? uc($1) . '(' . ($2 eq '*' ? '*' : $self->_qi($2)) . ')'
+        : $self->_qi($expr);
+    return defined($alias) ? "$sql AS " . $self->{conn}->quote_ident($alias) : $sql;
+}
+
+sub get ($self) {
+    my $rows = $self->{conn}->query($self->_select_sql, $self->_all_params);
+    $self->{model}->_eager_load($rows, $self->{eager}) if $self->{eager} && @$rows;
+    return $rows;
+}
+
+# with('user', 'comments.author'): a model's query also loads these relations, one query each
+sub with ($self, @names) {
+    die "Lyn::Db: with() needs a model's query (Note->with('user')), not a table's\n" unless $self->{model};
+    push @{ $self->{eager} }, @names;
+    return $self;
+}
 sub first ($self) { $self->limit(1)->get->[0] }
 
 sub count ($self) {
-    my $sql = 'SELECT COUNT(*) AS cnt FROM ' . $self->{conn}->quote_ident($self->{table});
-    $sql .= ' WHERE ' . join(' AND ', @{ $self->{wheres} }) if @{ $self->{wheres} };
-    my $r = $self->{conn}->query_one($sql, $self->{params});
+    my $sql = @{ $self->{groups} } ? 'SELECT COUNT(*) AS cnt FROM (SELECT 1 AS x' . $self->_from_sql . ') lyn_groups'
+        : 'SELECT COUNT(*) AS cnt' . $self->_from_sql;
+    my $r = $self->{conn}->query_one($sql, $self->_all_params);
     return $r ? int($r->{cnt}) : 0;
+}
+
+# The values of one column (a list), or with $key_col a hash of key => value
+sub pluck ($self, $col, $key_col = undef) {
+    my $q = bless { %$self, cols => [ $col, defined($key_col) ? $key_col : () ], eager => undef }, ref($self);
+    my ($name)  = $col =~ /([\w]+)\z/;
+    my $rows = $q->get;
+    return [ map { $_->{$name} } @$rows ] unless defined $key_col;
+    my ($kname) = $key_col =~ /([\w]+)\z/;
+    return { map { ($_->{$kname} // '') => $_->{$name} } @$rows };
+}
+
+sub _aggregate ($self, $fn, $col) {
+    my $q = bless { %$self, cols => ["$fn($col) AS lyn_agg"], orders => [], limit => undef, offset => undef }, ref($self);
+    my $r = $q->{conn}->query_one($q->_select_sql, $q->_all_params);
+    return $r ? $r->{lyn_agg} : undef;
+}
+sub sum ($self, $col) { $self->_aggregate('SUM', $col) // 0 }
+sub avg ($self, $col) { $self->_aggregate('AVG', $col) }
+sub min ($self, $col) { $self->_aggregate('MIN', $col) }
+sub max ($self, $col) { $self->_aggregate('MAX', $col) }
+
+# Inserts rows, or updates the ones whose `unique_by` columns are taken (update => the columns to change, by default
+# all the others). SQLite and Pg: ON CONFLICT; MySQL/MariaDB: ON DUPLICATE KEY.
+sub upsert ($self, $rows, %opts) {
+    $rows = [$rows] if ref($rows) eq 'HASH';
+    return 0 unless ref($rows) eq 'ARRAY' && @$rows;
+    my @keys = sort keys %{ $rows->[0] };
+    my @unique = @{ $opts{unique_by} // ['id'] };
+    my %is_unique = map { $_ => 1 } @unique;
+    my @update = @{ $opts{update} // [ grep { !$is_unique{$_} } @keys ] };
+    my $c = $self->{conn};
+    my $cols = CORE::join(', ', map { $c->quote_ident($_) } @keys);
+    my $one  = '(' . CORE::join(', ', map { '?' } @keys) . ')';
+    my $sql  = 'INSERT INTO ' . $c->quote_ident($self->{table}) . " ($cols) VALUES " . CORE::join(', ', ($one) x @$rows);
+    if ($c->dialect eq 'mysql') {
+        $sql .= ' ON DUPLICATE KEY UPDATE ' . (@update ? CORE::join(', ', map { $c->quote_ident($_) . ' = VALUES(' . $c->quote_ident($_) . ')' } @update)
+            : CORE::join(', ', map { $c->quote_ident($_) . ' = ' . $c->quote_ident($_) } @unique));
+    } else {
+        $sql .= ' ON CONFLICT (' . CORE::join(', ', map { $c->quote_ident($_) } @unique) . ') DO '
+            . (@update ? 'UPDATE SET ' . CORE::join(', ', map { $c->quote_ident($_) . ' = excluded.' . $c->quote_ident($_) } @update) : 'NOTHING');
+    }
+    $c->execute("$sql;", [ map { my $r = $_; map { $r->{$_} } @keys } @$rows ]);
+    return scalar @$rows;
 }
 
 sub exists_any ($self) { $self->count > 0 ? 1 : 0 }
 
 sub insert ($self, $attrs) {
     my @keys = sort keys %$attrs;
-    my $cols = join(', ', map { $self->{conn}->quote_ident($_) } @keys);
-    my $qs   = join(', ', map { '?' } @keys);
+    my $cols = CORE::join(', ', map { $self->{conn}->quote_ident($_) } @keys);
+    my $qs   = CORE::join(', ', map { '?' } @keys);
     my @vals = map { $attrs->{$_} } @keys;
     my $sql  = 'INSERT INTO ' . $self->{conn}->quote_ident($self->{table}) . " ($cols) VALUES ($qs);";
     if ($self->{conn}->driver eq 'sqlite_cli') {
@@ -502,27 +661,27 @@ sub insert ($self, $attrs) {
         return $row ? int($row->{id}) : undef;
     }
     $self->{conn}->execute($sql, \@vals);
-    return 1;
+    # A DBI handle: the id the database gave the row (SQLite, MySQL/MariaDB, and Pg by the table's sequence)
+    my $dbh = $self->{conn}{native};
+    my $id = eval { $dbh->last_insert_id(undef, undef, $self->{table}, 'id') };
+    return defined($id) && length($id) ? ($id =~ /\A\d+\z/ ? int($id) : $id) : undef;
 }
 
 sub update ($self, $attrs) {
     my @keys = sort keys %$attrs;
-    my $sets = join(', ', map { $self->{conn}->quote_ident($_) . ' = ?' } @keys);
+    my $sets = CORE::join(', ', map { $self->{conn}->quote_ident($_) . ' = ?' } @keys);
     my @vals = map { $attrs->{$_} } @keys;
-    my $sql  = 'UPDATE ' . $self->{conn}->quote_ident($self->{table}) . " SET $sets";
-    $sql .= ' WHERE ' . join(' AND ', @{ $self->{wheres} }) if @{ $self->{wheres} };
+    my $sql  = 'UPDATE ' . $self->{conn}->quote_ident($self->{table}) . " SET $sets" . $self->_where_sql;
     return $self->{conn}->execute($sql, [ @vals, @{ $self->{params} } ]);
 }
 
 sub delete_rows ($self) {
-    my $sql = 'DELETE FROM ' . $self->{conn}->quote_ident($self->{table});
-    $sql .= ' WHERE ' . join(' AND ', @{ $self->{wheres} }) if @{ $self->{wheres} };
+    my $sql = 'DELETE FROM ' . $self->{conn}->quote_ident($self->{table}) . $self->_where_sql;
     return $self->{conn}->execute($sql, $self->{params});
 }
 
 sub delete_count ($self) {
-    my $sql = 'DELETE FROM ' . $self->{conn}->quote_ident($self->{table});
-    $sql .= ' WHERE ' . join(' AND ', @{ $self->{wheres} }) if @{ $self->{wheres} };
+    my $sql = 'DELETE FROM ' . $self->{conn}->quote_ident($self->{table}) . $self->_where_sql;
     if ($self->{conn}->driver eq 'sqlite_cli') {
         my $row = $self->{conn}->query_one("$sql; SELECT changes() AS cnt;", $self->{params});
         return $row ? int($row->{cnt} // 0) : 0;
@@ -543,10 +702,84 @@ use Lyn::Runtime::LiveHub;
 sub table_name ($class)   { die "$class must override table_name()" }
 sub live_channel ($class) { undef }
 
-sub query ($class)              { Lyn::Db->table($class->table_name) }
+sub query ($class) {
+    my $q = Lyn::Db->table($class->table_name);
+    $q->{model} = $class;
+    return $q;
+}
+sub with ($class, @names)       { $class->query->with(@names) }
 sub all ($class)                { $class->query->get }
 sub find ($class, $id)          { $class->query->where('id', $id)->first }
 sub where ($class, @args)       { $class->query->where(@args) }
+
+# The model's relations by name: `{ user => [belongs_to => 'User'], comments => [has_many => 'Comment'] }`, also
+# has_one. Keys by convention: belongs_to, the relation's name and _id (user_id); has_many and has_one, the model's
+# (note_id). `foreign_key => '...'` after the model names another.
+sub relations ($class) { return {} }
+
+# Columns left out of rows loaded through a relation, and by visible(): `sub hidden { qw(password) }`
+sub hidden ($class) { return () }
+
+# Copies without the hidden columns, of one row or a list, to send to a page
+sub visible ($class, $rows) {
+    my %drop = map { $_ => 1 } $class->hidden;
+    my $one = sub ($r) { return { map { $_ => $r->{$_} } grep { !$drop{$_} } keys %$r } };
+    return ref($rows) eq 'ARRAY' ? [ map { $one->($_) } @$rows ] : ref($rows) eq 'HASH' ? $one->($rows) : undef;
+}
+
+sub _plural ($class, $word) {
+    return $word =~ /[^aeiou]y\z/ ? substr($word, 0, -1) . 'ies' : $word =~ /(?:s|x|ch|sh)\z/ ? "${word}es" : "${word}s";
+}
+
+# App::BlogPost: blog_post
+sub _snake ($class) {
+    my $name = $class =~ s/.*:://r;
+    $name =~ s/(?<=[a-z0-9])(?=[A-Z])/_/g;
+    return lc $name;
+}
+
+sub _relation ($class, $name) {
+    my $def = $class->relations->{$name} // die "$class has no relation '$name'\n";
+    my ($type, $model, %opts) = @$def;
+    die "$class: relation '$name' must be belongs_to, has_many or has_one\n" unless ($type // '') =~ /\A(?:belongs_to|has_many|has_one)\z/;
+    my $fk = $opts{foreign_key} // ($type eq 'belongs_to' ? "${name}_id" : $class->_snake . '_id');
+    my ($local, $remote) = $type eq 'belongs_to' ? ($fk, 'id') : ('id', $fk);
+    return { type => $type, model => $model, local => $local, remote => $remote };
+}
+
+# A query for one row's relation: Note->related($note, 'comments')->order_by('id', 'DESC')->limit(5)->get
+sub related ($class, $row, $name) {
+    my $r = $class->_relation($name);
+    my $v = $row->{ $r->{local} };
+    return $r->{model}->query->where($r->{remote}, 'IN', defined($v) ? [$v] : []);
+}
+
+sub _eager_load ($class, $rows, $names) {
+    my (%nested, @order);
+    for my $n (@$names) {
+        my ($first, $rest) = split /\./, $n, 2;
+        push @order, $first unless $nested{$first};
+        push @{ $nested{$first} //= [] }, defined($rest) ? $rest : ();
+    }
+    for my $name (@order) {
+        my $r = $class->_relation($name);
+        die "$class: select '$r->{local}' too, with('$name') needs it\n" if grep { !exists $_->{ $r->{local} } } @$rows;
+        my %ids = map { $_->{ $r->{local} } => 1 } grep { defined $_->{ $r->{local} } } @$rows;
+        my @ids = sort keys %ids;
+        my %by;
+        while (my @some = splice(@ids, 0, 500)) {
+            my $q = $r->{model}->query->where($r->{remote}, 'IN', \@some)->order_by('id');
+            $q->with(@{ $nested{$name} }) if @{ $nested{$name} };
+            push @{ $by{ $_->{ $r->{remote} } } }, $_ for @{ $q->get };
+        }
+        my %shown = map { $_ => $r->{model}->visible($by{$_}) } keys %by;
+        for my $row (@$rows) {
+            my $found = defined($row->{ $r->{local} }) ? $shown{ $row->{ $r->{local} } } // [] : [];
+            $row->{$name} = $r->{type} eq 'has_many' ? $found : $found->[0];
+        }
+    }
+    return $rows;
+}
 
 # Mass assignment is closed by default. A model lists the columns create()/update_by_id() may write,
 # `sub fillable { qw(title body) }`, or the ones they never may, `sub guarded { qw(id role) }`; with neither,
@@ -616,24 +849,328 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 use POSIX qw(strftime);
+use File::Spec;
 
 sub new ($class, $conn = undef) {
     return bless { conn => $conn // Lyn::Db->connection }, $class;
 }
 
+sub _ensure_table ($self) {
+    my $db = $self->{conn};
+    $db->execute('CREATE TABLE IF NOT EXISTS _lyn_migrations (name VARCHAR(255) PRIMARY KEY, applied_at VARCHAR(32) NOT NULL, batch INTEGER NOT NULL DEFAULT 1);');
+    # (made by an older Lyn: no batch column yet, so everything it ran is batch 1)
+    unless (grep { $_ eq 'batch' } @{ $db->columns('_lyn_migrations') }) {
+        $db->execute('ALTER TABLE _lyn_migrations ADD COLUMN batch INTEGER NOT NULL DEFAULT 1;');
+    }
+    return;
+}
+
+sub _applied ($self) {
+    $self->_ensure_table;
+    return { map { $_->{name} => $_ } @{ $self->{conn}->query('SELECT name, applied_at, batch FROM _lyn_migrations;') } };
+}
+
+sub _next_batch ($self) {
+    my $row = $self->{conn}->query_one('SELECT MAX(batch) AS b FROM _lyn_migrations;');
+    return (($row && $row->{b}) // 0) + 1;
+}
+
+# `[name, up]` or `[name, up, down]` pairs, as bootstrap.pl lists them: up and down are SQL or `sub ($schema) {...}`
 sub run ($self, $migrations) {
-    $self->{conn}->execute('CREATE TABLE IF NOT EXISTS _lyn_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL);');
-    my %done = map { $_->{name} => 1 } @{ $self->{conn}->query('SELECT name FROM _lyn_migrations;') };
+    return $self->_apply([ map { { name => $_->[0], up => $_->[1], down => $_->[2] } } @$migrations ]);
+}
+
+# The files of a migrations folder (database/migrations), oldest name first. Each one returns
+# `{ up => ..., down => ... }`; each step is SQL or `sub ($schema) {...}`.
+sub load_dir ($self, $dir) {
+    return [] unless defined($dir) && -d $dir;
+    opendir(my $dh, $dir) or die "Cannot read $dir: $!";
+    my @files = sort grep { /\A[A-Za-z0-9_\-]+\.pl\z/ && -f File::Spec->catfile($dir, $_) } readdir $dh;
+    closedir $dh;
+    my @out;
+    for my $f (@files) {
+        my $path = File::Spec->rel2abs(File::Spec->catfile($dir, $f));
+        local $@;
+        my $def = do $path;
+        die "Migration $f failed to load: " . ($@ || $! || 'it returned nothing') . "\n" unless defined $def;
+        die "Migration $f must end with: return { up => ..., down => ... };\n" unless ref($def) eq 'HASH' && defined $def->{up};
+        (my $name = $f) =~ s/\.pl\z//;
+        push @out, { name => $name, up => $def->{up}, down => $def->{down}, file => $path };
+    }
+    return \@out;
+}
+
+# Runs the files not run yet, as one batch (what `lynp migrate` does). Returns their names.
+sub migrate ($self, $dir) {
+    return $self->_apply($self->load_dir($dir));
+}
+
+sub _apply ($self, $list) {
+    my $done = $self->_applied;
+    my @todo = grep { !$done->{ $_->{name} } } @$list;
+    return [] unless @todo;
+    my $batch = $self->_next_batch;
     my @ran;
-    for my $m (@$migrations) {
-        my ($name, $sql) = @$m;
-        next if $done{$name};
-        $self->{conn}->execute($sql);
-        my $ts = strftime('%Y-%m-%dT%H:%M:%SZ', gmtime);
-        $self->{conn}->execute('INSERT INTO _lyn_migrations (name, applied_at) VALUES (?, ?);', [ $name, $ts ]);
-        push @ran, $name;
+    for my $m (@todo) {
+        $self->_step($m->{name}, $m->{up}, sub ($db) {
+            $db->execute('INSERT INTO _lyn_migrations (name, applied_at, batch) VALUES (?, ?, ?);',
+                [ $m->{name}, strftime('%Y-%m-%dT%H:%M:%SZ', gmtime), $batch ]);
+        });
+        push @ran, $m->{name};
     }
     return \@ran;
 }
+
+# One step and its bookkeeping, in a transaction when the driver has them (a DBI handle)
+sub _step ($self, $name, $step, $after) {
+    my $db = $self->{conn};
+    my $work = sub ($c) {
+        my $schema = Lyn::Db::Schema->new($c);
+        if (ref($step) eq 'CODE') { $step->($schema, $c) }
+        else                      { $c->execute($_) for ($db->{native} ? _statements($step) : $step) }
+        $after->($c);
+        return 1;
+    };
+    my $ok = eval { $db->{native} ? $db->transaction($work) : $work->($db); 1 };
+    die "Migration $name failed: $@" unless $ok;
+    return;
+}
+
+# The statements of an SQL text: a DBI handle takes one at a time (the sqlite3 CLI takes them all at once). A `;` in a
+# string, a quoted name, a comment, a $$body$$ or a trigger's BEGIN ... END doesn't end one.
+sub _statements ($sql) {
+    my @out;
+    my $cur = '';
+    my $end = sub { push @out, $cur if $cur =~ s{--[^\n]*|/\*.*?\*/}{}gsr =~ /\S/; $cur = '' };
+    while ($sql =~ m{\G(
+            '(?:[^']|'')*' | "(?:[^"]|"")*" | `[^`]*` | --[^\n]* | /\*.*?\*/
+          | \$(\w*)\$.*?\$\2\$ | ; | [A-Za-z_]\w* | .
+        )}gsx) {
+        my $tok = $1;
+        if ($tok eq ';' && !($cur =~ /\A\s*CREATE\s+(?:\w+\s+)*?TRIGGER\b.*\bBEGIN\b/si && $cur !~ /\bEND\s*\z/i)) { $end->() }
+        else { $cur .= $tok }
+    }
+    $end->();
+    return @out;
+}
+
+# Each migration of the folder, and whether (and in which batch) it ran
+sub status ($self, $dir) {
+    my $done = $self->_applied;
+    my %seen;
+    my @out = map {
+        $seen{ $_->{name} } = 1;
+        { name => $_->{name}, ran => $done->{ $_->{name} } ? 1 : 0, batch => ($done->{ $_->{name} } || {})->{batch} }
+    } @{ $self->load_dir($dir) };
+    push @out, map { { name => $_, ran => 1, batch => $done->{$_}{batch}, missing => 1 } } sort grep { !$seen{$_} } keys %$done;
+    return \@out;
+}
+
+# Undoes the last batch (or the last `steps` batches), newest first. Returns the names undone.
+sub rollback ($self, $dir, %opts) {
+    my $steps = $opts{steps} // 1;
+    my $done  = $self->_applied;
+    my %files = map { $_->{name} => $_ } @{ $self->load_dir($dir) };
+    my @batches = sort { $b <=> $a } keys %{ { map { $_->{batch} => 1 } values %$done } };
+    my %undo = map { $_ => 1 } grep { defined } @batches[0 .. $steps - 1];
+    my @names = sort { $done->{$b}{batch} <=> $done->{$a}{batch} || $b cmp $a } grep { $undo{ $done->{$_}{batch} } } keys %$done;
+    for my $n (@names) {
+        my $m = $files{$n} or die "Cannot roll back $n: its file is gone from $dir\n";
+        die "Cannot roll back $n: it has no down step\n" unless defined $m->{down};
+    }
+    for my $n (@names) {
+        $self->_step($n, $files{$n}{down}, sub ($db) { $db->execute('DELETE FROM _lyn_migrations WHERE name = ?;', [$n]) });
+    }
+    return \@names;
+}
+
+package Lyn::Db::Schema;
+use v5.34;
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+
+sub new ($class, $conn = undef) {
+    return bless { conn => $conn // Lyn::Db->connection }, $class;
+}
+
+sub db ($self) { $self->{conn} }
+sub raw ($self, $sql, $params = []) { $self->{conn}->execute($sql, $params) }
+sub has_table ($self, $t) { $self->{conn}->has_table($t) }
+sub has_column ($self, $t, $c) { scalar grep { $_ eq $c } @{ $self->{conn}->columns($t) } }
+
+sub create ($self, $table, $cb) {
+    my $bp = Lyn::Db::Blueprint->new($self->{conn}, $table);
+    $cb->($bp);
+    my $db = $self->{conn};
+    my @defs = map { $bp->_column_sql($_) } @{ $bp->{columns} };
+    push @defs, map { $bp->_foreign_sql($_) } grep { $_->{references} } @{ $bp->{columns} };
+    $db->execute('CREATE TABLE ' . $db->quote_ident($table) . " (\n    " . join(",\n    ", @defs) . "\n)");
+    $db->execute($_) for $bp->_index_sql;
+    return 1;
+}
+
+# Adds (and drops) columns of a table that exists
+sub table ($self, $table, $cb) {
+    my $bp = Lyn::Db::Blueprint->new($self->{conn}, $table);
+    $cb->($bp);
+    my $db = $self->{conn};
+    my $t  = $db->quote_ident($table);
+    for my $c (@{ $bp->{columns} }) {
+        # (SQLite can't add a UNIQUE column: a unique index does the same)
+        $bp->unique($c->{name}) if delete $c->{unique};
+        my $sql = $bp->_column_sql($c);
+        $sql .= ' ' . $bp->_references_sql($c) if $c->{references};
+        $db->execute("ALTER TABLE $t ADD COLUMN $sql");
+    }
+    $db->execute($_) for $bp->_index_sql;
+    $db->execute("ALTER TABLE $t DROP COLUMN " . $db->quote_ident($_)) for @{ $bp->{drops} };
+    return 1;
+}
+
+sub drop ($self, $table) {
+    $self->{conn}->execute('DROP TABLE ' . $self->{conn}->quote_ident($table));
+}
+
+sub drop_if_exists ($self, $table) {
+    $self->{conn}->execute('DROP TABLE IF EXISTS ' . $self->{conn}->quote_ident($table));
+}
+
+sub rename ($self, $from, $to) {
+    my $db = $self->{conn};
+    $db->execute('ALTER TABLE ' . $db->quote_ident($from) . ' RENAME TO ' . $db->quote_ident($to));
+}
+
+package Lyn::Db::Blueprint;
+use v5.34;
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+
+# The type of each column kind, by dialect (other = any DBI driver Lyn doesn't know)
+my %TYPES = (
+    id          => { sqlite => 'INTEGER PRIMARY KEY AUTOINCREMENT', pg => 'BIGSERIAL PRIMARY KEY',
+                     mysql => 'BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY', other => 'INTEGER PRIMARY KEY' },
+    string      => { all => 'VARCHAR(%s)' },
+    text        => { all => 'TEXT' },
+    integer     => { sqlite => 'INTEGER', mysql => 'INT', all => 'INTEGER' },
+    big_integer => { sqlite => 'INTEGER', all => 'BIGINT' },
+    foreign_id  => { sqlite => 'INTEGER', mysql => 'BIGINT UNSIGNED', all => 'BIGINT' },
+    float       => { sqlite => 'REAL', mysql => 'DOUBLE', all => 'DOUBLE PRECISION' },
+    decimal     => { sqlite => 'NUMERIC(%s,%s)', all => 'DECIMAL(%s,%s)' },
+    boolean     => { mysql => 'TINYINT(1)', all => 'BOOLEAN' },
+    date        => { all => 'DATE' },
+    datetime    => { pg => 'TIMESTAMP', all => 'DATETIME' },
+    json        => { sqlite => 'TEXT', pg => 'JSONB', all => 'JSON' },
+);
+
+sub new ($class, $conn, $table) {
+    return bless { conn => $conn, table => $table, columns => [], indexes => [], drops => [] }, $class;
+}
+
+sub _add ($self, $kind, $name, @args) {
+    my $c = Lyn::Db::Column->new(kind => $kind, name => $name, args => \@args);
+    push @{ $self->{columns} }, $c;
+    return $c;
+}
+
+sub id ($self, $name = 'id')                     { $self->_add(id => $name) }
+sub string ($self, $name, $length = 255)         { $self->_add(string => $name, $length) }
+sub text ($self, $name)                          { $self->_add(text => $name) }
+sub integer ($self, $name)                       { $self->_add(integer => $name) }
+sub big_integer ($self, $name)                   { $self->_add(big_integer => $name) }
+sub float ($self, $name)                         { $self->_add(float => $name) }
+sub decimal ($self, $name, $p = 10, $s = 2)      { $self->_add(decimal => $name, $p, $s) }
+sub boolean ($self, $name)                       { $self->_add(boolean => $name) }
+sub date ($self, $name)                          { $self->_add(date => $name) }
+sub datetime ($self, $name)                      { $self->_add(datetime => $name) }
+sub timestamp ($self, $name)                     { $self->_add(datetime => $name) }
+sub json ($self, $name)                          { $self->_add(json => $name) }
+sub foreign_id ($self, $name)                    { $self->_add(foreign_id => $name) }
+sub timestamps ($self) { $self->datetime($_)->nullable for qw(created_at updated_at); return $self }
+sub soft_deletes ($self) { $self->datetime('deleted_at')->nullable }
+sub index ($self, @cols)  { push @{ $self->{indexes} }, { cols => \@cols, unique => 0 }; return $self }
+sub unique ($self, @cols) { push @{ $self->{indexes} }, { cols => \@cols, unique => 1 }; return $self }
+sub drop_column ($self, @names) { push @{ $self->{drops} }, @names; return $self }
+
+sub _type ($self, $c) {
+    my $d = $self->{conn}->dialect;
+    my $t = $TYPES{ $c->{kind} };
+    my $fmt = $t->{$d} // $t->{all} // $t->{other};
+    return sprintf($fmt, @{ $c->{args} });
+}
+
+sub _column_sql ($self, $c) {
+    my $db  = $self->{conn};
+    my $sql = $db->quote_ident($c->{name}) . ' ' . $self->_type($c);
+    return $sql if $c->{kind} eq 'id';
+    $sql .= $c->{nullable} ? ' NULL' : ' NOT NULL';
+    $sql .= ' DEFAULT ' . $self->_literal($c) if exists $c->{default};
+    $sql .= ' UNIQUE' if $c->{unique};
+    return $sql;
+}
+
+sub _references_sql ($self, $c) {
+    my $db = $self->{conn};
+    my ($table, $col) = @{ $c->{references} };
+    my $sql = 'REFERENCES ' . $db->quote_ident($table) . ' (' . $db->quote_ident($col) . ')';
+    $sql .= ' ON DELETE ' . $c->{on_delete} if $c->{on_delete};
+    return $sql;
+}
+
+sub _foreign_sql ($self, $c) {
+    return 'FOREIGN KEY (' . $self->{conn}->quote_ident($c->{name}) . ') ' . $self->_references_sql($c);
+}
+
+sub _index_sql ($self) {
+    my $db = $self->{conn};
+    my @idx = @{ $self->{indexes} };
+    push @idx, map { { cols => [ $_->{name} ], unique => 0 } } grep { $_->{index} } @{ $self->{columns} };
+    return map {
+        my $name = join('_', $self->{table}, @{ $_->{cols} }, $_->{unique} ? 'unique' : 'index');
+        ($_->{unique} ? 'CREATE UNIQUE INDEX ' : 'CREATE INDEX ') . $db->quote_ident($name) . ' ON '
+            . $db->quote_ident($self->{table}) . ' (' . join(', ', map { $db->quote_ident($_) } @{ $_->{cols} }) . ')'
+    } @idx;
+}
+
+sub _literal ($self, $c) {
+    my $v = $c->{default};
+    my $dialect = $self->{conn}->dialect;
+    return 'NULL' unless defined $v;
+    return $$v if ref($v) eq 'SCALAR';    # \'CURRENT_TIMESTAMP': SQL as written
+    return $v ? 'TRUE' : 'FALSE' if $c->{kind} eq 'boolean' && $dialect eq 'pg';
+    return $v if $v =~ /\A-?\d+(?:\.\d+)?\z/ && $c->{kind} !~ /\A(?:string|text)\z/;
+    (my $s = "$v") =~ s/'/''/g;
+    $s =~ s/\\/\\\\/g if $dialect eq 'mysql';
+    return "'$s'";
+}
+
+package Lyn::Db::Column;
+use v5.34;
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+
+sub new ($class, %a) { bless {%a}, $class }
+sub nullable ($self, $on = 1) { $self->{nullable} = $on; $self }
+sub default ($self, $v)       { $self->{default} = $v; $self }
+sub unique ($self)            { $self->{unique} = 1; $self }
+sub index ($self)             { $self->{index} = 1; $self }
+sub on_delete ($self, $what)  { $self->{on_delete} = uc $what; $self }
+sub cascade_on_delete ($self) { $self->on_delete('CASCADE') }
+sub null_on_delete ($self)    { $self->on_delete('SET NULL') }
+
+# foreign_id('user_id')->constrained: references users(id), the table named from the column
+sub constrained ($self, $table = undef, $col = 'id') {
+    unless (defined $table) {
+        $table = Lyn::Db::Model->_plural($self->{name} =~ s/_id\z//r);
+    }
+    $self->{references} = [ $table, $col ];
+    return $self;
+}
+sub references ($self, $table, $col = 'id') { $self->{references} = [ $table, $col ]; $self }
 
 1;

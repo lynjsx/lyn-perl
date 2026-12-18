@@ -746,11 +746,11 @@ check 'H-45 every guard is enforced on every target, or refused at compile time'
         is($req->($app_of->('pages/index.lynp' => $sub->('Index', 'x'), 'pages/not_found.lynp' => $g . $sub->('NotFound')), '/nope'), '404', "$kw: not_found page");
         is($req->($app_of->('pages/index.lynp' => $sub->('Index', 'x'), 'pages/not_found.lynp' => $sub->('NotFound', 'x'), 'pages/layout.lynp' => $g . $lay->('Layout')), '/nope'), '404', "$kw: layout around the not_found page");
         is($req->($app_of->('e.lynp' => "route('/e');\n${g}sub e() { return 'SECRET'; }\n"), '/e'), '401', "$kw: endpoint");
-        my $fn = $app_of->('e.lynp' => "${g}sub e() { return 'SECRET'; }\n");
+        my $fn = $app_of->('e.lynp' => "${g}sub e() { return 'SECRET'; }\n", 'c.lynp' => "sub C() {\n    return (<p onClick={sub { e(); }}>c</p>);\n}\n");
         is($rpc->($fn, '{"fn":"e","args":[]}'), '401', "$kw: server function");
         is($rpc->($fn, '{"batch":[{"fn":"e","args":[]}]}'), '200', "$kw: in a batch");
         like($req->($app_of->('pages/layout.lynp' => $lay->('Layout'), 'pages/admin/layout.lynp' => $g . $lay->('Layout'), 'pages/admin/index.lynp' => $sub->('AdminIndex')), '/admin'),
-            qr/$kw\(\.\.\.\) on Layout would be lost/, "$kw: a layout whose name another layout takes");
+            qr{<Layout> is also defined at \S+admin/layout\.lynp:2}, "$kw: a layout whose name another layout takes");
     }
     is($req->($app_of->('pages/index.lynp' => "sub Index() {\n    return (<div><Box /></div>);\n}\n", 'box.lynp' => "auth('admin');\n" . $sub->('Box')), '/', user => { id => 1, role => 'admin' }), '200!', 'a component shows to whom it may');
 

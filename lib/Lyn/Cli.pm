@@ -20,6 +20,7 @@ use Lyn::Compiler::FileCompiler;
 use Lyn::Lsp::Server;
 use Lyn::Ui::UiKit;
 use Lyn::Ui::Scaffold;
+use POSIX ();
 
 sub run ($class, @argv) {
     my $cmd = shift @argv // 'help';
@@ -35,12 +36,22 @@ sub run ($class, @argv) {
     return $class->_cmd_clear(@argv)        if $cmd eq 'clear';
     return $class->_cmd_queue_work(@argv)   if $cmd eq 'queue:work';
     return $class->_cmd_schedule_run(@argv) if $cmd eq 'schedule:run';
+    return $class->_cmd_schedule_work(@argv) if $cmd eq 'schedule:work';
+    return $class->_cmd_schedule_list(@argv) if $cmd eq 'schedule:list';
+    return $class->_cmd_queue_status(@argv)  if $cmd eq 'queue:status';
+    return $class->_cmd_queue_failed(@argv)  if $cmd eq 'queue:failed';
+    return $class->_cmd_queue_retry(@argv)   if $cmd eq 'queue:retry';
     return $class->_cmd_lsp(@argv)          if $cmd eq 'lsp';
     return $class->_ui(\&_cmd_ui_list, @argv)    if $cmd eq 'ui:list';
     return $class->_ui(\&_cmd_ui_add, @argv)     if $cmd eq 'ui:add';
     return $class->_ui(\&_cmd_ui_export, @argv)  if $cmd eq 'ui:export';
     return $class->_ui(\&_cmd_ui_install, @argv) if $cmd eq 'ui:install';
     return $class->_ui(\&_cmd_make_crud, @argv)  if $cmd eq 'make:crud';
+    return $class->_ui(\&_cmd_make_model, @argv)       if $cmd eq 'make:model';
+    return $class->_ui(\&_cmd_make_migration, @argv)   if $cmd eq 'make:migration';
+    return $class->_ui(\&_cmd_migrate, @argv)          if $cmd eq 'migrate';
+    return $class->_ui(\&_cmd_migrate_status, @argv)   if $cmd eq 'migrate:status';
+    return $class->_ui(\&_cmd_migrate_rollback, @argv) if $cmd eq 'migrate:rollback';
 
     warn "Unknown lynp command: $cmd\n";
     $class->_cmd_help();
@@ -64,7 +75,12 @@ Usage:
   lynp compile <file.lynp> [--js]                          Inspect compiled Perl or JS output
   lynp cache [dir] / clear [dir]                           Pre-compile or clear .lyn-cache/
   lynp queue:work [dir] [--once]                           Process durable background jobs
+  lynp queue:status [dir]                                  Count jobs by status
+  lynp queue:failed [dir]                                  List failed jobs with their errors
+  lynp queue:retry <id|all> [dir]                          Queue failed job(s) again
   lynp schedule:run [dir]                                  Execute due cron scheduled tasks
+  lynp schedule:work [dir]                                 Run due tasks every minute, without system cron
+  lynp schedule:list [dir]                                 List scheduled tasks and their next run
   lynp lsp                                                 Start built-in stdio LSP 3.17 server
   lynp ui:list                                             List the built-in shareable UI components
   lynp ui:add <Component> [dir] [--force]                  Copy a built-in component into ui/components/
@@ -73,6 +89,11 @@ Usage:
   lynp ui:install <bundle.lyn-ui.json> [dir] [--force]     Install a shared bundle into ui/components/
   lynp make:crud <Model> [dir] [--fields=title:string,price:float,notes:text:nullable] [--virtual] [--auth] [--force]
                                                            Generate a database-backed CRUD page in ui/pages/
+  lynp make:model <Model> [dir] [--migration]              Create lib/<Model>.pm (and the migration of its table)
+  lynp make:migration <name> [dir]                         Create database/migrations/<time>_<name>.pl
+  lynp migrate [dir]                                       Run the migrations not run yet
+  lynp migrate:status [dir]                                List the migrations and whether they ran
+  lynp migrate:rollback [dir] [--steps=N]                  Undo the last batch (or the last N)
   lynp version                           Print version
 HELP
     return 0;
@@ -240,6 +261,69 @@ sub _cmd_queue_work ($class, @argv) {
     }
 }
 
+sub _cmd_schedule_work ($class, @argv) {
+    my $dir = shift @argv // '.';
+    Lyn::Project->new(Lyn::Config->load($dir))->load;
+    print "Lyn Perl scheduler started (Ctrl+C to stop)...\n";
+    my $last = 0;
+    while (1) {
+        my $minute = int(time() / 60) * 60;
+        if ($minute > $last) {
+            $last = $minute;
+            my $ran = eval { Lyn::Schedule->run_due($minute) };
+            if (!$ran) { warn "schedule: $@"; }
+            elsif (@$ran) { print scalar(localtime($minute)) . ': ' . join(', ', @$ran) . "\n"; }
+        }
+        sleep(1);
+    }
+}
+
+sub _cmd_schedule_list ($class, @argv) {
+    my $dir = shift @argv // '.';
+    Lyn::Project->new(Lyn::Config->load($dir))->load;
+    my $tasks = Lyn::Schedule->tasks;
+    print "Scheduled tasks (" . scalar(@$tasks) . "):\n";
+    for my $t (@$tasks) {
+        my $next = Lyn::Schedule->next_run($t->{expression});
+        printf "  %-14s %-24s next %s%s\n", $t->{expression}, $t->{name},
+            defined($next) ? POSIX::strftime('%Y-%m-%d %H:%M', localtime($next)) : '-',
+            $t->{without_overlapping} ? '  (without overlapping)' : '';
+    }
+    return 0;
+}
+
+sub _cmd_queue_status ($class, @argv) {
+    my $dir = shift @argv // '.';
+    Lyn::Project->new(Lyn::Config->load($dir))->load;
+    Lyn::Queue->manager->_load_persisted if defined Lyn::Queue->manager->{storage_dir};
+    my $s = Lyn::Queue->stats;
+    printf "queued %d  running %d  completed %d  failed %d\n", @$s{qw(queued running completed failed)};
+    return 0;
+}
+
+sub _cmd_queue_failed ($class, @argv) {
+    my $dir = shift @argv // '.';
+    Lyn::Project->new(Lyn::Config->load($dir))->load;
+    Lyn::Queue->manager->_load_persisted if defined Lyn::Queue->manager->{storage_dir};
+    my $failed = [ sort { ($a->{created_at} // 0) <=> ($b->{created_at} // 0) } @{ Lyn::Queue->failed_jobs } ];
+    print "Failed jobs (" . scalar(@$failed) . "):\n";
+    printf "  %s  %-16s %d attempt(s)  %s\n", $_->{id}, $_->{name}, $_->{attempts}, $_->{error} // '' for @$failed;
+    return 0;
+}
+
+sub _cmd_queue_retry ($class, @argv) {
+    my $id = shift @argv;
+    unless (defined $id) {
+        warn "Usage: lynp queue:retry <id|all> [dir]\n";
+        return 1;
+    }
+    my $dir = shift @argv // '.';
+    Lyn::Project->new(Lyn::Config->load($dir))->load;
+    my $done = Lyn::Queue->retry($id);
+    print @$done ? 'Queued again: ' . join(', ', @$done) . "\n" : "No failed job $id.\n";
+    return @$done ? 0 : 1;
+}
+
 sub _cmd_schedule_run ($class, @argv) {
     my $dir = shift @argv // '.';
     Lyn::Project->new(Lyn::Config->load($dir))->load;
@@ -291,7 +375,8 @@ sub _cmd_list ($class, @argv) {
     my $data = {
         pages     => [ map { { pattern => $_->{pattern}, component => $_->{comp}, file => $_->{file} } } @{ $proj->page_routes } ],
         endpoints => [ map { { methods => $_->{methods}, pattern => $_->{pattern}, fn => $_->{name} } } @{ $proj->endpoints } ],
-        rpcs      => [ map { { name => $_->{name}, file => $_->{file}, line => $_->{line} } } @{ $proj->server_registry->all } ],
+        rpcs      => [ map { { name => $_->{name}, file => $_->{file}, line => $_->{line}, callers => $_->{callers} } }
+            @{ $proj->server_registry->callable } ],
     };
     if ($as_json) {
         print encode_json($data) . "\n";
@@ -301,8 +386,11 @@ sub _cmd_list ($class, @argv) {
     printf "  %-24s -> <%s />\n", $_->{pattern}, $_->{component} for @{ $data->{pages} };
     print "Endpoints (" . scalar(@{ $data->{endpoints} }) . "):\n";
     printf "  %-10s %-20s -> %s()\n", join(',', @{ $_->{methods} }), $_->{pattern}, $_->{fn} for @{ $data->{endpoints} };
-    print "Server RPCs (" . scalar(@{ $data->{rpcs} }) . "):\n";
-    printf "  %s()\n", $_->{name} for @{ $data->{rpcs} };
+    print "Server RPCs (" . scalar(@{ $data->{rpcs} }) . ") - reachable from the browser by anyone who can load your pages:\n";
+    for my $r (@{ $data->{rpcs} }) {
+        printf "  %s()  %s:%d\n", $r->{name}, $r->{file}, $r->{line};
+        printf "      called from %s\n", $_ for @{ $r->{callers} };
+    }
     return 0;
 }
 
@@ -426,6 +514,134 @@ sub _cmd_make_crud ($class, @argv) {
            . "  Create the table first (and register the database in bootstrap.pl), then run again with --force,\n"
            . "  or list the fields yourself: lynp make:crud $model --fields=title:string,done:bool --force\n";
     }
+    return 0;
+}
+
+# (migrator, migrations folder) of the app in $dir, connected the way it connects: by its bootstrap.pl
+sub _migrator ($dir) {
+    my $config = Lyn::Config->load($dir // '.');
+    my $proj = Lyn::Project->new($config);
+    $proj->_use_app_lib;
+    $proj->_run_bootstrap;
+    require Lyn::Db;
+    die "no database: register one in bootstrap.pl (Lyn::Db->register(sub { Lyn::Db->connect('storage/app.sqlite3') }))\n"
+        unless Lyn::Db->has_connection;
+    return (Lyn::Db::Migrator->new, _migrations_dir($config));
+}
+
+sub _migrations_dir ($config) { return File::Spec->catdir($config->root, 'database', 'migrations') }
+
+sub _cmd_migrate ($class, @argv) {
+    my ($pos) = _parse_flags(@argv);
+    my ($m, $path) = _migrator($pos->[0]);
+    my $ran = $m->migrate($path);
+    print "Migrated: $_\n" for @$ran;
+    print "Nothing to migrate.\n" unless @$ran;
+    return 0;
+}
+
+sub _cmd_migrate_status ($class, @argv) {
+    my ($pos) = _parse_flags(@argv);
+    my ($m, $path) = _migrator($pos->[0]);
+    my $list = $m->status($path);
+    print "Migrations (" . scalar(@$list) . "):\n";
+    printf "  %-8s %s%s\n", $_->{ran} ? "batch $_->{batch}" : 'pending', $_->{name}, $_->{missing} ? '  (not in database/migrations)' : ''
+        for @$list;
+    return 0;
+}
+
+sub _cmd_migrate_rollback ($class, @argv) {
+    my ($pos, $flags) = _parse_flags(@argv);
+    my $steps = $flags->{steps} // 1;
+    die "--steps must be a number from 1\n" unless $steps =~ /\A[1-9]\d{0,5}\z/;
+    my ($m, $path) = _migrator($pos->[0]);
+    my $undone = $m->rollback($path, steps => $steps);
+    print "Rolled back: $_\n" for @$undone;
+    print "Nothing to roll back.\n" unless @$undone;
+    return 0;
+}
+
+sub _cmd_make_migration ($class, @argv) {
+    my ($pos) = _parse_flags(@argv);
+    my $name = $pos->[0];
+    unless (defined $name && $name =~ /\A[A-Za-z]\w*\z/) {
+        warn "Usage: lynp make:migration <name> [dir]   (create_notes, add_due_date_to_notes)\n";
+        return 1;
+    }
+    print 'Created ' . _make_migration(Lyn::Config->load($pos->[1] // '.'), $name) . "\n";
+    return 0;
+}
+
+sub _make_migration ($config, $name) {
+    my $dir = _migrations_dir($config);
+    make_path($dir);
+    my ($up, $down);
+    if ($name =~ /\Acreate_(\w+?)(?:_table)?\z/i) {
+        ($up, $down) = (<<"UP", "\$schema->drop_if_exists('$1');");
+\$schema->create('$1', sub (\$t) {
+            \$t->id;
+            \$t->string('title');
+            \$t->timestamps;
+        });
+UP
+    } elsif ($name =~ /\Aadd_(\w+)_to_(\w+?)(?:_table)?\z/i) {
+        ($up, $down) = ("\$schema->table('$2', sub (\$t) { \$t->string('$1')->nullable; });", "\$schema->table('$2', sub (\$t) { \$t->drop_column('$1'); });");
+    } else {
+        ($up, $down) = ("\$schema->raw('...');", "\$schema->raw('...');");
+    }
+    chomp $up;
+    my $path = File::Spec->catfile($dir, POSIX::strftime('%Y_%m_%d_%H%M%S', localtime) . "_$name.pl");
+    die "$path exists already\n" if -e $path;
+    _write($path, <<"MIGRATION");
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+
+return {
+    up => sub (\$schema, \$db) {
+        $up
+    },
+    down => sub (\$schema, \$db) {
+        $down
+    },
+};
+MIGRATION
+    return $path;
+}
+
+sub _cmd_make_model ($class, @argv) {
+    my ($pos, $flags) = _parse_flags(@argv);
+    my $model = $pos->[0];
+    unless (defined $model && $model =~ /\A[A-Z]\w*(?:::[A-Z]\w*)*\z/) {
+        warn "Usage: lynp make:model <Model> [dir] [--migration]   (Note, App::Note)\n";
+        return 1;
+    }
+    my $config = Lyn::Config->load($pos->[1] // '.');
+    my @parts  = split /::/, $model;
+    my $table  = Lyn::Ui::Scaffold::_snake(Lyn::Ui::Scaffold::_pluralize($parts[-1]));
+    my $file   = File::Spec->catfile($config->root, 'lib', @parts) . '.pm';
+    die "$file exists already (--force overwrites it)\n" if -e $file && !$flags->{force};
+    make_path(File::Basename::dirname($file));
+    _write($file, <<"MODEL");
+package $model;
+use strict;
+use warnings;
+use Lyn::Db;
+our \@ISA = ('Lyn::Db::Model');
+
+sub table_name   { '$table' }
+sub fillable     { qw(title) }      # the columns create() and update_by_id() may write
+sub live_channel { '$table' }       # live('$table', ...) refreshes after every write
+
+# sub relations { { user => [belongs_to => 'User'], comments => [has_many => 'Comment'] } }
+# sub hidden    { qw(secret_column) }
+
+1;
+MODEL
+    print "Created $file\n";
+    print 'Created ' . _make_migration($config, "create_$table") . "\n" if $flags->{migration};
+    print "Use it: use $model; $model->all\n";
     return 0;
 }
 

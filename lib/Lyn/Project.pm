@@ -295,6 +295,7 @@ sub rebuild ($self) {
     }
     my %new_files;
     my @hashes;
+    my %browser_calls;    # name => the files whose browser code calls it
 
     my $ok = eval {
         for my $path (@$paths) {
@@ -339,6 +340,8 @@ sub rebuild ($self) {
                     admin       => $comp->{admin},
                     doc         => $comp->{doc} // '',
                     params      => $comp->{params},
+                    param_types => $comp->{param_types},
+                    middleware  => $comp->{middleware} // [],
                 };
 
                 # Explicit `route('/path');` annotation on a component
@@ -378,13 +381,16 @@ sub rebuild ($self) {
                         rate_limit  => $fn->{rate_limit},
                         file        => $path,
                         line        => $fn->{line},
+                        param_types => $fn->{param_types},
+                        middleware  => $fn->{middleware} // [],
                     };
                 }
-                # Lowercase subs are server functions callable over RPC. `route()` endpoints are reachable only via
+                # Lowercase subs are server functions. Over /_lyn/rpc only those some browser code calls answer (the
+                # callers are added below, once every file is compiled). `route()` endpoints are reachable only via
                 # their HTTP route (method + guards), and `_private` helpers are never exposed (see ServerRegistry).
                 next if defined $fn->{route};
-                # Admin-only functions annotated with `admin(...)` and NOT called from browser JSX stay private to `/_lyn/admin`!
-                if (defined($fn->{admin}) && !$fn->{called_from_handlers}) {
+                # `admin(...)` functions stay private to `/_lyn/admin`, unless browser code calls them (see below)
+                if (defined($fn->{admin})) {
                     $new_admin_functions{$fname} = {
                         name        => $fname,
                         sub         => $subref,
@@ -396,6 +402,8 @@ sub rebuild ($self) {
                         admin       => $fn->{admin},
                         doc         => $fn->{doc} // '',
                         rate_limit  => $fn->{rate_limit},
+                        param_types => $fn->{param_types},
+                        middleware  => $fn->{middleware} // [],
                     };
                     next;
                 }
@@ -411,10 +419,16 @@ sub rebuild ($self) {
                     admin         => $fn->{admin},
                     doc           => $fn->{doc} // '',
                     rate_limit    => $fn->{rate_limit},
+                    param_types   => $fn->{param_types},
+                    middleware    => $fn->{middleware} // [],
                 );
             }
         }
         $self->_check_component_guards({ map { $_ => $new_files{$_}{compiled} } keys %new_files });
+        for my $path (sort keys %new_files) {
+            push @{ $browser_calls{$_} }, $path for keys %{ $new_files{$path}{compiled}{browser_calls} // {} };
+        }
+        $new_server_reg->add_callers($_, @{ $browser_calls{$_} }) for keys %browser_calls;
         1;
     };
     if (!$ok) {
@@ -436,27 +450,24 @@ sub rebuild ($self) {
         $r->{layouts} = $self->_layouts_for_file($r->{file});
     }
 
-    # Promote any `admin(...)` function referenced from a component's browser JS (even in another file)
-    # from private `admin_functions` into the public `server_reg` RPC registry.
-    if (%{ $self->{admin_functions} }) {
-        my $all_js = join("\n", map { $_->{js} // '' } values %{ $self->{components} });
-        for my $fname (keys %{ $self->{admin_functions} }) {
-            if ($all_js =~ /\b\Q$fname\E\s*\(|__lyn\.callServer\("\Q$fname\E"/) {
-                my $af = delete $self->{admin_functions}{$fname};
-                $self->{server_reg}->register(
-                    $fname,
-                    $af->{sub},
-                    file        => $af->{file},
-                    line        => $af->{line},
-                    params      => $af->{params},
-                    auth        => $af->{auth},
-                    permissions => $af->{permissions} // [],
-                    admin       => $af->{admin},
-                    doc         => $af->{doc} // '',
-                    rate_limit  => $af->{rate_limit},
-                );
-            }
-        }
+    # An `admin(...)` function that browser code calls (from any file) is a server function too, reachable at /_lyn/rpc
+    for my $fname (grep { $browser_calls{$_} } keys %{ $self->{admin_functions} }) {
+        my $af = delete $self->{admin_functions}{$fname};
+        $self->{server_reg}->register(
+            $fname,
+            $af->{sub},
+            file        => $af->{file},
+            line        => $af->{line},
+            params      => $af->{params},
+            auth        => $af->{auth},
+            permissions => $af->{permissions} // [],
+            admin       => $af->{admin},
+            doc         => $af->{doc} // '',
+            rate_limit  => $af->{rate_limit},
+            callers     => $browser_calls{$fname},
+            param_types => $af->{param_types},
+            middleware  => $af->{middleware} // [],
+        );
     }
 
     $self->{last_version} = substr(sha1_hex(join(':', @hashes) . ':' . Lyn::Runtime::BrowserRuntime->version), 0, 12);
@@ -545,6 +556,7 @@ sub _build_file_routes ($self, $paths) {
 #     everything below that layout
 #   - rate_limit() counts requests, and an admin item is a function: neither means anything on a component in a page
 sub _check_component_guards ($self, $files) {
+    $self->_check_same_names($files);
     my $pages_dir = File::Spec->canonpath(File::Spec->catdir($self->{config}->ui_dir, 'pages'));
     my (%last, %routed);
     for my $path (sort keys %$files) {
@@ -571,6 +583,34 @@ sub _check_component_guards ($self, $files) {
         }
     }
     $self->_check_extern_calls($files);
+    return 1;
+}
+
+# Components and server functions are known by their name in the whole app: of two with one name, the one of the file
+# loaded last would replace the other, with its guards (a permission() on one, none on the other). A compile error.
+# Endpoints (route()) are known by their URL, and `_name` subs stay in their file: those may share a name.
+sub _check_same_names ($self, $files) {
+    my %seen;    # kind\0name => [file, line]
+    for my $path (sort keys %$files) {
+        my $compiled = $files->{$path};
+        my @named = (
+            (map { [ "<$_->{name}>", $_ ] } @{ $compiled->{components} // [] }),
+            (map { [ "$_->{name}()", $_ ] }
+                grep { !defined $_->{route} && !Lyn::Runtime::ServerRegistry->is_private_name($_->{name}) }
+                @{ $compiled->{functions} // [] }),
+        );
+        for my $item (@named) {
+            my ($what, $decl) = @$item;
+            if (my $first = $seen{$what}) {
+                my $kind = $what =~ /\A</ ? 'component' : 'server function';
+                die Lyn::CompileError->new("$what is also defined at $first->[0]:$first->[1]. A $kind is known by its name in "
+                    . 'the whole app, so one would replace the other (and its guards). Give one of them another name'
+                    . ($kind eq 'server function' ? ', or make it private with a leading _' : ''),
+                    file => $path, line => $decl->{line} // 1, col => 1);
+            }
+            $seen{$what} = [ $path, $decl->{line} // 1 ];
+        }
+    }
     return 1;
 }
 

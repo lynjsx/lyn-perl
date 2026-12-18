@@ -39,6 +39,19 @@ A number is sent as JSON writes it: an integer keeps all its digits (`9007199254
 that reads back as the same value (`0.30000000000000004`). NaN and infinities have no JSON form: they are sent as
 `null`.
 
+### Typed arguments
+
+```perl
+route('/api/notes/:id', methods => ['GET']);
+params(id => 'int', limit => 'int');
+sub show_note($id, $limit = 10) { ... }        # /api/notes/x: 404, ?limit=lots: 400
+
+params(qty => 'int');
+sub add_to_cart($sku, $qty) { ... }            # a server function: '3' arrives as 3, 'many' is a 400
+```
+
+Arguments are filled by name from the path, the query, the JSON body, then the form.
+
 ## The Request (`$req`)
 
 | Method | Gives |
@@ -155,5 +168,27 @@ $app->use(sub ($req, $next) {
 
 $app->to_psgi;
 ```
+
+### Named middleware, per page, folder, endpoint or server function
+
+```perl
+# app.psgi (or Lyn::Http::App->define_middleware(...) in bootstrap.pl)
+$app->middleware(
+    audit   => sub ($req, $next) { warn 'hit ' . $req->path; return $next->($req) },
+    members => sub ($req, $next) { $req->user ? $next->($req) : Lyn::Http::Response->json({ error => 'Members only' }, status => 403) },
+);
+```
+
+```perl
+# ui/pages/admin/layout.lynp: every page of the folder
+middleware('audit');
+sub AdminLayout($children) { ... }
+
+# ui/api/billing.lynp
+middleware('audit', 'members');
+sub refund($id) { ... }
+```
+
+The first name runs first, a layout's before its page's. A server function's middleware that answers itself refuses the call with its status and `error`; an unregistered name is a 500.
 
 `$req->path` has no slash at its end, also when the client sent one (`/reports/` is `/reports`). To protect a page or endpoint, prefer `auth()` or `permission()` above its `sub` to comparing paths in a middleware.

@@ -213,7 +213,7 @@ SKIP: {
         ($rc, $out) = run_cli('check', $dir);
         is($rc, 0, 'lynp check passes on generated pages');
 
-        spew("$dir/ui/pages/me.lynp", "sub whoami() { my \$u = Auth->user; return \$u ? \$u->{id} : 0; }\nsub Me() { my \$u = Auth->user; return <p>User {\$u ? \$u->{id} : 'none'}</p>; }\n");
+        spew("$dir/ui/pages/me.lynp", "sub whoami() { my \$u = Auth->user; return \$u ? \$u->{id} : 0; }\nsub Me() { my \$u = Auth->user; return <p onClick={sub { whoami(); }}>User {\$u ? \$u->{id} : 'none'}</p>; }\n");
         my $t = Lyn::Testing::AppTester->from_dir($dir, dev => 0);
         $t->get('/tasks')->assert_ok->assert_see('Task 23')->assert_see('Page')->assert_dont_see('Task 1<');
 

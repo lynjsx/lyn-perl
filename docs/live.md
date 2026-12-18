@@ -33,6 +33,15 @@ live_notify('orders', { action => 'created', id => $order->{id} });
 live_notify("project:$project_id", { action => 'moved' });
 ```
 
+## Several Processes
+
+```perl
+# bootstrap.pl: the web process, `lynp queue:work`, `lynp schedule:run` and every Starman worker
+Lyn::Runtime::LiveHub->global->use_directory('storage/live');
+```
+
+Events go to `storage/live/events.log` (numbered under a lock, mode 0600), and every process's `/_lyn/live` reads the ones it hasn't seen. Without it, a page only gets the events of the process that serves it; one host only (no Redis or Mercure transport yet).
+
 ## Built-In Scalability Architecture
 
 - **Single multiplexed cursor poll**: Multiple `live()` islands on one page share ONE request to `GET /_lyn/live?channels=orders,jobs&cursor=N`.

@@ -589,6 +589,47 @@ subtest 'storage: signed, expiring links to local files' => sub {
     Lyn::Storage->reset;
 };
 
+subtest 'query builder: joins, or_where, null checks, group by, pluck, aggregates, upsert' => sub {
+    require Lyn::Db;
+    my @drivers = ([ 'sqlite3 CLI', sub { Lyn::Db->connect(tempdir(CLEANUP => 1) . '/q.db') } ]);
+    push @drivers, [ 'DBD::SQLite', sub { Lyn::Db->connect('sqlite', dbh => DBI->connect('dbi:SQLite:dbname=:memory:', '', '', { RaiseError => 1, AutoCommit => 1 })) } ]
+        if eval { require DBI; require DBD::SQLite; 1 };
+    for my $d (@drivers) {
+        my ($label, $connect) = @$d;
+        Lyn::Db->reset;
+        my $db = $connect->();
+        $db->execute('CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT UNIQUE)');
+        $db->execute('CREATE TABLE notes (id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT, words INTEGER, done_at TEXT)');
+        Lyn::Db->table('users')->insert({ id => $_->[0], name => $_->[1], email => $_->[2] }) for [1, 'Ada', 'ada@x.io'], [2, 'Bob', 'bob@x.io'];
+        Lyn::Db->table('notes')->insert($_) for
+            { user_id => 1, title => 'a', words => 10, done_at => '2026-01-01' },
+            { user_id => 1, title => 'b', words => 20 },
+            { user_id => 2, title => 'c', words => 5 };
+        my $rows = Lyn::Db->table('notes')->select('notes.title', 'users.name AS author')
+            ->join('users', 'notes.user_id', '=', 'users.id')->where('users.name', 'Ada')->order_by('notes.title')->get;
+        is_deeply([ map { "$_->{title}:$_->{author}" } @$rows ], [ 'a:Ada', 'b:Ada' ], "$label: join, qualified columns, alias");
+        is(Lyn::Db->table('notes')->left_join('users', 'notes.user_id', '=', 'users.id')->where('users.name', 'Bob')->count, 1, "$label: left_join, count");
+        is_deeply(Lyn::Db->table('notes')->where('title', 'a')->or_where('title', 'c')->order_by('id')->pluck('title'), [ 'a', 'c' ], "$label: or_where, pluck");
+        is_deeply(Lyn::Db->table('notes')->where_null('done_at')->pluck('title', 'id'), { 2 => 'b', 3 => 'c' }, "$label: where_null, pluck by key");
+        is(Lyn::Db->table('notes')->where_not_null('done_at')->count, 1, "$label: where_not_null");
+        my $per = Lyn::Db->table('notes')->select('user_id', 'COUNT(*) AS n', 'SUM(words) AS total')->group_by('user_id')
+            ->having('COUNT(*)', '>', 1)->get;
+        is_deeply([ map { "$_->{user_id}:$_->{n}:$_->{total}" } @$per ], [ '1:2:30' ], "$label: group_by, having, aggregates in select");
+        is(Lyn::Db->table('notes')->select('user_id')->group_by('user_id')->count, 2, "$label: count of groups");
+        is(Lyn::Db->table('notes')->sum('words'), 35, "$label: sum");
+        is(Lyn::Db->table('notes')->where('user_id', 1)->max('words'), 20, "$label: max");
+        is(Lyn::Db->table('notes')->avg('words') + 0, 35 / 3, "$label: avg");
+        Lyn::Db->table('users')->upsert([ { email => 'ada@x.io', name => 'Ada L.' }, { email => 'cy@x.io', name => 'Cy' } ], unique_by => ['email']);
+        is_deeply(Lyn::Db->table('users')->order_by('email')->pluck('name'), [ 'Ada L.', 'Bob', 'Cy' ], "$label: upsert updates and inserts");
+        Lyn::Db->table('notes')->where('id', 1)->or_where('id', 3)->update({ words => 0 });
+        is(Lyn::Db->table('notes')->sum('words'), 20, "$label: update with or_where");
+    }
+    my $my = Lyn::Db::Connection->new(driver => 'dbi', native => AlignFakeDbh->new('mysql'));
+    $my->table('users')->upsert({ email => 'a', name => 'b' }, unique_by => ['email']);
+    like($my->{native}{log}[-1], qr/ON DUPLICATE KEY UPDATE `name` = VALUES\(`name`\)/, 'MySQL upsert');
+    Lyn::Db->reset;
+};
+
 # A loopback SMTP server on $port that offers STARTTLS (with $cert/$key) and AUTH PLAIN LOGIN, for $n sessions.
 # Writes each session's commands and message to $log.
 sub smtp_server ($port, $n, $log, $cert, $key) {

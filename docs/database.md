@@ -68,6 +68,22 @@ my $task   = Lyn::Db->table('tasks')->where('id', $id)->first;
 my $done_n = Lyn::Db->table('tasks')->where('col', 'done')->count;
 my $open   = Lyn::Db->table('tasks')->where('col', '!=', 'done')->exists_any;
 
+# Joins, OR, NULL checks, grouping, aggregates
+my $rows = Lyn::Db->table('notes')
+    ->select('notes.title', 'users.name AS author')
+    ->join('users', 'notes.user_id', '=', 'users.id')          # or left_join(...)
+    ->where('notes.done', 0)->or_where('notes.pinned', 1)
+    ->where_null('notes.deleted_at')                          # where_not_null(...)
+    ->get;
+my $per_user = Lyn::Db->table('notes')->select('user_id', 'COUNT(*) AS n', 'SUM(words) AS words')
+    ->group_by('user_id')->having('COUNT(*)', '>', 5)->get;
+my $titles   = Lyn::Db->table('notes')->pluck('title');             # [ ... ]
+my $by_id    = Lyn::Db->table('notes')->pluck('title', 'id');       # { id => title }
+my $words    = Lyn::Db->table('notes')->sum('words');               # avg, min, max
+
+# Insert or update by unique columns (ON CONFLICT; ON DUPLICATE KEY on MySQL)
+Lyn::Db->table('users')->upsert([ { email => 'ada@x.io', name => 'Ada' } ], unique_by => ['email'], update => ['name']);
+
 # Update & Delete
 Lyn::Db->table('tasks')->where('id', $id)->update({ col => 'done' });
 Lyn::Db->table('tasks')->where('id', $id)->delete_rows;

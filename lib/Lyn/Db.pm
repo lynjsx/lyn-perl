@@ -357,10 +357,30 @@ sub _run_sqlite_cli ($self, $sql, $as_json) {
     return $stdout;
 }
 
+# DBI binds every value as text, and SQLite compares text with a number as greater (COUNT(*) > '1' is false):
+# numbers Perl holds as numbers are bound as numbers
+sub _bind ($self, $sth, $params) {
+    return $sth->execute(@$params) unless $sth->can('bind_param') && grep { _is_number($_) } @$params;
+    require DBI;
+    for my $i (0 .. $#$params) {
+        my $v = $params->[$i];
+        my $type = !_is_number($v) ? undef : "$v" =~ /\A-?\d{1,18}\z/ ? DBI::SQL_INTEGER() : DBI::SQL_DOUBLE();
+        defined($type) ? $sth->bind_param($i + 1, $v, $type) : $sth->bind_param($i + 1, $v);
+    }
+    return $sth->execute;
+}
+
+sub _is_number ($v) {
+    return 0 if !defined($v) || ref($v);
+    require B;
+    my $flags = B::svref_2object(\$v)->FLAGS;
+    return ($flags & (B::SVp_IOK() | B::SVp_NOK())) && !($flags & B::SVp_POK()) ? 1 : 0;
+}
+
 sub execute ($self, $sql, $params = []) {
     if ($self->{native}) {
         my $sth = $self->{native}->prepare($sql);
-        $sth->execute(@$params);
+        $self->_bind($sth, $params);
         return 1;
     }
     $self->_ensure_wal;
@@ -371,7 +391,7 @@ sub execute ($self, $sql, $params = []) {
 sub query ($self, $sql, $params = []) {
     if ($self->{native}) {
         my $sth = $self->{native}->prepare($sql);
-        $sth->execute(@$params);
+        $self->_bind($sth, $params);
         my @rows;
         while (my $r = $sth->fetchrow_hashref) { push @rows, $r; }
         return \@rows;
@@ -444,6 +464,10 @@ sub new ($class, $conn, $table) {
         orders => [],
         limit  => undef,
         offset => undef,
+        joins  => [],
+        groups => [],
+        havings => [],
+        having_params => [],
     }, $class;
 }
 
@@ -452,9 +476,61 @@ sub select ($self, @cols) {
     return $self;
 }
 
+# A column name, quoted: `title`, `notes.title`, `notes.*`
+sub _qi ($self, $name) {
+    return CORE::join('.', map { $_ eq '*' ? '*' : $self->{conn}->quote_ident($_) } split /\./, "$name", 2);
+}
+
+# `or_where(...)`: as where(), joined with OR (AND binds tighter, as in SQL: a AND b OR c)
+sub or_where ($self, @args) {
+    my $n = @{ $self->{wheres} };
+    $self->where(@args);
+    $self->{wheres}[$n] = "OR $self->{wheres}[$n]" if $n && $n < @{ $self->{wheres} };
+    return $self;
+}
+
+sub where_null ($self, $col)     { push @{ $self->{wheres} }, $self->_qi($col) . ' IS NULL';     return $self }
+sub where_not_null ($self, $col) { push @{ $self->{wheres} }, $self->_qi($col) . ' IS NOT NULL'; return $self }
+
+# CORE::join('users', 'notes.user_id', '=', 'users.id'), left_join(...): columns on both sides, never values
+sub join ($self, $table, $left, $op, $right, $type = 'INNER') {
+    $op = '=' unless $op =~ /\A(?:=|!=|<>|<|<=|>|>=)\z/;
+    push @{ $self->{joins} }, "$type JOIN " . $self->{conn}->quote_ident($table) . ' ON ' . $self->_qi($left) . " $op " . $self->_qi($right);
+    return $self;
+}
+sub left_join ($self, @args) { return $self->join(@args[0 .. 3], 'LEFT') }
+
+sub group_by ($self, @cols) { push @{ $self->{groups} }, map { $self->_qi($_) } @cols; return $self }
+
+# having('COUNT(*)', '>', 2), having('SUM(total)', '>=', 100), or having('alias', '>', 1)
+sub having ($self, $expr, $op, $val) {
+    $op = uc($op);
+    $op = '=' unless $ALLOWED_OPS{$op} && $op ne 'IN';
+    my $lhs = $expr =~ /\A\s*(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[\w.]+)\s*\)\s*\z/i ? uc($1) . '(' . ($2 eq '*' ? '*' : $self->_qi($2)) . ')'
+            : $self->_qi($expr);
+    push @{ $self->{havings} }, "$lhs $op ?";
+    push @{ $self->{having_params} }, $val;
+    return $self;
+}
+
+sub _where_sql ($self) {
+    my @w = @{ $self->{wheres} } or return '';
+    my $sql = ' WHERE ' . ($w[0] =~ s/\AOR //r);
+    $sql .= ($_ =~ /\AOR / ? " $_" : " AND $_") for @w[ 1 .. $#w ];
+    return $sql;
+}
+
+sub _from_sql ($self) {
+    return ' FROM ' . $self->{conn}->quote_ident($self->{table}) . CORE::join('', map { " $_" } @{ $self->{joins} }) . $self->_where_sql
+        . (@{ $self->{groups} } ? ' GROUP BY ' . CORE::join(', ', @{ $self->{groups} }) : '')
+        . (@{ $self->{havings} } ? ' HAVING ' . CORE::join(' AND ', @{ $self->{havings} }) : '');
+}
+
+sub _all_params ($self) { [ @{ $self->{params} }, @{ $self->{having_params} } ] }
+
 sub where ($self, $col, $op_or_val, @rest) {
     if (!@rest) {
-        push @{ $self->{wheres} }, $self->{conn}->quote_ident($col) . ' = ?';
+        push @{ $self->{wheres} }, $self->_qi($col) . ' = ?';
         push @{ $self->{params} }, $op_or_val;
     } else {
         my $op  = uc($op_or_val);
@@ -464,12 +540,12 @@ sub where ($self, $col, $op_or_val, @rest) {
             if (!@$val) {
                 push @{ $self->{wheres} }, '1 = 0';
             } else {
-                my $qs = join(', ', map { '?' } @$val);
-                push @{ $self->{wheres} }, $self->{conn}->quote_ident($col) . " IN ($qs)";
+                my $qs = CORE::join(', ', map { '?' } @$val);
+                push @{ $self->{wheres} }, $self->_qi($col) . " IN ($qs)";
                 push @{ $self->{params} }, @$val;
             }
         } else {
-            push @{ $self->{wheres} }, $self->{conn}->quote_ident($col) . " $op ?";
+            push @{ $self->{wheres} }, $self->_qi($col) . " $op ?";
             push @{ $self->{params} }, $val;
         }
     }
@@ -482,7 +558,7 @@ sub where_in ($self, $col, $vals) {
 
 sub order_by ($self, $col, $dir = 'ASC') {
     my $d = uc($dir) eq 'DESC' ? 'DESC' : 'ASC';
-    push @{ $self->{orders} }, $self->{conn}->quote_ident($col) . " $d";
+    push @{ $self->{orders} }, $self->_qi($col) . " $d";
     return $self;
 }
 
@@ -490,31 +566,83 @@ sub limit ($self, $n)  { $self->{limit}  = int($n); return $self; }
 sub offset ($self, $n) { $self->{offset} = int($n); return $self; }
 
 sub _select_sql ($self) {
-    my $cols = join(', ', map { $_ eq '*' ? '*' : $self->{conn}->quote_ident($_) } @{ $self->{cols} });
-    my $sql  = "SELECT $cols FROM " . $self->{conn}->quote_ident($self->{table});
-    $sql .= ' WHERE ' . join(' AND ', @{ $self->{wheres} }) if @{ $self->{wheres} };
-    $sql .= ' ORDER BY ' . join(', ', @{ $self->{orders} }) if @{ $self->{orders} };
+    my $cols = CORE::join(', ', map { $self->_col_sql($_) } @{ $self->{cols} });
+    my $sql  = "SELECT $cols" . $self->_from_sql;
+    $sql .= ' ORDER BY ' . CORE::join(', ', @{ $self->{orders} }) if @{ $self->{orders} };
     $sql .= ' LIMIT '  . $self->{limit}  if defined $self->{limit};
     $sql .= ' OFFSET ' . $self->{offset} if defined $self->{offset};
     return $sql;
 }
 
-sub get ($self)   { $self->{conn}->query($self->_select_sql, $self->{params}) }
+# A selected column: `title`, `notes.title`, `notes.*`, `title AS name`, `COUNT(*) AS n`, `SUM(total) AS total`
+sub _col_sql ($self, $c) {
+    my ($expr, $alias) = $c =~ /\A\s*(.+?)(?:\s+AS\s+(\w+))?\s*\z/si;
+    my $sql = $expr eq '*' ? '*'
+        : $expr =~ /\A(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[\w.]+)\s*\)\z/i ? uc($1) . '(' . ($2 eq '*' ? '*' : $self->_qi($2)) . ')'
+        : $self->_qi($expr);
+    return defined($alias) ? "$sql AS " . $self->{conn}->quote_ident($alias) : $sql;
+}
+
+sub get ($self)   { $self->{conn}->query($self->_select_sql, $self->_all_params) }
 sub first ($self) { $self->limit(1)->get->[0] }
 
 sub count ($self) {
-    my $sql = 'SELECT COUNT(*) AS cnt FROM ' . $self->{conn}->quote_ident($self->{table});
-    $sql .= ' WHERE ' . join(' AND ', @{ $self->{wheres} }) if @{ $self->{wheres} };
-    my $r = $self->{conn}->query_one($sql, $self->{params});
+    my $sql = @{ $self->{groups} } ? 'SELECT COUNT(*) AS cnt FROM (SELECT 1 AS x' . $self->_from_sql . ') lyn_groups'
+        : 'SELECT COUNT(*) AS cnt' . $self->_from_sql;
+    my $r = $self->{conn}->query_one($sql, $self->_all_params);
     return $r ? int($r->{cnt}) : 0;
+}
+
+# The values of one column (a list), or with $key_col a hash of key => value
+sub pluck ($self, $col, $key_col = undef) {
+    my $q = bless { %$self, cols => [ $col, defined($key_col) ? $key_col : () ] }, ref($self);
+    my ($name)  = $col =~ /([\w]+)\z/;
+    my $rows = $q->get;
+    return [ map { $_->{$name} } @$rows ] unless defined $key_col;
+    my ($kname) = $key_col =~ /([\w]+)\z/;
+    return { map { ($_->{$kname} // '') => $_->{$name} } @$rows };
+}
+
+sub _aggregate ($self, $fn, $col) {
+    my $q = bless { %$self, cols => ["$fn($col) AS lyn_agg"], orders => [], limit => undef, offset => undef }, ref($self);
+    my $r = $q->{conn}->query_one($q->_select_sql, $q->_all_params);
+    return $r ? $r->{lyn_agg} : undef;
+}
+sub sum ($self, $col) { $self->_aggregate('SUM', $col) // 0 }
+sub avg ($self, $col) { $self->_aggregate('AVG', $col) }
+sub min ($self, $col) { $self->_aggregate('MIN', $col) }
+sub max ($self, $col) { $self->_aggregate('MAX', $col) }
+
+# Inserts rows, or updates the ones whose `unique_by` columns are taken (update => the columns to change, by default
+# all the others). SQLite and Pg: ON CONFLICT; MySQL/MariaDB: ON DUPLICATE KEY.
+sub upsert ($self, $rows, %opts) {
+    $rows = [$rows] if ref($rows) eq 'HASH';
+    return 0 unless ref($rows) eq 'ARRAY' && @$rows;
+    my @keys = sort keys %{ $rows->[0] };
+    my @unique = @{ $opts{unique_by} // ['id'] };
+    my %is_unique = map { $_ => 1 } @unique;
+    my @update = @{ $opts{update} // [ grep { !$is_unique{$_} } @keys ] };
+    my $c = $self->{conn};
+    my $cols = CORE::join(', ', map { $c->quote_ident($_) } @keys);
+    my $one  = '(' . CORE::join(', ', map { '?' } @keys) . ')';
+    my $sql  = 'INSERT INTO ' . $c->quote_ident($self->{table}) . " ($cols) VALUES " . CORE::join(', ', ($one) x @$rows);
+    if ($c->dialect eq 'mysql') {
+        $sql .= ' ON DUPLICATE KEY UPDATE ' . (@update ? CORE::join(', ', map { $c->quote_ident($_) . ' = VALUES(' . $c->quote_ident($_) . ')' } @update)
+            : CORE::join(', ', map { $c->quote_ident($_) . ' = ' . $c->quote_ident($_) } @unique));
+    } else {
+        $sql .= ' ON CONFLICT (' . CORE::join(', ', map { $c->quote_ident($_) } @unique) . ') DO '
+            . (@update ? 'UPDATE SET ' . CORE::join(', ', map { $c->quote_ident($_) . ' = excluded.' . $c->quote_ident($_) } @update) : 'NOTHING');
+    }
+    $c->execute("$sql;", [ map { my $r = $_; map { $r->{$_} } @keys } @$rows ]);
+    return scalar @$rows;
 }
 
 sub exists_any ($self) { $self->count > 0 ? 1 : 0 }
 
 sub insert ($self, $attrs) {
     my @keys = sort keys %$attrs;
-    my $cols = join(', ', map { $self->{conn}->quote_ident($_) } @keys);
-    my $qs   = join(', ', map { '?' } @keys);
+    my $cols = CORE::join(', ', map { $self->{conn}->quote_ident($_) } @keys);
+    my $qs   = CORE::join(', ', map { '?' } @keys);
     my @vals = map { $attrs->{$_} } @keys;
     my $sql  = 'INSERT INTO ' . $self->{conn}->quote_ident($self->{table}) . " ($cols) VALUES ($qs);";
     if ($self->{conn}->driver eq 'sqlite_cli') {
@@ -530,22 +658,19 @@ sub insert ($self, $attrs) {
 
 sub update ($self, $attrs) {
     my @keys = sort keys %$attrs;
-    my $sets = join(', ', map { $self->{conn}->quote_ident($_) . ' = ?' } @keys);
+    my $sets = CORE::join(', ', map { $self->{conn}->quote_ident($_) . ' = ?' } @keys);
     my @vals = map { $attrs->{$_} } @keys;
-    my $sql  = 'UPDATE ' . $self->{conn}->quote_ident($self->{table}) . " SET $sets";
-    $sql .= ' WHERE ' . join(' AND ', @{ $self->{wheres} }) if @{ $self->{wheres} };
+    my $sql  = 'UPDATE ' . $self->{conn}->quote_ident($self->{table}) . " SET $sets" . $self->_where_sql;
     return $self->{conn}->execute($sql, [ @vals, @{ $self->{params} } ]);
 }
 
 sub delete_rows ($self) {
-    my $sql = 'DELETE FROM ' . $self->{conn}->quote_ident($self->{table});
-    $sql .= ' WHERE ' . join(' AND ', @{ $self->{wheres} }) if @{ $self->{wheres} };
+    my $sql = 'DELETE FROM ' . $self->{conn}->quote_ident($self->{table}) . $self->_where_sql;
     return $self->{conn}->execute($sql, $self->{params});
 }
 
 sub delete_count ($self) {
-    my $sql = 'DELETE FROM ' . $self->{conn}->quote_ident($self->{table});
-    $sql .= ' WHERE ' . join(' AND ', @{ $self->{wheres} }) if @{ $self->{wheres} };
+    my $sql = 'DELETE FROM ' . $self->{conn}->quote_ident($self->{table}) . $self->_where_sql;
     if ($self->{conn}->driver eq 'sqlite_cli') {
         my $row = $self->{conn}->query_one("$sql; SELECT changes() AS cnt;", $self->{params});
         return $row ? int($row->{cnt} // 0) : 0;

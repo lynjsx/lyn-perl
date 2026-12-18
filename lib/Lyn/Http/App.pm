@@ -44,6 +44,9 @@ my %MIME = (
     txt  => 'text/plain; charset=utf-8',
     xml  => 'application/xml; charset=utf-8',
     woff2 => 'font/woff2',
+    pdf  => 'application/pdf',
+    csv  => 'text/csv; charset=utf-8',
+    zip  => 'application/zip',
 );
 
 my %SECURITY_HEADERS = (
@@ -409,6 +412,11 @@ sub _dispatch ($self, $req) {
         return $self->_handle_rpc($req);
     }
 
+    # 5. Signed file links (LocalDisk->signed_url)
+    if (index($path, '/_lyn/files/') == 0 && ($method eq 'GET' || $method eq 'HEAD')) {
+        return $self->_serve_signed_file(substr($path, length('/_lyn/files/')));
+    }
+
     # 6. Realtime Live Hub (`GET /_lyn/live` — ETag 304 poll + SSE stream)
     if ($path eq $self->{config}->live_path) {
         return $self->_handle_live($req);
@@ -687,6 +695,29 @@ sub _handle_rpc ($self, $req) {
     });
 
     return Lyn::Http::Response->json({ ok => JSON::PP::true, result => $result });
+}
+
+sub _serve_signed_file ($self, $token) {
+    require Lyn::Storage;
+    my ($disk, $key, $name, $inline) = Lyn::Storage->from_signed($token);
+    my $bytes = $disk ? eval { $disk->get($key) } : undef;
+    return Lyn::Http::Response->text('Not found', status => 404) unless defined $bytes;
+    $name //= ($key =~ s{.*/}{}r);
+    $name =~ s/[^A-Za-z0-9._\- ]+/_/g;
+    my ($ext) = $name =~ /\.([A-Za-z0-9]+)\z/;
+    my $ct = $MIME{ lc($ext // '') } // 'application/octet-stream';
+    # (shown inline, HTML or SVG from a user would run as the app's own page: those are always downloaded)
+    $inline = 0 if $ct =~ m{\A(?:text/html|image/svg|application/xml)};
+    return Lyn::Http::Response->new(
+        status  => 200,
+        headers => {
+            'Content-Type'            => $ct,
+            'Content-Disposition'     => ($inline ? 'inline' : 'attachment') . qq{; filename="$name"},
+            'Cache-Control'           => 'private, max-age=60',
+            'Content-Security-Policy' => "default-src 'none'; sandbox",
+        },
+        body => $bytes,
+    );
 }
 
 sub _handle_live ($self, $req) {

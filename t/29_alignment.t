@@ -562,6 +562,33 @@ LYNP
     Lyn::Context->reset;
 };
 
+subtest 'storage: signed, expiring links to local files' => sub {
+    require Lyn::Storage;
+    my $root = tempdir(CLEANUP => 1);
+    my $disk = Lyn::Storage->register('private', Lyn::Storage::LocalDisk->new(root => $root));
+    $disk->put('invoices/7.pdf', '%PDF-1.4 seven');
+    $disk->put('x.html', '<script>alert(1)</script>');
+    my $app = app_of('ui/pages/index.lynp' => "sub Home() {\n    return (<p>x</p>);\n}\n");
+    my $url = $disk->signed_url('invoices/7.pdf', expires => 60, name => 'Invoice 7.pdf');
+    like($url, qr{\A/_lyn/files/[^/?]+\z}, 'a link');
+    my $res = get($app, $url);
+    is($res->status, 200, 'served');
+    is($res->body, '%PDF-1.4 seven', 'the file');
+    is($res->header('Content-Type'), 'application/pdf', 'its type');
+    is($res->header('Content-Disposition'), 'attachment; filename="Invoice 7.pdf"', 'downloaded, with its name');
+    is(get($app, $url . 'x')->status, 404, 'a changed link: 404');
+    (my $other = $url) =~ s/\.[^.]+\z/.0000/;
+    is(get($app, $other)->status, 404, 'a forged signature: 404');
+    is(get($app, $disk->signed_url('x.html', inline => 1))->header('Content-Disposition'), 'attachment; filename="x.html"', 'HTML is never inline');
+    is(get($app, $disk->signed_url('invoices/7.pdf', inline => 1))->header('Content-Disposition'), 'inline; filename="7.pdf"', 'inline => 1');
+    my $old = $disk->signed_url('invoices/7.pdf', expires => 1);
+    sleep 2;
+    is(get($app, $old)->status, 404, 'an expired link: 404');
+    ok(!eval { Lyn::Storage::LocalDisk->new(root => $root)->signed_url('a'); 1 }, 'an unregistered disk has no links');
+    ok(!eval { $disk->signed_url('../etc/passwd'); 1 }, 'no path outside the disk');
+    Lyn::Storage->reset;
+};
+
 # A loopback SMTP server on $port that offers STARTTLS (with $cert/$key) and AUTH PLAIN LOGIN, for $n sessions.
 # Writes each session's commands and message to $log.
 sub smtp_server ($port, $n, $log, $cert, $key) {

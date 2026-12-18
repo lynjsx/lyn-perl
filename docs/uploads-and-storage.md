@@ -65,6 +65,16 @@ $disk->list('reports');                # ['reports/q1.csv']
 $disk->delete_key('reports/q1.csv');
 ```
 
+### Signed, expiring links
+
+```perl
+Lyn::Storage->register('private', Lyn::Storage::LocalDisk->new(root => 'storage/private'));
+my $url = Lyn::Storage->disk('private')->signed_url('invoices/7.pdf', expires => 600, name => 'Invoice 7.pdf');
+# /_lyn/files/eyJ...  (inline => 1 to show it in the browser)
+```
+
+The app serves the link until it expires, as a download; a changed or expired link is a 404. HTML, SVG and XML are always downloaded.
+
 ## Zero-Dep AWS S3 / Cloudflare R2 / MinIO (`S3Disk`)
 
 Signed with Perl core **AWS Signature V4** (`Digest::SHA` + `HTTP::Tiny` — zero CPAN AWS SDK!):

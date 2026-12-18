@@ -4,12 +4,23 @@ use strict;
 use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
+use Scalar::Util ();
 
 our %DISKS;
 
 sub register ($class, $name, $disk) {
     $DISKS{$name} = $disk;
+    $disk->{name} //= $name if ref($disk) eq 'HASH' || Scalar::Util::reftype($disk) eq 'HASH';
     return $disk;
+}
+
+# A file of a signed link (/_lyn/files/<token>): (disk, key, download name, inline), or an empty list when the token
+# is forged, expired or names no registered disk
+sub from_signed ($class, $token) {
+    require Lyn::Auth;
+    my $v = Lyn::Auth->verify_value('lyn.file', $token);
+    return () unless ref($v) eq 'HASH' && defined($v->{d}) && defined($v->{k}) && $DISKS{ $v->{d} };
+    return ($DISKS{ $v->{d} }, $v->{k}, $v->{n}, $v->{i} ? 1 : 0);
 }
 
 sub disk ($class, $name = 'local') {
@@ -111,6 +122,20 @@ sub url ($self, $key) {
     my $k = "$key";
     $k =~ s{\A/+}{};
     return "$self->{public_prefix}/$k";
+}
+
+# A link to the file that works for `expires` seconds (default 1 hour), signed with LYN_APP_SECRET and served by the
+# app at /_lyn/files/... Downloaded as an attachment (`name => 'report.pdf'` names it), or shown with inline => 1.
+# The disk must be registered (Lyn::Storage->register): the link names it.
+sub signed_url ($self, $key, %opts) {
+    my $disk = $self->{name} // die "LocalDisk->signed_url: register the disk first (Lyn::Storage->register('local', \$disk))\n";
+    $self->_safe_path($key);
+    require Lyn::Auth;
+    my $ttl = int($opts{expires} // 3600);
+    $ttl = 1 if $ttl < 1;
+    my $token = Lyn::Auth->sign_value('lyn.file', { d => $disk, k => "$key", ($opts{name} ? (n => "$opts{name}") : ()),
+        ($opts{inline} ? (i => 1) : ()) }, ttl => $ttl);
+    return '/_lyn/files/' . $token;
 }
 
 # Pure-Perl AWS Signature V4 S3 / Cloudflare R2 / MinIO client (zero CPAN deps!)

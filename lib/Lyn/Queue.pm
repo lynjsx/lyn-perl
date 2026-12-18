@@ -198,7 +198,7 @@ sub work_next ($self, %opts) {
     return undef unless $rec;
     $self->_publish($rec);
 
-    my $spec = $self->{handlers}{ $rec->{name} };
+    my $spec = $self->{handlers}{ $rec->{name} } // _builtin($rec->{name});
     return $self->_fail($rec, "No job handler defined for '$rec->{name}'") unless $spec;
 
     my $ctx = Lyn::Queue::JobContext->new($self, $rec);
@@ -253,6 +253,13 @@ sub _reserve ($self, $now) {
         return $rec;
     }
     return undef;
+}
+
+# Lyn's own jobs: `lyn.mail` sends what Lyn::Mail->deliver(queue => 1) dispatched
+sub _builtin ($name) {
+    return undef unless $name eq 'lyn.mail';
+    require Lyn::Mail;
+    return { handler => sub ($msg, $job) { Lyn::Mail->deliver_queued($msg) }, max_attempts => 3 };
 }
 
 sub _lease_of ($self, $rec) {

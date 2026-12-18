@@ -423,4 +423,89 @@ subtest 'schedule: without_overlapping, schedule:list' => sub {
     Lyn::Schedule->reset;
 };
 
+# A loopback SMTP server on $port that offers STARTTLS (with $cert/$key) and AUTH PLAIN LOGIN, for $n sessions.
+# Writes each session's commands and message to $log.
+sub smtp_server ($port, $n, $log, $cert, $key) {
+    require IO::Socket::INET;
+    my $srv = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $port, Proto => 'tcp', Listen => 4, ReuseAddr => 1)
+        or return;
+    my $pid = fork() // die "fork: $!";
+    if ($pid) { close $srv; return $pid; }
+    open(my $out, '>>', $log) or exit 1;
+    $out->autoflush(1);
+    for (1 .. $n) {
+        my $c = $srv->accept or last;
+        my $tls = 0;
+        print $c "220 mock ESMTP\r\n";
+        while (my $line = <$c>) {
+            print $out "C: $line";
+            if ($line =~ /\AEHLO/) {
+                print $c "250-mock\r\n" . ($tls ? '' : "250-STARTTLS\r\n") . "250 AUTH PLAIN LOGIN\r\n";
+                print $out "TLS: $tls\n";
+            } elsif ($line =~ /\ASTARTTLS/) {
+                print $c "220 go\r\n";
+                require IO::Socket::SSL;
+                IO::Socket::SSL->start_SSL($c, SSL_server => 1, SSL_cert_file => $cert, SSL_key_file => $key) or last;
+                $tls = 1;
+            } elsif ($line =~ /\AAUTH PLAIN (\S+)/) {
+                require MIME::Base64;
+                print $out 'AUTH: ' . (MIME::Base64::decode_base64($1) =~ s/\0/|/gr) . "\n";
+                print $c "235 ok\r\n";
+            } elsif ($line =~ /\ADATA/) {
+                print $c "354 go\r\n";
+                while (my $dl = <$c>) { last if $dl eq ".\r\n"; print $out "D: $dl"; }
+                print $c "250 queued\r\n";
+            } elsif ($line =~ /\AQUIT/) {
+                print $c "221 bye\r\n";
+                last;
+            } else {
+                print $c "250 ok\r\n";
+            }
+        }
+        close $c;
+    }
+    exit 0;
+}
+
+subtest 'mail: STARTTLS, AUTH, text and HTML, attachments, queue => 1' => sub {
+    require Lyn::Mail;
+    my $dir = tempdir(CLEANUP => 1);
+    my ($cert, $key) = ("$dir/cert.pem", "$dir/key.pem");
+    system('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', $key, '-out', $cert, '-days', '1',
+        '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1') == 0 or plan skip_all => 'no openssl';
+    eval { require IO::Socket::SSL; 1 } or plan skip_all => 'IO::Socket::SSL is not installed';
+    my $log = "$dir/smtp.log";
+    my $pid = smtp_server(4741, 2, $log, $cert, $key) or plan skip_all => 'port 4741 is taken';
+    my $smtp = Lyn::Mail::SmtpDriver->new(host => '127.0.0.1', port => 4741, encryption => 'starttls', ca_file => $cert,
+        username => 'ada', password => 's3cret');
+    Lyn::Mail->use_driver($smtp);
+    ok(eval { Lyn::Mail->deliver(to => 'b@example.com', from => 'a@example.com', subject => 'Hi', text => 'Plain body',
+        html => '<p>HTML body</p>', headers => { 'Reply-To' => 'help@example.com', Bcc => 'x@y.z' },
+        attachments => [ { filename => "r\"e\nport.csv", content => "a,b\n1,2\n", type => 'text/csv' } ]); 1 }, 'delivered') or diag $@;
+
+    # queued: the message is a job; a worker sends it
+    require Lyn::Queue;
+    Lyn::Queue->reset;
+    my $msg = Lyn::Mail->deliver(to => 'c@example.com', from => 'a@example.com', subject => 'Later', text => 'Queued body', queue => 1);
+    ok($msg->{job_id}, 'queue => 1 dispatches a job');
+    is(Lyn::Queue->work_next->{status}, 'completed', 'the worker sends it');
+    waitpid($pid, 0);
+    my $got = do { open my $fh, '<', $log or die; local $/; <$fh> };
+    like($got, qr/C: STARTTLS\r\n.*TLS: 1/s, 'STARTTLS, then EHLO again on the encrypted connection');
+    like($got, qr/AUTH: \|ada\|s3cret/, 'AUTH PLAIN, after it');
+    unlike($got, qr/TLS: 0\n(?:(?!TLS: 1).)*AUTH:/s, 'never AUTH in clear');
+    like($got, qr{D: Content-Type: multipart/mixed; boundary="([^"]+)".*D: Content-Type: multipart/alternative.*D: Content-Type: text/plain; charset=utf-8\r\n.*Plain body.*D: Content-Type: text/html; charset=utf-8\r\n.*HTML body}s, 'multipart: text and HTML');
+    like($got, qr{D: Content-Type: text/csv; name="r_e_port.csv"\r\nD: Content-Transfer-Encoding: base64\r\nD: Content-Disposition: attachment; filename="r_e_port.csv"\r\nD: \r\nD: YSxiCjEsMgo=}, 'an attachment, its name made safe');
+    like($got, qr/D: Reply-To: help\@example.com/, 'extra headers');
+    unlike($got, qr/D: Bcc:/, 'but not Bcc');
+    like($got, qr/D: Subject: Later.*Queued body/s, 'the queued message');
+
+    my $remote = Lyn::Mail::SmtpDriver->new(host => '10.0.0.9', port => 25, username => 'u', password => 'p');
+    like(eval { $remote->_auth(undef, { AUTH => 'PLAIN' }); 1 } ? '' : $@, qr/AUTH needs encryption/, 'no password in clear to another host');
+    is(Lyn::Mail::SmtpDriver->new(port => 587)->{encryption}, 'starttls', 'port 587: STARTTLS');
+    is(Lyn::Mail::SmtpDriver->new(port => 465)->{encryption}, 'tls', 'port 465: TLS');
+    Lyn::Mail->reset;
+    Lyn::Queue->reset;
+};
+
 done_testing;

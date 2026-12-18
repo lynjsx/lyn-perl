@@ -13,13 +13,20 @@ Lyn::Mail->use_driver(Lyn::Mail::LogDriver->new);
 # Testing (captures sent messages in memory)
 Lyn::Mail->use_driver(Lyn::Mail::ArrayDriver->new);
 
-# Production / Mailpit / Mailhog (pure-Perl IO::Socket::INET SMTP)
+# Mailpit / Mailhog on this machine (plain SMTP)
+Lyn::Mail->use_driver(Lyn::Mail::SmtpDriver->new(host => '127.0.0.1', port => 1025, domain => 'myapp.com'));
+
+# A provider: STARTTLS on 587 (or encryption => 'tls' on 465), then AUTH PLAIN or LOGIN
 Lyn::Mail->use_driver(Lyn::Mail::SmtpDriver->new(
-    host   => Lyn::Env->get('SMTP_HOST', '127.0.0.1'),
-    port   => Lyn::Env->int('SMTP_PORT', 1025),
-    domain => 'myapp.com',
+    host     => 'smtp.postmarkapp.com',
+    port     => 587,
+    username => Lyn::Env->require_key('SMTP_USER'),
+    password => Lyn::Env->require_key('SMTP_PASS'),
+    domain   => 'myapp.com',
 ));
 ```
+
+TLS uses IO::Socket::SSL (a CPAN module; macOS and most Linux distributions ship it): without it, `starttls` and `tls` die with a clear message. AUTH over a plain connection is refused, except to this machine. There is no HTTP API driver.
 
 ## Send Plain or HTML Email
 
@@ -28,6 +35,19 @@ Lyn::Mail->deliver(
     to      => 'ada@example.com',
     subject => 'Welcome to Lyn Perl!',
     html    => '<h1>Welcome, Ada!</h1><p>Your account is ready.</p>',
+);
+```
+
+```perl
+Lyn::Mail->deliver(
+    to          => 'ada@example.com',
+    subject     => 'Your report',
+    text        => "Hi Ada,\nyour report is attached.",
+    html        => '<p>Hi Ada,</p><p>your report is attached.</p>',   # both: multipart/alternative
+    headers     => { 'Reply-To' => 'help@myapp.com' },
+    attachments => [ { path => 'storage/report.pdf', type => 'application/pdf' },
+                     { filename => 'rows.csv', content => $csv, type => 'text/csv' } ],
+    queue       => 1,          # a `lyn.mail` job: `lynp queue:work` sends it, with retries
 );
 ```
 

@@ -1,0 +1,28 @@
+package Coop::Ui::Components;
+
+sub check_co_maker($amount) {
+    return $amount >= 5000 ? "This loan needs a co-maker" : "No co-maker needed";
+}
+
+# Asks the server with check_co_maker() and shows the answer: the if follows the state in the browser.
+sub CoMakerCheck() {
+    my $amount = state(1000);
+    my $answer = state('');
+
+    if ($answer ne '') {
+        return (
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>{$answer}</strong>
+                {" "}<button type="button" class="btn btn-sm" onClick={sub { $answer = ''; }}>Change</button>
+            </div>
+        );
+    }
+    return (
+        <div class="card" style="display:block;margin-top:16px;padding:16px">
+            <strong>Co-maker check:</strong> {$amount} to borrow
+            {" "}<button type="button" class="btn btn-sm" disabled={$amount <= 1000} onClick={sub { $amount = $amount - 1000; }}>Less</button>
+            {" "}<button type="button" class="btn btn-sm" onClick={sub { $amount = $amount + 1000; }}>More</button>
+            {" "}<button type="button" class="btn btn-sm btn-primary" onClick={sub { $answer = check_co_maker($amount); }}>Ask the co-op</button>
+        </div>
+    );
+}

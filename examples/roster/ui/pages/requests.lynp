@@ -1,3 +1,5 @@
+package Roster::Ui::Pages;
+
 sub roster_decide_request($req_id, $decision) {
     return Roster::Store->decide_request($req_id, $decision);
 }

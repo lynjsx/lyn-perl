@@ -1,3 +1,5 @@
+package Site::Ui::Pages::Products;
+
 sub ProductsIndex() {
     my $all   = state(Site::Catalog->all);
     my $q     = state(Page->query('q') // '');
@@ -112,6 +114,7 @@ sub ProductsIndex() {
                     } @{$items}}
                 </div>
             )}
+            <DeliveryQuote />
         </section>
     );
 }

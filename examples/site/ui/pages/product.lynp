@@ -1,3 +1,5 @@
+package Site::Ui::Pages;
+
 sub ProductQueryBridge() {
     my $sku = Page->query('sku') // 'sencha-shizuoka';
     return <ProductDetail sku={$sku} />;

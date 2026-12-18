@@ -1,3 +1,5 @@
+package Taskboard::Ui::Pages;
+
 sub About() {
     Page->title('About TaskBoard — Zero-JS Static Page');
     return (

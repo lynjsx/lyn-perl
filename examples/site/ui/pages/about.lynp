@@ -1,3 +1,5 @@
+package Site::Ui::Pages;
+
 sub About() {
     Page->title('About — Tea & Craft (Static 0 B JS Page)');
     Page->head('<meta name="description" content="Single-origin loose leaf tea and small-batch ceramics crafted for daily rituals." />');

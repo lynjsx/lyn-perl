@@ -1,3 +1,5 @@
+package Roster::Ui::Pages;
+
 sub roster_claim_shift($shift_id, $staff_id = 0) {
     return Roster::Store->claim_shift($shift_id, $staff_id);
 }

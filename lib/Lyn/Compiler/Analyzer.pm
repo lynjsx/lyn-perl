@@ -48,6 +48,7 @@ sub analyze ($self) {
 
     my $pos = 0;
     my $len = length($src);
+    my $namespace;
 
     # An annotation that can't be read, or that no sub follows, is an error: dropping `auth('admin')` would publish
     # what it protects without a word.
@@ -99,6 +100,21 @@ sub analyze ($self) {
         # POD: not part of the next statement, which may be an annotation
         if ($rest =~ /\A=[A-Za-z]/ && ($pos == 0 || substr($src, $pos - 1, 1) eq "\n")) {
             $pos = $rest =~ /^=cut\b[^\n]*(?:\n|\z)/m ? $pos + $+[0] : $len;
+            next;
+        }
+
+        # The file's namespace, `package Shop::Ui::Pages;`. Subs are still found by name: a `package` in the generated
+        # code would move them out of the package that Lyn looks in.
+        if ($rest =~ /\Apackage\b(?!\s*(?:=>|=))/) {
+            $fail->("A file has one package line: this one is in $namespace already") if defined $namespace;
+            $fail->('package goes first in a .lynp file, above everything but comments')
+                if @components || @functions || @top_level || defined $pending_route || defined $pending_auth || defined $pending_rate
+                || defined $pending_admin || @pending_perms || %pending_more;
+            $rest =~ /\Apackage\s+([A-Za-z_]\w*(?:::\w+)*)\s*;/ or $fail->('Write the namespace as package Shop::Ui::Pages;');
+            $namespace = $1;
+            $pos += $+[0];
+            $fail->('Lyn:: is for the framework: give the package your own name') if $namespace =~ /\ALyn(?:::|\z)/;
+            $pending_doc = undef;
             next;
         }
 

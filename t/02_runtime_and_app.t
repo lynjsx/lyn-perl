@@ -59,9 +59,9 @@ ok(!(grep { $_->{id} eq $new_task->{id} } @$after_del), 'delete_task RPC removed
 # 5. Live Hub: signed SSR grants, ETag 304 + SSE stream
 $t->get('/_lyn/live?channels=tasks&cursor=0')->assert_status(403);
 $t->get('/')->assert_ok;
-my ($state_json) = $t->body =~ m{<script type="application/json" data-pe-state="[^"]+">(.*?)</script>}s;
+my @states = $t->body =~ m{<script type="application/json" data-pe-state="[^"]+">(.*?)</script>}sg;
 my $grant;
-for my $spec (values %{ decode_json($state_json)->{live} // {} }) {
+for my $spec (map { values %{ decode_json($_)->{live} // {} } } @states) {
     $grant = $spec->{grant} if grep { $_ eq 'tasks' } @{ $spec->{channels} // [] };
 }
 ok($grant, 'SSR embeds a signed live grant for the tasks channel');

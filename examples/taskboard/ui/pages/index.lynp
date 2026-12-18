@@ -1,3 +1,5 @@
+package Taskboard::Ui::Pages;
+
 sub list_tasks() {
     return TaskBoard::Store->list;
 }
@@ -177,6 +179,7 @@ sub TaskBoard() {
                     </div>
                 </div>
             ) : ''}
+            <SizeCheck />
         </section>
     );
 }

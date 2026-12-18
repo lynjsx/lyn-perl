@@ -1,3 +1,5 @@
+package Coop::Ui::Pages;
+
 sub NotFound($path = '') {
     Page->title('Not Found — BayaniCoop');
     return (

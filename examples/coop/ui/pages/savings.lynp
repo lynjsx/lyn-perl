@@ -1,3 +1,5 @@
+package Coop::Ui::Pages;
+
 sub coop_post_savings($account_type, $txn_type, $amount, $note = '') {
     return Coop::Store->post_savings_txn($account_type, $txn_type, $amount, $note);
 }

@@ -1,3 +1,5 @@
+package Coop::Ui::Pages;
+
 sub Layout($children = '') {
     Page->head('<link rel="stylesheet" href="/style.css" />');
 

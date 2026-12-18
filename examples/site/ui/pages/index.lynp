@@ -1,3 +1,5 @@
+package Site::Ui::Pages;
+
 sub Home() {
     Page->title('Tea & Craft — Single-Origin Tea & Kiln Ceramics');
 

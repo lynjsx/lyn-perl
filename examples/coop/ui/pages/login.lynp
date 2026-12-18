@@ -1,3 +1,5 @@
+package Coop::Ui::Pages;
+
 sub coop_switch_persona($member_id) {
     return Coop::Store->switch_member($member_id);
 }

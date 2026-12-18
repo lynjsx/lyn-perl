@@ -1,3 +1,5 @@
+package Taskboard::Ui::Pages;
+
 sub Layout($children = '') {
     return (
         <html lang="en">

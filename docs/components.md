@@ -324,3 +324,28 @@ See [Admin Console (/_lyn/admin) & Granular RBAC](admin.md) for Roles, User Grou
 ## Pre-Built Components
 
 Need a data table, pagination, a virtualized list or a CRUD panel? `lynp ui:add DataTable` copies a ready-made component into `ui/components/`. See [Shareable UI Kit](ui-kit.md).
+
+## A namespace for each file
+
+Optional: `package`, above everything but comments. One per file.
+
+```perl
+# ui/components/card.lynp
+package Shop::Ui::Components;
+
+sub Card($title) {
+    return (<b class="card">{$title}</b>);
+}
+```
+
+```perl
+# ui/pages/index.lynp
+package Shop::Ui::Pages;
+
+sub Index() {
+    return (<main><Card title="Tea" /></main>);
+}
+```
+
+Components and server functions are still found by name in the whole project, with nothing to import, so two files can't
+both have a `Card`. Other Perl code can't call `Shop::Ui::Components::Card`: put shared Perl in a module under `lib/`.

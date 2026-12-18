@@ -1,0 +1,28 @@
+package Taskboard::Ui::Components;
+
+sub check_task_size($points) {
+    return $points >= 8 ? "Split this task" : "Fits in one sprint";
+}
+
+# Asks the server with check_task_size() and shows the answer: the if follows the state in the browser.
+sub SizeCheck() {
+    my $points = state(1);
+    my $answer = state('');
+
+    if ($answer ne '') {
+        return (
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>{$answer}</strong>
+                {" "}<button type="button" class="btn btn-sm" onClick={sub { $answer = ''; }}>Change</button>
+            </div>
+        );
+    }
+    return (
+        <div class="card" style="display:block;margin-top:16px;padding:16px">
+            <strong>Task size:</strong> {$points} points
+            {" "}<button type="button" class="btn btn-sm" disabled={$points <= 1} onClick={sub { $points = $points - 1; }}>Less</button>
+            {" "}<button type="button" class="btn btn-sm" onClick={sub { $points = $points + 1; }}>More</button>
+            {" "}<button type="button" class="btn btn-sm btn-primary" onClick={sub { $answer = check_task_size($points); }}>Check the size</button>
+        </div>
+    );
+}

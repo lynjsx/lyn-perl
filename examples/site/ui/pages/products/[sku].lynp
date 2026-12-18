@@ -1,3 +1,5 @@
+package Site::Ui::Pages::Products;
+
 sub ProductDetail($sku = '') {
     my $found = Site::Catalog->find($sku);
     if (!defined($found)) {

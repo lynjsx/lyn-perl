@@ -1,3 +1,5 @@
+package Site::Ui::Pages;
+
 sub site_checkout($items) {
     return Site::Catalog->checkout($items);
 }

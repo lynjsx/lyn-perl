@@ -715,4 +715,185 @@ subtest 'mail: STARTTLS, AUTH, text and HTML, attachments, queue => 1' => sub {
     Lyn::Queue->reset;
 };
 
+# A DBI handle to a new SQLite database, or undef without DBD::SQLite
+sub sqlite_dbh () {
+    return eval { require DBI; require DBD::SQLite; DBI->connect('dbi:SQLite:dbname=:memory:', '', '', { RaiseError => 1, PrintError => 0 }) };
+}
+
+my $CREATE_NOTES = <<'PL';
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+return {
+    up => sub ($schema, $db) {
+        $schema->create('users', sub ($t) { $t->id; $t->string('name'); $t->string('password')->nullable; });
+        $schema->create('notes', sub ($t) {
+            $t->id;
+            $t->foreign_id('user_id')->constrained->cascade_on_delete;
+            $t->string('title', 140)->default("it's");
+            $t->string('code')->unique->nullable;
+            $t->boolean('done')->default(0);
+            $t->timestamps;
+            $t->index('user_id', 'done');
+        });
+    },
+    down => sub ($schema, $db) { $schema->drop('notes'); $schema->drop('users') },
+};
+PL
+my $ADD_TAGS = q{return { up => "CREATE TABLE tags (name TEXT); -- a; b\nINSERT INTO users (name) VALUES ('x;y');", down => 'DROP TABLE tags;' };};
+
+subtest 'migrations: files, schema builder, batches, rollback' => sub {
+    require Lyn::Db;
+    for my $driver ('sqlite3 CLI', 'DBI') {
+        my $dir = app_dir({ 'm/001_create_notes.pl' => $CREATE_NOTES });
+        my $dbh = $driver eq 'DBI' ? sqlite_dbh() : undef;
+        if ($driver eq 'DBI' && !$dbh) { note 'no DBD::SQLite'; next }
+        my $db = Lyn::Db->connect($dbh ? ':dbi:' : "$dir/app.db", $dbh ? (dbh => $dbh) : ());
+        # a table of an older Lyn: no batch column
+        $db->execute('CREATE TABLE _lyn_migrations (name VARCHAR(255) PRIMARY KEY, applied_at VARCHAR(32) NOT NULL);');
+        $db->execute("INSERT INTO _lyn_migrations (name, applied_at) VALUES ('000_old', '2026-01-01');");
+        my $m = Lyn::Db::Migrator->new;
+        is_deeply($m->migrate("$dir/m"), ['001_create_notes'], "$driver: runs the file");
+        is_deeply($m->migrate("$dir/m"), [], "$driver: once");
+        is_deeply($db->columns('notes'), [qw(id user_id title code done created_at updated_at)], "$driver: the columns");
+        my $uid = Lyn::Db->table('users')->insert({ name => 'Ada' });
+        Lyn::Db->table('notes')->insert({ user_id => $uid, code => 'a' });
+        is(Lyn::Db->table('notes')->first->{title}, "it's", "$driver: a default, quoted");
+        ok(!eval { Lyn::Db->table('notes')->insert({ user_id => $uid, code => 'a' }); 1 }, "$driver: unique");
+
+        open my $fh, '>', "$dir/m/002_add_tags.pl" or die $!;
+        print $fh $ADD_TAGS;
+        close $fh;
+        is_deeply([ map { "$_->{name} " . ($_->{batch} // '-') } @{ $m->status("$dir/m") } ],
+            [ '001_create_notes 2', '002_add_tags -', '000_old 1' ], "$driver: status");
+        is_deeply($m->migrate("$dir/m"), ['002_add_tags'], "$driver: the new one");
+        is(Lyn::Db->table('users')->where('name', 'x;y')->count, 1, "$driver: every statement of an SQL step, strings and comments kept whole");
+        is_deeply($m->rollback("$dir/m"), ['002_add_tags'], "$driver: rollback undoes the last batch");
+        ok(!$db->has_table('tags'), "$driver: its table is gone");
+        is_deeply($m->rollback("$dir/m"), ['001_create_notes'], "$driver: then the one before");
+        ok(!$db->has_table('notes'), "$driver: the table is gone");
+        like(eval { $m->rollback("$dir/m"); 1 } ? '' : $@, qr/Cannot roll back 000_old: its file is gone/, "$driver: no file, no rollback");
+
+        Lyn::Db::Schema->new->create('t', sub ($t) { $t->id });
+        Lyn::Db::Schema->new->table('t', sub ($t) { $t->string('slug')->unique->nullable; $t->foreign_id('user_id')->nullable; });
+        is_deeply($db->columns('t'), [qw(id slug user_id)], "$driver: adds columns, a unique one too");
+
+        if ($dbh) {
+            my $bad = sub ($s, $c) { $s->create('half', sub ($t) { $t->id }); die "no\n" };
+            like(eval { $m->run([ [ 'bad', $bad ] ]); 1 } ? '' : $@, qr/Migration bad failed: no/, 'DBI: a failed step');
+            ok(!$db->has_table('half'), 'DBI: is undone whole');
+        }
+        open $fh, '>', "$dir/m/003_wrong.pl" or die $!;
+        print $fh "'CREATE TABLE x (id)';";
+        close $fh;
+        like(eval { $m->migrate("$dir/m"); 1 } ? '' : $@, qr/Migration 003_wrong.pl must end with: return \{ up/, "$driver: a file that returns something else");
+    }
+    is_deeply([ Lyn::Db::Migrator::_statements("CREATE TRIGGER t AFTER INSERT ON a BEGIN UPDATE a SET b = ';'; DELETE FROM c; END; SELECT 1;\n-- end;\n") ],
+        [ "CREATE TRIGGER t AFTER INSERT ON a BEGIN UPDATE a SET b = ';'; DELETE FROM c; END", ' SELECT 1' ], 'a trigger is one statement');
+    Lyn::Db->reset;
+};
+
+{
+    package FakeDbh;
+    sub new { my ($class, $name) = @_; return bless { Driver => { Name => $name }, AutoCommit => 1, sql => [] }, $class }
+    sub prepare { my ($self, $sql) = @_; push @{ $self->{sql} }, $sql; return bless {}, 'FakeSth' }
+    package FakeSth;
+    sub execute { 1 }
+    sub fetchrow_hashref { undef }
+}
+
+subtest 'schema builder: types by database' => sub {
+    my %want = (
+        Pg    => [ 'BIGSERIAL PRIMARY KEY', 'BOOLEAN NOT NULL DEFAULT FALSE', 'JSONB', '"zip" VARCHAR(255) NOT NULL DEFAULT \'007\'' ],
+        mysql => [ 'BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY', 'TINYINT(1) NOT NULL DEFAULT 0', 'JSON', '`zip` VARCHAR(255)' ],
+    );
+    for my $name (sort keys %want) {
+        my $dbh = FakeDbh->new($name);
+        Lyn::Db->connect(':dbi:', dbh => $dbh);
+        Lyn::Db::Schema->new->create('notes', sub ($t) { $t->id; $t->boolean('done')->default(0); $t->json('meta')->nullable; $t->string('zip')->default('007'); });
+        my $sql = join "\n", @{ $dbh->{sql} };
+        like($sql, qr/\Q$_\E/, "$name: $_") for @{ $want{$name} };
+    }
+    Lyn::Db->reset;
+};
+
+subtest 'lynp migrate, migrate:status, migrate:rollback, make:migration, make:model' => sub {
+    my $dir = app_dir({ 'ui/pages/index.lynp' => "sub Home() { return <p>hi</p>; }\n",
+        'bootstrap.pl' => "use File::Basename qw(dirname);\nuse Lyn::Db;\nmy \$root = dirname(__FILE__);\nLyn::Db->register(sub { Lyn::Db->connect(\"\$root/storage/app.sqlite3\") });\n1;\n" });
+    my $lynp = sub (@args) {
+        open(my $fh, '-|', $^X, "-I$FindBin::Bin/../lib", '-MLyn::Cli', '-e', 'open STDERR, ">&STDOUT"; exit Lyn::Cli->run(@ARGV)', @args) or die $!;
+        local $/;
+        my $out = <$fh> // '';
+        close $fh;
+        return ($out, $? >> 8);
+    };
+    my ($out, $rc) = $lynp->('make:model', 'BlogPost', $dir, '--migration');
+    is($rc, 0, 'make:model') or diag $out;
+    like($out, qr{lib/BlogPost\.pm.*database/migrations/\d{4}_\d\d_\d\d_\d{6}_create_blog_posts\.pl}s, 'the model and its migration');
+    like(($lynp->('migrate:status', $dir))[0], qr/pending\s+\S+_create_blog_posts/, 'pending');
+    ($out, $rc) = $lynp->('migrate', $dir);
+    like($out, qr/Migrated: \S+_create_blog_posts/, 'migrate') or diag $out;
+    like(($lynp->('migrate', $dir))[0], qr/Nothing to migrate/, 'nothing left');
+    like(($lynp->('migrate:status', $dir))[0], qr/batch 1\s+\S+_create_blog_posts/, 'ran');
+    {
+        local @INC = ("$dir/lib", @INC);
+        Lyn::Db->connect("$dir/storage/app.sqlite3");
+        require BlogPost;
+        is(BlogPost->create({ title => 'Hi' })->{title}, 'Hi', 'the generated model works on the generated table');
+        Lyn::Db->reset;
+    }
+    like(($lynp->('make:model', 'BlogPost', $dir))[0], qr/exists already/, 'a model is not overwritten');
+    $lynp->('make:migration', 'add_slug_to_blog_posts', $dir);
+    like(($lynp->('migrate', $dir))[0], qr/Migrated: \S+_add_slug_to_blog_posts/, 'add_x_to_y adds a column');
+    like(($lynp->('migrate:rollback', $dir, '--steps=2'))[0], qr/Rolled back: \S+_add_slug.*Rolled back: \S+_create_blog/s, 'rollback --steps=2, newest first');
+    (undef, $rc) = $lynp->('make:migration', '../evil', $dir);
+    is($rc, 1, 'a name that is a path is refused');
+    ($out, $rc) = $lynp->('migrate', app_dir({ 'ui/pages/index.lynp' => "sub Home() { return <p>hi</p>; }\n" }));
+    is($rc, 1, 'no database');
+    like($out, qr/no database: register one in bootstrap\.pl/, 'says what to do');
+};
+
+{
+    package Al::User;    our @ISA = ('Lyn::Db::Model');
+    sub table_name { 'users' }
+    sub fillable   { qw(name) }
+    sub hidden     { qw(password) }
+    sub relations  { { notes => [ has_many => 'Al::Note', foreign_key => 'user_id' ], first_note => [ has_one => 'Al::Note', foreign_key => 'user_id' ] } }
+    package Al::Note;    our @ISA = ('Lyn::Db::Model');
+    sub table_name { 'notes' }
+    sub relations  { { user => [ belongs_to => 'Al::User' ], comments => [ has_many => 'Al::Comment' ] } }
+    sub _snake     { 'note' }
+    package Al::Comment; our @ISA = ('Lyn::Db::Model');
+    sub table_name { 'comments' }
+    sub relations  { { author => [ belongs_to => 'Al::User', foreign_key => 'user_id' ] } }
+}
+
+subtest 'models: relations, eager loading, hidden columns' => sub {
+    my $dir = tempdir(CLEANUP => 1);
+    my $db = Lyn::Db->connect("$dir/app.db");
+    $db->execute($_) for 'CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, password TEXT);',
+        'CREATE TABLE notes (id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT);',
+        'CREATE TABLE comments (id INTEGER PRIMARY KEY, note_id INTEGER, user_id INTEGER, body TEXT);',
+        "INSERT INTO users VALUES (1, 'Ada', 'h1'), (2, 'Bo', 'h2');",
+        "INSERT INTO notes VALUES (1, 1, 'a'), (2, 2, 'b'), (3, NULL, 'c');",
+        "INSERT INTO comments VALUES (1, 1, 2, 'x'), (2, 1, 1, 'y');";
+    my $queries = 0;
+    no warnings 'redefine';
+    my $orig = \&Lyn::Db::Connection::query;
+    local *Lyn::Db::Connection::query = sub { $queries++; $orig->(@_) };
+    my $notes = Al::Note->with('user', 'comments.author')->order_by('id')->get;
+    is($queries, 4, 'one query per relation, not per row');
+    is_deeply([ map { $_->{user} } @$notes ], [ { id => 1, name => 'Ada' }, { id => 2, name => 'Bo' }, undef ], 'belongs_to, without the hidden columns');
+    is_deeply([ map { scalar @{ $_->{comments} } } @$notes ], [ 2, 0, 0 ], 'has_many: a list, empty when there are none');
+    is_deeply([ map { $_->{author}{name} } @{ $notes->[0]{comments} } ], [ 'Bo', 'Ada' ], 'a relation of a relation');
+    is(Al::User->with('first_note')->where('id', 2)->first->{first_note}{title}, 'b', 'has_one');
+    is(Al::Note->related($notes->[0], 'comments')->where('body', 'y')->first->{id}, 2, 'related: a query');
+    is_deeply(Al::Note->related($notes->[2], 'user')->get, [], 'related to nothing');
+    is_deeply(Al::User->visible(Al::User->find(1)), { id => 1, name => 'Ada' }, 'visible');
+    like(eval { Al::Note->with('nope')->get; 1 } ? '' : $@, qr/Al::Note has no relation 'nope'/, 'an unknown relation');
+    like(eval { Al::Note->query->select('title')->with('user')->get; 1 } ? '' : $@, qr/select 'user_id' too/, 'a missing key column');
+    Lyn::Db->reset;
+};
+
 done_testing;

@@ -47,6 +47,11 @@ sub run ($class, @argv) {
     return $class->_ui(\&_cmd_ui_export, @argv)  if $cmd eq 'ui:export';
     return $class->_ui(\&_cmd_ui_install, @argv) if $cmd eq 'ui:install';
     return $class->_ui(\&_cmd_make_crud, @argv)  if $cmd eq 'make:crud';
+    return $class->_ui(\&_cmd_make_model, @argv)       if $cmd eq 'make:model';
+    return $class->_ui(\&_cmd_make_migration, @argv)   if $cmd eq 'make:migration';
+    return $class->_ui(\&_cmd_migrate, @argv)          if $cmd eq 'migrate';
+    return $class->_ui(\&_cmd_migrate_status, @argv)   if $cmd eq 'migrate:status';
+    return $class->_ui(\&_cmd_migrate_rollback, @argv) if $cmd eq 'migrate:rollback';
 
     warn "Unknown lynp command: $cmd\n";
     $class->_cmd_help();
@@ -84,6 +89,11 @@ Usage:
   lynp ui:install <bundle.lyn-ui.json> [dir] [--force]     Install a shared bundle into ui/components/
   lynp make:crud <Model> [dir] [--fields=title:string,price:float,notes:text:nullable] [--virtual] [--auth] [--force]
                                                            Generate a database-backed CRUD page in ui/pages/
+  lynp make:model <Model> [dir] [--migration]              Create lib/<Model>.pm (and the migration of its table)
+  lynp make:migration <name> [dir]                         Create database/migrations/<time>_<name>.pl
+  lynp migrate [dir]                                       Run the migrations not run yet
+  lynp migrate:status [dir]                                List the migrations and whether they ran
+  lynp migrate:rollback [dir] [--steps=N]                  Undo the last batch (or the last N)
   lynp version                           Print version
 HELP
     return 0;
@@ -504,6 +514,134 @@ sub _cmd_make_crud ($class, @argv) {
            . "  Create the table first (and register the database in bootstrap.pl), then run again with --force,\n"
            . "  or list the fields yourself: lynp make:crud $model --fields=title:string,done:bool --force\n";
     }
+    return 0;
+}
+
+# (migrator, migrations folder) of the app in $dir, connected the way it connects: by its bootstrap.pl
+sub _migrator ($dir) {
+    my $config = Lyn::Config->load($dir // '.');
+    my $proj = Lyn::Project->new($config);
+    $proj->_use_app_lib;
+    $proj->_run_bootstrap;
+    require Lyn::Db;
+    die "no database: register one in bootstrap.pl (Lyn::Db->register(sub { Lyn::Db->connect('storage/app.sqlite3') }))\n"
+        unless Lyn::Db->has_connection;
+    return (Lyn::Db::Migrator->new, _migrations_dir($config));
+}
+
+sub _migrations_dir ($config) { return File::Spec->catdir($config->root, 'database', 'migrations') }
+
+sub _cmd_migrate ($class, @argv) {
+    my ($pos) = _parse_flags(@argv);
+    my ($m, $path) = _migrator($pos->[0]);
+    my $ran = $m->migrate($path);
+    print "Migrated: $_\n" for @$ran;
+    print "Nothing to migrate.\n" unless @$ran;
+    return 0;
+}
+
+sub _cmd_migrate_status ($class, @argv) {
+    my ($pos) = _parse_flags(@argv);
+    my ($m, $path) = _migrator($pos->[0]);
+    my $list = $m->status($path);
+    print "Migrations (" . scalar(@$list) . "):\n";
+    printf "  %-8s %s%s\n", $_->{ran} ? "batch $_->{batch}" : 'pending', $_->{name}, $_->{missing} ? '  (not in database/migrations)' : ''
+        for @$list;
+    return 0;
+}
+
+sub _cmd_migrate_rollback ($class, @argv) {
+    my ($pos, $flags) = _parse_flags(@argv);
+    my $steps = $flags->{steps} // 1;
+    die "--steps must be a number from 1\n" unless $steps =~ /\A[1-9]\d{0,5}\z/;
+    my ($m, $path) = _migrator($pos->[0]);
+    my $undone = $m->rollback($path, steps => $steps);
+    print "Rolled back: $_\n" for @$undone;
+    print "Nothing to roll back.\n" unless @$undone;
+    return 0;
+}
+
+sub _cmd_make_migration ($class, @argv) {
+    my ($pos) = _parse_flags(@argv);
+    my $name = $pos->[0];
+    unless (defined $name && $name =~ /\A[A-Za-z]\w*\z/) {
+        warn "Usage: lynp make:migration <name> [dir]   (create_notes, add_due_date_to_notes)\n";
+        return 1;
+    }
+    print 'Created ' . _make_migration(Lyn::Config->load($pos->[1] // '.'), $name) . "\n";
+    return 0;
+}
+
+sub _make_migration ($config, $name) {
+    my $dir = _migrations_dir($config);
+    make_path($dir);
+    my ($up, $down);
+    if ($name =~ /\Acreate_(\w+?)(?:_table)?\z/i) {
+        ($up, $down) = (<<"UP", "\$schema->drop_if_exists('$1');");
+\$schema->create('$1', sub (\$t) {
+            \$t->id;
+            \$t->string('title');
+            \$t->timestamps;
+        });
+UP
+    } elsif ($name =~ /\Aadd_(\w+)_to_(\w+?)(?:_table)?\z/i) {
+        ($up, $down) = ("\$schema->table('$2', sub (\$t) { \$t->string('$1')->nullable; });", "\$schema->table('$2', sub (\$t) { \$t->drop_column('$1'); });");
+    } else {
+        ($up, $down) = ("\$schema->raw('...');", "\$schema->raw('...');");
+    }
+    chomp $up;
+    my $path = File::Spec->catfile($dir, POSIX::strftime('%Y_%m_%d_%H%M%S', localtime) . "_$name.pl");
+    die "$path exists already\n" if -e $path;
+    _write($path, <<"MIGRATION");
+use strict;
+use warnings;
+use feature 'signatures';
+no warnings 'experimental::signatures';
+
+return {
+    up => sub (\$schema, \$db) {
+        $up
+    },
+    down => sub (\$schema, \$db) {
+        $down
+    },
+};
+MIGRATION
+    return $path;
+}
+
+sub _cmd_make_model ($class, @argv) {
+    my ($pos, $flags) = _parse_flags(@argv);
+    my $model = $pos->[0];
+    unless (defined $model && $model =~ /\A[A-Z]\w*(?:::[A-Z]\w*)*\z/) {
+        warn "Usage: lynp make:model <Model> [dir] [--migration]   (Note, App::Note)\n";
+        return 1;
+    }
+    my $config = Lyn::Config->load($pos->[1] // '.');
+    my @parts  = split /::/, $model;
+    my $table  = Lyn::Ui::Scaffold::_snake(Lyn::Ui::Scaffold::_pluralize($parts[-1]));
+    my $file   = File::Spec->catfile($config->root, 'lib', @parts) . '.pm';
+    die "$file exists already (--force overwrites it)\n" if -e $file && !$flags->{force};
+    make_path(File::Basename::dirname($file));
+    _write($file, <<"MODEL");
+package $model;
+use strict;
+use warnings;
+use Lyn::Db;
+our \@ISA = ('Lyn::Db::Model');
+
+sub table_name   { '$table' }
+sub fillable     { qw(title) }      # the columns create() and update_by_id() may write
+sub live_channel { '$table' }       # live('$table', ...) refreshes after every write
+
+# sub relations { { user => [belongs_to => 'User'], comments => [has_many => 'Comment'] } }
+# sub hidden    { qw(secret_column) }
+
+1;
+MODEL
+    print "Created $file\n";
+    print 'Created ' . _make_migration($config, "create_$table") . "\n" if $flags->{migration};
+    print "Use it: use $model; $model->all\n";
     return 0;
 }
 

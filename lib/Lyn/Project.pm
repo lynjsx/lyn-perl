@@ -295,6 +295,7 @@ sub rebuild ($self) {
     }
     my %new_files;
     my @hashes;
+    my %browser_calls;    # name => the files whose browser code calls it
 
     my $ok = eval {
         for my $path (@$paths) {
@@ -380,11 +381,12 @@ sub rebuild ($self) {
                         line        => $fn->{line},
                     };
                 }
-                # Lowercase subs are server functions callable over RPC. `route()` endpoints are reachable only via
+                # Lowercase subs are server functions. Over /_lyn/rpc only those some browser code calls answer (the
+                # callers are added below, once every file is compiled). `route()` endpoints are reachable only via
                 # their HTTP route (method + guards), and `_private` helpers are never exposed (see ServerRegistry).
                 next if defined $fn->{route};
-                # Admin-only functions annotated with `admin(...)` and NOT called from browser JSX stay private to `/_lyn/admin`!
-                if (defined($fn->{admin}) && !$fn->{called_from_handlers}) {
+                # `admin(...)` functions stay private to `/_lyn/admin`, unless browser code calls them (see below)
+                if (defined($fn->{admin})) {
                     $new_admin_functions{$fname} = {
                         name        => $fname,
                         sub         => $subref,
@@ -415,6 +417,10 @@ sub rebuild ($self) {
             }
         }
         $self->_check_component_guards({ map { $_ => $new_files{$_}{compiled} } keys %new_files });
+        for my $path (sort keys %new_files) {
+            push @{ $browser_calls{$_} }, $path for keys %{ $new_files{$path}{compiled}{browser_calls} // {} };
+        }
+        $new_server_reg->add_callers($_, @{ $browser_calls{$_} }) for keys %browser_calls;
         1;
     };
     if (!$ok) {
@@ -436,27 +442,22 @@ sub rebuild ($self) {
         $r->{layouts} = $self->_layouts_for_file($r->{file});
     }
 
-    # Promote any `admin(...)` function referenced from a component's browser JS (even in another file)
-    # from private `admin_functions` into the public `server_reg` RPC registry.
-    if (%{ $self->{admin_functions} }) {
-        my $all_js = join("\n", map { $_->{js} // '' } values %{ $self->{components} });
-        for my $fname (keys %{ $self->{admin_functions} }) {
-            if ($all_js =~ /\b\Q$fname\E\s*\(|__lyn\.callServer\("\Q$fname\E"/) {
-                my $af = delete $self->{admin_functions}{$fname};
-                $self->{server_reg}->register(
-                    $fname,
-                    $af->{sub},
-                    file        => $af->{file},
-                    line        => $af->{line},
-                    params      => $af->{params},
-                    auth        => $af->{auth},
-                    permissions => $af->{permissions} // [],
-                    admin       => $af->{admin},
-                    doc         => $af->{doc} // '',
-                    rate_limit  => $af->{rate_limit},
-                );
-            }
-        }
+    # An `admin(...)` function that browser code calls (from any file) is a server function too, reachable at /_lyn/rpc
+    for my $fname (grep { $browser_calls{$_} } keys %{ $self->{admin_functions} }) {
+        my $af = delete $self->{admin_functions}{$fname};
+        $self->{server_reg}->register(
+            $fname,
+            $af->{sub},
+            file        => $af->{file},
+            line        => $af->{line},
+            params      => $af->{params},
+            auth        => $af->{auth},
+            permissions => $af->{permissions} // [],
+            admin       => $af->{admin},
+            doc         => $af->{doc} // '',
+            rate_limit  => $af->{rate_limit},
+            callers     => $browser_calls{$fname},
+        );
     }
 
     $self->{last_version} = substr(sha1_hex(join(':', @hashes) . ':' . Lyn::Runtime::BrowserRuntime->version), 0, 12);

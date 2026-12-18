@@ -291,7 +291,8 @@ sub _cmd_list ($class, @argv) {
     my $data = {
         pages     => [ map { { pattern => $_->{pattern}, component => $_->{comp}, file => $_->{file} } } @{ $proj->page_routes } ],
         endpoints => [ map { { methods => $_->{methods}, pattern => $_->{pattern}, fn => $_->{name} } } @{ $proj->endpoints } ],
-        rpcs      => [ map { { name => $_->{name}, file => $_->{file}, line => $_->{line} } } @{ $proj->server_registry->all } ],
+        rpcs      => [ map { { name => $_->{name}, file => $_->{file}, line => $_->{line}, callers => $_->{callers} } }
+            @{ $proj->server_registry->callable } ],
     };
     if ($as_json) {
         print encode_json($data) . "\n";
@@ -301,8 +302,11 @@ sub _cmd_list ($class, @argv) {
     printf "  %-24s -> <%s />\n", $_->{pattern}, $_->{component} for @{ $data->{pages} };
     print "Endpoints (" . scalar(@{ $data->{endpoints} }) . "):\n";
     printf "  %-10s %-20s -> %s()\n", join(',', @{ $_->{methods} }), $_->{pattern}, $_->{fn} for @{ $data->{endpoints} };
-    print "Server RPCs (" . scalar(@{ $data->{rpcs} }) . "):\n";
-    printf "  %s()\n", $_->{name} for @{ $data->{rpcs} };
+    print "Server RPCs (" . scalar(@{ $data->{rpcs} }) . ") - reachable from the browser by anyone who can load your pages:\n";
+    for my $r (@{ $data->{rpcs} }) {
+        printf "  %s()  %s:%d\n", $r->{name}, $r->{file}, $r->{line};
+        printf "      called from %s\n", $_ for @{ $r->{callers} };
+    }
     return 0;
 }
 

@@ -49,13 +49,26 @@ sub register ($self, $name, $code, %meta) {
         doc         => $meta{doc}         // '',
         rate_limit  => $meta{rate_limit},
         has_signature => $meta{has_signature} ? 1 : 0,
+        callers     => [ @{ $meta{callers} // [] } ],
     };
     return $self;
 }
 
-sub has ($self, $name) { exists $self->{fns}{$name} ? 1 : 0 }
-sub get ($self, $name) { $self->{fns}{$name} }
-sub all ($self)        { [ sort { $a->{name} cmp $b->{name} } values %{ $self->{fns} } ] }
+# The files whose browser code calls a function: it is reachable at /_lyn/rpc only then (see invoke)
+sub add_callers ($self, $name, @files) {
+    my $fn = $self->{fns}{$name} or return $self;
+    my %have = map { $_ => 1 } @{ $fn->{callers} };
+    push @{ $fn->{callers} }, grep { !$have{$_}++ } @files;
+    @{ $fn->{callers} } = sort @{ $fn->{callers} };
+    return $self;
+}
+
+sub has ($self, $name)       { exists $self->{fns}{$name} ? 1 : 0 }
+sub get ($self, $name)       { $self->{fns}{$name} }
+sub all ($self)              { [ sort { $a->{name} cmp $b->{name} } values %{ $self->{fns} } ] }
+sub is_callable ($self, $fn) { @{ $fn->{callers} // [] } ? 1 : 0 }
+# The functions a browser may call: those some browser code calls
+sub callable ($self)         { [ grep { $self->is_callable($_) } @{ $self->all } ] }
 
 # Default ability check when no `set_auth_check` callback is installed. Fails closed: a named ability must
 # be granted explicitly by the user record (`role`, `roles`, `abilities`, `permissions`, or `->has_ability`).
@@ -157,8 +170,11 @@ sub _sweep ($self, $now) {
     return;
 }
 
+# A call over /_lyn/rpc. Only a function that some browser code calls answers; any other is for the app's own code (and
+# for signed calls between the app's services: `service => 1`), and is as unknown as a name no file has.
 sub invoke ($self, $name, $args = [], %ctx) {
     my $fn = $self->is_private_name($name) ? undef : $self->{fns}{ "$name" };
+    undef $fn if $fn && !$ctx{service} && !$self->is_callable($fn);
     die Lyn::HttpError->new('Unknown server function: ' . (defined($name) ? "$name" : ''), status => 404)
         unless $fn;
 

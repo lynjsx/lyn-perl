@@ -32,6 +32,7 @@ sub compile_source ($class, $source, %opts) {
         js_components  => $js->{components},
         js_browser_fn  => $js->{browser_fn},
         extern_calls   => $js->{extern_calls} // {},    # other files' server functions the browser calls (Lyn::Project checks them)
+        browser_calls  => _browser_calls($js, $analysis),   # every server function the browser calls: the RPCs to open
         meta           => $js->{meta},
         components     => $analysis->{components},
         functions      => $analysis->{functions},
@@ -44,6 +45,20 @@ sub compile_file ($class, $path, %opts) {
     my $src = <$fh>;
     close $fh;
     return $class->compile_source($src, file => $path, %opts);
+}
+
+# The names of the server functions this file's browser code calls over /_lyn/rpc: those its JS calls, and those
+# live() refreshes with (job_progress takes the job's events: see PerlEmitter)
+sub _browser_calls ($js, $analysis) {
+    my %calls;
+    $calls{$_} = 1 for join("\n", values %{ $js->{components} // {} }, $js->{browser_fn} // '') =~ /__lyn\.callServer\("([A-Za-z_]\w*)"/g;
+    for my $comp (@{ $analysis->{components} // [] }) {
+        for my $lv (@{ $comp->{live_vars} // [] }) {
+            my ($rpc) = Lyn::Compiler::PerlEmitter::_extract_rpc_call($lv->{init_code});
+            $calls{$rpc} = 1 if defined($rpc) && $rpc ne 'job_progress';
+        }
+    }
+    return \%calls;
 }
 
 sub _emit_meta_perl ($meta) {

@@ -43,7 +43,7 @@ sub add($a, $b = 0) {
 }
 
 sub Home() {
-    return <p>home</p>;
+    return <p onClick={sub { add(1); }}>home</p>;
 }
 LYNP
 write_file("$dir/ui/pages/away.lynp", <<'LYNP');

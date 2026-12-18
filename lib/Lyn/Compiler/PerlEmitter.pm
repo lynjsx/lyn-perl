@@ -491,6 +491,12 @@ sub _emit_statement ($self, $n, $plan) {
         my @parts = @{ $n->{parts} };
         my ($ch_code, $init_code) = @parts >= 2 ? ($parts[0], $parts[1]) : (undef, $parts[0]);
         my ($rpc_name, $rpc_args_code) = _extract_rpc_call($init_code);
+        # job_progress() is no server function of the app: a job's events carry its progress (Lyn::Queue::_publish),
+        # so the browser takes the event's payload, on the job's channel
+        if (defined($rpc_name) && $rpc_name eq 'job_progress') {
+            $ch_code //= "'job:' . ($rpc_args_code)";
+            $rpc_name = undef;
+        }
         my $ch_expr = defined($ch_code) ? "($ch_code)" : defined($rpc_name) ? "'$rpc_name'" : "'$vn'";
         my $rpc_val = defined($rpc_name) ? "'$rpc_name'" : 'undef';
         my $args_val = defined($rpc_args_code) ? "[$rpc_args_code]" : '[]';

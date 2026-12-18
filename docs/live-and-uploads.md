@@ -2,7 +2,7 @@
 
 ## Server Functions (Auto-Awaited RPCs)
 
-Any lowercase `sub` defined in a `.lynp` file that is called inside an event handler automatically becomes a server RPC at `POST /_lyn/rpc`. The handler may be in another `.lynp` file (a page calling a sub of `ui/api/tasks.lynp`); `lynp check` reports a call of a sub that no file has:
+Any lowercase `sub` defined in a `.lynp` file that is called inside an event handler automatically becomes a server RPC at `POST /_lyn/rpc`. The handler may be in another `.lynp` file (a page calling a sub of `ui/api/tasks.lynp`); `lynp check` reports a call of a sub that no file has. A sub no browser code calls is not an RPC (`404`), and two server functions with one name are a compile error:
 
 ```perl
 sub move_task($id, $col) {

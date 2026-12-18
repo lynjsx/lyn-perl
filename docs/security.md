@@ -17,7 +17,8 @@ Lyn Perl is secure by default in production. This page lists what the framework 
 | --- | --- |
 | **RPC (`POST /_lyn/rpc`)** | Requires the `X-Lyn-Rpc: 1` header, which every Lyn client sends. Cross-site `Origin` and `Sec-Fetch-Site: cross-site` requests are rejected. This blocks CSRF via forms and no-cors fetches. Batches are capped (`max_rpc_batch`, default 25) and bodies too (`max_json_body`, default 1 MiB, as every JSON body). Arguments must be an array that fits the sub's signature (extra or missing ones are a 400). |
 | **Endpoints (`route()`)** | POST/PUT/PATCH/DELETE requests with a cross-site `Origin` or `Sec-Fetch-Site: cross-site` are rejected with 403 before the handler runs. Webhooks (no `Origin`) are unaffected; list other front ends in `trusted_origins`. |
-| **Exposed functions** | Lowercase subs are RPC-callable. Subs starting with `_` are **private** and never exposed. `route()` endpoints are reachable only through their HTTP route. |
+| **Exposed functions** | Only the lowercase subs that some browser code calls (an event handler, a `call()` callback or a `live()` refresh, in any `.lynp` file) answer at `/_lyn/rpc`. Any other one is `404 Unknown server function`, as a name no file has, even for an administrator. Subs starting with `_` are **private** and never exposed. `admin(...)` functions no browser code calls are reachable only through the admin console, and `route()` endpoints only through their HTTP route. Signed calls from the app's own services (`Lyn::Service`) may call any server function. `lynp list` shows each RPC with the files that call it. |
+| **Names** | A component or server function is known by its name in the whole app. Two with one name in different files are a compile error that names both `file:line` (otherwise one would replace the other, guards included). |
 | **`auth()`** | Enforced on RPCs, endpoints, **pages and layouts**. `auth()` means "logged in". `auth('admin')` requires the user's `role`, `roles`, `abilities` or `permissions` to contain `admin` (or `$user->has_ability('admin')`), unless you install `set_auth_check`. Pages answer 401/403, or redirect to `login_path` when it is configured. |
 | **`rate_limit()`** | Enforced on RPCs and endpoints (sliding window per client IP; an IPv6 /64 network counts as one client). With a shared cache store the limit holds across processes. Returns 429 with `Retry-After`. |
 | **Guards** | An annotation the compiler can't read, that no `sub` follows, or that stands inside a `sub` is a compile error, so a guard is never dropped silently. |
@@ -43,6 +44,34 @@ Lyn Perl is secure by default in production. This page lists what the framework 
 | **Uploads & storage** | `$file->filename` is a sanitized basename (`client_filename` is the raw value). `$file->safe_store_name(allow => [...])` gives a random name with the extension sniffed from the content. `LocalDisk` rejects `..`, NUL and symlink escapes. S3 keys reject `.`/`..` segments. |
 | **Files on disk** | Queue job files, FileStore cache entries, `LocalDisk` files, `save_to` uploads and the dev secret are written with mode 0600 in 0700 directories (`file_mode`/`dir_mode`/`mode` to change). |
 | **Service calls** | Signed over method, path, timestamp, nonce and body; each nonce is accepted once. |
+
+### Which functions answer at `/_lyn/rpc`
+
+```perl
+# ui/api/notes.lynp
+sub save_note($text) { ... }      # a handler calls it: an RPC
+sub purge_all() { ... }           # no browser code calls it: 404 over /_lyn/rpc
+sub _row($id) { ... }             # private: never an RPC
+admin(group => 'Ops', type => 'action', title => 'Wipe');
+sub wipe() { ... }                # only in /_lyn/admin
+
+# ui/pages/index.lynp
+sub Home() {
+    my $notes = live('notes', list_notes());               # list_notes: an RPC
+    return <button onClick={sub { save_note('x'); }}>Save</button>;
+}
+```
+
+```
+$ lynp list
+Server RPCs (2) - reachable from the browser by anyone who can load your pages:
+  list_notes()  ui/api/notes.lynp:5
+      called from ui/pages/index.lynp
+  save_note()  ui/api/notes.lynp:2
+      called from ui/pages/index.lynp
+```
+
+For other clients (curl, a mobile app), write a `route()` endpoint.
 
 ## `lyn.json` security keys
 

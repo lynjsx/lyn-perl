@@ -481,6 +481,7 @@ sub _rpc_guard ($self, $req) {
         );
         return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Invalid or missing service signature' }, status => 401)
             unless $ok;
+        $req->{lyn_service_call} = 1;    # (another service of the app: it may call any server function, see invoke)
         return undef;
     }
     return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Missing X-Lyn-Rpc header' }, status => 403)
@@ -576,6 +577,7 @@ sub _handle_rpc ($self, $req) {
                         request   => $req,
                         client_ip => $req->remote_addr,
                         admin_waived => $waived,
+                        service   => $req->{lyn_service_call},
                     );
                 });
             };
@@ -600,6 +602,7 @@ sub _handle_rpc ($self, $req) {
             request   => $req,
             client_ip => $req->remote_addr,
             admin_waived => $waived,
+            service   => $req->{lyn_service_call},
         );
     });
 

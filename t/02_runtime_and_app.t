@@ -120,7 +120,7 @@ sub secret_op() {
 }
 
 sub UserProfile($id = '0') {
-    return <h1>User #{$id}</h1>;
+    return <h1 onClick={sub { secret_op(); }}>User #{$id}</h1>;
 }
 LYNP
     close $fh1;

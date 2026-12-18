@@ -114,7 +114,7 @@ To see the app as another account during development, use [Account Impersonation
 
 Customize authorization logic with `$app->project->server_registry->set_auth_check(sub ($user, $ability, $req) { ... })`. `$ability` is `undef` for a plain `auth()`.
 
-Subs whose names start with `_` are private helpers: they are never callable over RPC. `route()` endpoints are reachable only through their HTTP route.
+Only subs that some browser code calls answer at `/_lyn/rpc`; others are `404` (see [security.md](security.md#which-functions-answer-at-_lynrpc)). Subs whose names start with `_` are private helpers: they are never callable over RPC. `route()` endpoints are reachable only through their HTTP route.
 
 ## Granular RBAC: Permission Objects, Roles & User Groups
 

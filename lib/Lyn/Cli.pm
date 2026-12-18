@@ -20,6 +20,7 @@ use Lyn::Compiler::FileCompiler;
 use Lyn::Lsp::Server;
 use Lyn::Ui::UiKit;
 use Lyn::Ui::Scaffold;
+use POSIX ();
 
 sub run ($class, @argv) {
     my $cmd = shift @argv // 'help';
@@ -35,6 +36,11 @@ sub run ($class, @argv) {
     return $class->_cmd_clear(@argv)        if $cmd eq 'clear';
     return $class->_cmd_queue_work(@argv)   if $cmd eq 'queue:work';
     return $class->_cmd_schedule_run(@argv) if $cmd eq 'schedule:run';
+    return $class->_cmd_schedule_work(@argv) if $cmd eq 'schedule:work';
+    return $class->_cmd_schedule_list(@argv) if $cmd eq 'schedule:list';
+    return $class->_cmd_queue_status(@argv)  if $cmd eq 'queue:status';
+    return $class->_cmd_queue_failed(@argv)  if $cmd eq 'queue:failed';
+    return $class->_cmd_queue_retry(@argv)   if $cmd eq 'queue:retry';
     return $class->_cmd_lsp(@argv)          if $cmd eq 'lsp';
     return $class->_ui(\&_cmd_ui_list, @argv)    if $cmd eq 'ui:list';
     return $class->_ui(\&_cmd_ui_add, @argv)     if $cmd eq 'ui:add';
@@ -64,7 +70,12 @@ Usage:
   lynp compile <file.lynp> [--js]                          Inspect compiled Perl or JS output
   lynp cache [dir] / clear [dir]                           Pre-compile or clear .lyn-cache/
   lynp queue:work [dir] [--once]                           Process durable background jobs
+  lynp queue:status [dir]                                  Count jobs by status
+  lynp queue:failed [dir]                                  List failed jobs with their errors
+  lynp queue:retry <id|all> [dir]                          Queue failed job(s) again
   lynp schedule:run [dir]                                  Execute due cron scheduled tasks
+  lynp schedule:work [dir]                                 Run due tasks every minute, without system cron
+  lynp schedule:list [dir]                                 List scheduled tasks and their next run
   lynp lsp                                                 Start built-in stdio LSP 3.17 server
   lynp ui:list                                             List the built-in shareable UI components
   lynp ui:add <Component> [dir] [--force]                  Copy a built-in component into ui/components/
@@ -238,6 +249,69 @@ sub _cmd_queue_work ($class, @argv) {
         my $j = Lyn::Queue->work_next;
         select(undef, undef, undef, $j ? 0.05 : 0.5);
     }
+}
+
+sub _cmd_schedule_work ($class, @argv) {
+    my $dir = shift @argv // '.';
+    Lyn::Project->new(Lyn::Config->load($dir))->load;
+    print "Lyn Perl scheduler started (Ctrl+C to stop)...\n";
+    my $last = 0;
+    while (1) {
+        my $minute = int(time() / 60) * 60;
+        if ($minute > $last) {
+            $last = $minute;
+            my $ran = eval { Lyn::Schedule->run_due($minute) };
+            if (!$ran) { warn "schedule: $@"; }
+            elsif (@$ran) { print scalar(localtime($minute)) . ': ' . join(', ', @$ran) . "\n"; }
+        }
+        sleep(1);
+    }
+}
+
+sub _cmd_schedule_list ($class, @argv) {
+    my $dir = shift @argv // '.';
+    Lyn::Project->new(Lyn::Config->load($dir))->load;
+    my $tasks = Lyn::Schedule->tasks;
+    print "Scheduled tasks (" . scalar(@$tasks) . "):\n";
+    for my $t (@$tasks) {
+        my $next = Lyn::Schedule->next_run($t->{expression});
+        printf "  %-14s %-24s next %s%s\n", $t->{expression}, $t->{name},
+            defined($next) ? POSIX::strftime('%Y-%m-%d %H:%M', localtime($next)) : '-',
+            $t->{without_overlapping} ? '  (without overlapping)' : '';
+    }
+    return 0;
+}
+
+sub _cmd_queue_status ($class, @argv) {
+    my $dir = shift @argv // '.';
+    Lyn::Project->new(Lyn::Config->load($dir))->load;
+    Lyn::Queue->manager->_load_persisted if defined Lyn::Queue->manager->{storage_dir};
+    my $s = Lyn::Queue->stats;
+    printf "queued %d  running %d  completed %d  failed %d\n", @$s{qw(queued running completed failed)};
+    return 0;
+}
+
+sub _cmd_queue_failed ($class, @argv) {
+    my $dir = shift @argv // '.';
+    Lyn::Project->new(Lyn::Config->load($dir))->load;
+    Lyn::Queue->manager->_load_persisted if defined Lyn::Queue->manager->{storage_dir};
+    my $failed = [ sort { ($a->{created_at} // 0) <=> ($b->{created_at} // 0) } @{ Lyn::Queue->failed_jobs } ];
+    print "Failed jobs (" . scalar(@$failed) . "):\n";
+    printf "  %s  %-16s %d attempt(s)  %s\n", $_->{id}, $_->{name}, $_->{attempts}, $_->{error} // '' for @$failed;
+    return 0;
+}
+
+sub _cmd_queue_retry ($class, @argv) {
+    my $id = shift @argv;
+    unless (defined $id) {
+        warn "Usage: lynp queue:retry <id|all> [dir]\n";
+        return 1;
+    }
+    my $dir = shift @argv // '.';
+    Lyn::Project->new(Lyn::Config->load($dir))->load;
+    my $done = Lyn::Queue->retry($id);
+    print @$done ? 'Queued again: ' . join(', ', @$done) . "\n" : "No failed job $id.\n";
+    return @$done ? 0 : 1;
 }
 
 sub _cmd_schedule_run ($class, @argv) {

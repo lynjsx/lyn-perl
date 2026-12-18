@@ -358,4 +358,69 @@ subtest 'the live log keeps its last events when it rotates' => sub {
     is((stat "$dir/events.log")[2] & 0777, 0600, 'owner-only');
 };
 
+sub cli (@argv) {
+    require Lyn::Cli;
+    open(my $out, '>', \my $buf) or die;
+    my $old = select($out);
+    my $code = eval { Lyn::Cli->run(@argv) } // "died: $@";
+    select($old);
+    close $out;
+    return ($code, $buf // '');
+}
+
+subtest 'queue: unique keys, leases, failed jobs and retry' => sub {
+    require Lyn::Queue;
+    my $qdir = tempdir(CLEANUP => 1);
+    my $q = Lyn::Queue::Manager->new(storage_dir => $qdir, lease => 30);
+    my $other = Lyn::Queue::Manager->new(storage_dir => $qdir, lease => 30);
+    my $runs = 0;
+    $_->define('report', sub ($p, $job) { $runs++; die "boom\n" if $p->{fail}; return 1 }, max_attempts => 2) for $q, $other;
+
+    my $a = $q->dispatch('report', {}, unique => 'daily');
+    is($other->dispatch('report', {}, unique => 'daily'), $a, 'the same key, from another process: the same job');
+    $q->work_next;
+    isnt($q->dispatch('report', {}, unique => 'daily'), $a, 'once it ran, a new one');
+    $q->work_next;
+
+    # A worker that dies keeps its job "running": once its lease expires, another worker takes it
+    my $b = $q->dispatch('report', {});
+    $q->_reserve(time() + 1);
+    is($q->progress($b)->{status}, 'running', 'reserved by a worker that then dies');
+    is($other->work_next(now => time() + 10), undef, 'within the lease, nobody else takes it') or diag explain $other->stats;
+    my $taken = $other->work_next(now => time() + 40);
+    ok($taken && $taken->{id} eq $b && $taken->{status} eq 'completed', 'after it, another worker runs it');
+
+    my $c = $q->dispatch('report', { fail => 1 });
+    $q->work_next for 1 .. 2;
+    $q->work_next(now => time() + 10) for 1 .. 2;
+    is($q->progress($c)->{status}, 'failed', 'out of attempts: failed');
+    my $root = app_dir({ 'bootstrap.pl' => "use Lyn::Queue;\nLyn::Queue->use_directory('$qdir');\n1;\n" });
+    my ($code, $out) = cli('queue:status', $root);
+    like($out, qr/failed 1/, 'queue:status');
+    ($code, $out) = cli('queue:failed', $root);
+    like($out, qr/\Q$c\E\s+report\s+2 attempt\(s\)\s+boom/, 'queue:failed');
+    ($code, $out) = cli('queue:retry', 'all', $root);
+    like($out, qr/Queued again: \Q$c\E/, 'queue:retry all');
+    is($q->progress($c)->{status}, 'queued', 'queued again, in every process');
+    Lyn::Queue->reset;
+};
+
+subtest 'schedule: without_overlapping, schedule:list' => sub {
+    require Lyn::Schedule;
+    require Lyn::Cache;
+    Lyn::Schedule->reset;
+    my @ran;
+    Lyn::Schedule->every_minute('sync', sub { push @ran, 'sync'; Lyn::Schedule->run_due; }, without_overlapping => 1);
+    Lyn::Schedule->daily_at('report', '02:30', sub { push @ran, 'report' });
+    is_deeply(Lyn::Schedule->run_due, ['sync'], 'runs');
+    is_deeply(\@ran, ['sync'], 'the run that started while it went on was skipped');
+    ok(!defined Lyn::Cache->get('schedule:running:sync'), 'the lock is gone after it');
+    my $t = Lyn::Schedule->next_run('30 2 * * *', 0);
+    is((localtime $t)[2] . ':' . (localtime $t)[1], '2:30', 'next_run');
+    my $root = app_dir({ 'bootstrap.pl' => "use Lyn::Schedule;\nLyn::Schedule->reset;\nLyn::Schedule->daily_at('report', '02:30', sub { 1 }, without_overlapping => 1);\n1;\n" });
+    my ($code, $out) = cli('schedule:list', $root);
+    like($out, qr/30 2 \* \* \*\s+report\s+next \d{4}-\d\d-\d\d 02:30  \(without overlapping\)/, 'schedule:list') or diag $out;
+    Lyn::Schedule->reset;
+};
+
 done_testing;

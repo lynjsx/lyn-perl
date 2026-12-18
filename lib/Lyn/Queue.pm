@@ -32,6 +32,7 @@ sub work_next ($class, %opts)          { $class->manager->work_next(%opts) }
 sub work_all ($class, %opts)           { $class->manager->work_all(%opts) }
 sub stats ($class)                     { $class->manager->stats }
 sub failed_jobs ($class)               { $class->manager->failed_jobs }
+sub retry ($class, $id)                { $class->manager->retry($id) }
 sub reset ($class)                     { $MANAGER = Lyn::Queue::Manager->new; return 1; }
 
 package Lyn::Queue::JobContext;
@@ -80,6 +81,7 @@ use Lyn::Runtime::LiveHub;
 sub new ($class, %opts) {
     my $self = bless {
         storage_dir => $opts{storage_dir},
+        lease       => $opts{lease} // 300,    # seconds a worker holds a job; its progress() calls renew it
         handlers    => {},
         jobs        => {},
         order       => [],
@@ -96,11 +98,29 @@ sub define ($self, $name, $cb, %opts) {
     $self->{handlers}{$name} = {
         handler      => $cb,
         max_attempts => int($opts{max_attempts} // 3),
+        lease        => $opts{lease},
     };
     return $self;
 }
 
 sub dispatch ($self, $name, $payload = {}, %opts) {
+    # `unique => $key`: while a job with this key is queued or running, dispatching again gives its id
+    if (defined(my $key = $opts{unique})) {
+        return $self->_locked(sub {
+            $self->_load_persisted if defined $self->{storage_dir};
+            for my $jid (@{ $self->{order} }) {
+                my $rec = $self->{jobs}{$jid} or next;
+                $rec = $self->_read_job("$jid.json") // next if defined $self->{storage_dir};
+                return $jid if ($rec->{unique_key} // '') eq "$key" && $rec->{status} =~ /\A(?:queued|running)\z/;
+            }
+            my %o = %opts;
+            delete $o{unique};
+            my $id = $self->dispatch($name, $payload, %o);
+            $self->{jobs}{$id}{unique_key} = "$key";
+            $self->_persist($self->{jobs}{$id});
+            return $id;
+        });
+    }
     $self->{seq}++;
     # 96 random bits: job ids double as live channel names (`job:<id>`), so they must not be guessable
     require Lyn::Auth;
@@ -134,6 +154,7 @@ sub update_progress ($self, $id, %opts) {
     $rec->{message} = $opts{message} if defined $opts{message};
     $rec->{status}  = $opts{status}  if defined $opts{status};
     $rec->{extra}   = $opts{extra}   if defined $opts{extra};
+    $rec->{reserved_until} = time() + $self->_lease_of($rec) if $rec->{status} eq 'running';    # (the worker is alive)
     $self->_persist($rec);
     $self->_publish($rec);
     return $rec;
@@ -202,7 +223,7 @@ sub work_next ($self, %opts) {
 sub _reserve ($self, $now) {
     for my $jid (@{ $self->{order} }) {
         my $rec = $self->{jobs}{$jid};
-        next unless $rec && $rec->{status} eq 'queued' && $rec->{available_at} <= $now;
+        next unless $rec && $self->_due($rec, $now);
         my $lock;
         if (defined $self->{storage_dir}) {
             my $path = File::Spec->catfile($self->{storage_dir}, '.lock');
@@ -213,17 +234,64 @@ sub _reserve ($self, $now) {
                 $rec->{status} = 'removed';
                 next;
             }
-            if ($disk->{status} ne 'queued' || $disk->{attempts} != $rec->{attempts}) {
+            if ($disk->{status} ne $rec->{status} || $disk->{attempts} != $rec->{attempts}
+                || ($disk->{reserved_until} // 0) != ($rec->{reserved_until} // 0)) {
                 %$rec = %$disk;
-                next unless $rec->{status} eq 'queued' && $rec->{available_at} <= $now;
+                next unless $self->_due($rec, $now);
             }
+        }
+        if ($rec->{status} eq 'running' && $rec->{attempts} >= $rec->{max_attempts}) {
+            @$rec{qw(status error message)} = ('failed', 'The worker stopped before the job ended (its lease expired)', 'Failed');
+            $self->_persist($rec);
+            $self->_publish($rec);
+            next;
         }
         $rec->{status} = 'running';
         $rec->{attempts}++;
+        $rec->{reserved_until} = $now + $self->_lease_of($rec);
         $self->_persist($rec);
         return $rec;
     }
     return undef;
+}
+
+sub _lease_of ($self, $rec) {
+    my $spec = $self->{handlers}{ $rec->{name} };
+    return ($spec && $spec->{lease}) || $self->{lease};
+}
+
+# A job that can start now: queued and due, or running on a lease its worker let expire (the worker died)
+sub _due ($self, $rec, $now) {
+    return 1 if $rec->{status} eq 'queued' && $rec->{available_at} <= $now;
+    return $rec->{status} eq 'running' && defined($rec->{reserved_until}) && $rec->{reserved_until} < $now ? 1 : 0;
+}
+
+sub _locked ($self, $cb) {
+    return $cb->() unless defined $self->{storage_dir};
+    my $path = File::Spec->catfile($self->{storage_dir}, '.lock');
+    sysopen(my $lock, $path, Fcntl::O_RDWR() | Fcntl::O_CREAT() | Fcntl::O_NOFOLLOW(), 0600) or die "Queue lock failed: $!";
+    flock($lock, Fcntl::LOCK_EX()) or die "Queue lock failed: $!";
+    my @r = $cb->();
+    close $lock;
+    return $r[0];
+}
+
+# A failed job queued again, with its attempts from 0; `all` for every failed job. The ids queued again.
+sub retry ($self, $id) {
+    $self->_load_persisted if defined $self->{storage_dir};
+    my @ids = $id eq 'all' ? map { $_->{id} } @{ $self->failed_jobs } : ($id);
+    my @done;
+    for my $jid (@ids) {
+        my $rec = $self->{jobs}{$jid} or next;
+        $rec = $self->_read_job("$jid.json") // $rec if defined $self->{storage_dir};
+        next unless $rec->{status} eq 'failed';
+        @$rec{qw(status attempts available_at message error percent)} = ('queued', 0, time(), 'Queued', undef, 0);
+        $self->{jobs}{$jid} = $rec;
+        $self->_persist($rec);
+        $self->_publish($rec);
+        push @done, $jid;
+    }
+    return \@done;
 }
 
 sub work_all ($self, %opts) {

@@ -10,24 +10,30 @@ our @TASKS;
 
 sub tasks ($class) { \@TASKS }
 
-sub cron ($class, $name, $expr, $cb) {
-    push @TASKS, { name => "$name", expression => "$expr", code => $cb };
+# %opts: without_overlapping => 1 (or the seconds the lock lasts, 24 hours by default): a run that starts while the
+# last one goes on, in any process sharing Lyn::Cache's store, is skipped
+sub cron ($class, $name, $expr, $cb, %opts) {
+    push @TASKS, { name => "$name", expression => "$expr", code => $cb,
+        without_overlapping => $opts{without_overlapping} };
     return 1;
 }
 
-sub every_minute ($class, $name, $cb)       { $class->cron($name, '* * * * *', $cb) }
-sub every_five_minutes ($class, $name, $cb) { $class->cron($name, '*/5 * * * *', $cb) }
-sub hourly ($class, $name, $cb, %opts)      { $class->cron($name, int($opts{minute} // 0) . ' * * * *', $cb) }
+sub every_minute ($class, $name, $cb, %o)       { $class->cron($name, '* * * * *', $cb, %o) }
+sub every_five_minutes ($class, $name, $cb, %o) { $class->cron($name, '*/5 * * * *', $cb, %o) }
+sub hourly ($class, $name, $cb, %opts) {
+    my $min = delete($opts{minute}) // 0;
+    return $class->cron($name, int($min) . ' * * * *', $cb, %opts);
+}
 
-sub daily_at ($class, $name, $hhmm, $cb) {
+sub daily_at ($class, $name, $hhmm, $cb, %opts) {
     my ($h, $m) = split /:/, ($hhmm // '00:00'), 2;
-    return $class->cron($name, int($m // 0) . ' ' . int($h // 0) . ' * * *', $cb);
+    return $class->cron($name, int($m // 0) . ' ' . int($h // 0) . ' * * *', $cb, %opts);
 }
 
 sub weekly ($class, $name, $cb, %opts) {
-    my ($h, $m) = split /:/, ($opts{hhmm} // '00:00'), 2;
-    my $day = int($opts{day} // 0);
-    return $class->cron($name, int($m // 0) . ' ' . int($h // 0) . " * * $day", $cb);
+    my ($h, $m) = split /:/, (delete($opts{hhmm}) // '00:00'), 2;
+    my $day = int(delete($opts{day}) // 0);
+    return $class->cron($name, int($m // 0) . ' ' . int($h // 0) . " * * $day", $cb, %opts);
 }
 
 # True if the entry should run in the minute containing `$epoch`, read as wall-clock time in the local zone
@@ -110,10 +116,30 @@ sub due_tasks ($class, $epoch = time()) {
 sub run_due ($class, $epoch = time()) {
     my @ran;
     for my $t (@{ $class->due_tasks($epoch) }) {
-        $t->{code}->($epoch);
+        if (my $ttl = $t->{without_overlapping}) {
+            require Lyn::Cache;
+            my $key = "schedule:running:$t->{name}";
+            next unless Lyn::Cache->add($key, $$, ttl => $ttl > 1 ? int($ttl) : 86_400);
+            my $ok = eval { $t->{code}->($epoch); 1 };
+            my $err = $@;
+            Lyn::Cache->forget($key);
+            die $err unless $ok;
+        } else {
+            $t->{code}->($epoch);
+        }
         push @ran, $t->{name};
     }
     return \@ran;
+}
+
+# The next minute (from `$from`) in which an entry runs, or undef within a year
+sub next_run ($class, $expr, $from = time()) {
+    my $t = (int($from / 60) + 1) * 60;
+    for (1 .. 366 * 24 * 60) {
+        return $t if $class->matches($expr, $t);
+        $t += 60;
+    }
+    return undef;
 }
 
 sub reset ($class) { @TASKS = (); return 1; }

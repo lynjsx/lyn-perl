@@ -37,6 +37,14 @@ Server validation errors (`validate(...)` -> HTTP 422) or `die` messages propaga
 }}>Create</button>
 ```
 
+```perl
+eval { save_note($text); };
+$msg = $@ if $@;            # postfix form
+my $err = $@;               # '' when the eval succeeded
+```
+
+`$@` is the error of the last `eval` before it in the same block; reading it with no `eval` before it is a compile error.
+
 ### Auth & Rate Limiting Guards
 
 Protect any server RPC or endpoint with declarative annotations:

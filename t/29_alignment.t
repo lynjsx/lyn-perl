@@ -8,6 +8,7 @@ use File::Temp qw(tempdir);
 use File::Path qw(make_path);
 use File::Basename qw(dirname);
 use JSON::PP ();
+use FindBin;
 
 use Lyn::Config;
 use Lyn::Project;
@@ -31,6 +32,43 @@ sub app_dir ($files) {
     }
     return $dir;
 }
+my ($NODE) = grep { -x $_ } map { "$_/node" } split /:/, $ENV{PATH} // '';
+my $DIST = "$FindBin::Bin/../runtime/dist";
+
+# A response the app gave, as t/js/fake-browser.cjs serves it
+sub served ($res) {
+    my %h = %{ $res->headers // {} };
+    return { status => $res->status, headers => { 'Content-Type' => $h{'Content-Type'} // 'application/json' }, body => $res->body };
+}
+
+# Runs a scenario in the fake browser (t/js/fake-browser.cjs), as t/24 and t/26 do
+sub browser ($name, $pages, $start, $scenario) {
+    SKIP: {
+        skip 'node is not installed', 1 unless $NODE;
+        my $dir = tempdir(CLEANUP => 1);
+        my %in = (lib => "$FindBin::Bin/js/fake-browser.cjs", dist => $DIST, start => $start, pages => $pages);
+        open my $fh, '>:raw', "$dir/scenario.cjs" or die $!;
+        print $fh 'const IN = ', $JSON->encode(\%in), ";\n", <<'JS', "(async () => {\n", $scenario, <<'JS';
+const assert = require('assert');
+const { installBrowser, settle } = require(IN.lib);
+const pages = IN.pages;
+console.error = () => {};
+const b = installBrowser(pages, IN.start);
+const { $, errors } = b;
+function start() { b.start(IN.dist); }
+const until = async (fn) => { for (let i = 0; i < 1000 && !fn(); i++) await settle(5); };
+JS
+})().then(() => { require('fs').writeSync(1, 'ok'); process.exit(0); }, (e) => { require('fs').writeSync(1, String((e && e.stack) || e)); process.exit(1); });
+JS
+        close $fh;
+        open my $out, '-|', $NODE, "$dir/scenario.cjs" or die "node: $!";
+        my $got = do { local $/; <$out> } // '';
+        close $out;
+        is($got, 'ok', $name);
+    }
+}
+sub page_of ($res) { { status => $res->status, headers => { 'Content-Type' => 'text/html; charset=utf-8' }, body => $res->body } }
+
 sub check_of (%files) { Lyn::Project->new(Lyn::Config->load(app_dir(\%files)))->check_all }
 sub app_of (%files)   { my $d = app_dir(\%files); eval { Lyn::Http::App->new(root => $d, dev => 0) } // "$@" }
 sub rpc ($app, $fn, $args = [], %o) {
@@ -131,6 +169,81 @@ subtest 'an admin() function a handler calls is a server function too, with its 
     );
     is((rpc($app, 'wipe'))[0], 401, 'a visitor is refused');
     is((rpc($app, 'wipe', [], user => { id => 1, role => 'ops' }))[0], 200, 'the ability may');
+};
+
+subtest 'eval { ... }; $msg = $@ if $@; and my $err = $@; work in the browser' => sub {
+    my $page = <<'LYNP';
+sub save_it($x) {
+    die "bad input\n" if $x;
+    return 1;
+}
+
+sub Index() {
+    my $msg = state('-');
+    return (<div>
+        <button id="a" onClick={sub { eval { save_it(1); }; $msg = $@ if $@; }}>a</button>
+        <button id="b" onClick={sub { $msg = 'x'; eval { save_it(0); }; my $e = $@; $msg = "[$e]"; }}>b</button>
+        <p id="msg">{$msg}</p>
+    </div>);
+}
+LYNP
+    like(check_of('ui/pages/index.lynp' => "sub Index() {\n    my \$m = state('');\n    return (<p onClick={sub { \$m = \$@; }}>x</p>);\n}\n")->{diagnostics}[0]{message},
+        qr/\$\@ is read where no eval/, '$@ with no eval before it is a compile error');
+    my $app = app_of('ui/pages/index.lynp' => $page);
+    my $html = $app->handle(Lyn::Http::Request->new(path => '/'));
+    my $bad = $app->handle(Lyn::Http::Request->new(method => 'POST', path => '/_lyn/rpc', headers => { 'x-lyn-rpc' => 1, 'content-type' => 'application/json' },
+        body => '{"fn":"save_it","args":[1]}'));
+    my $good = $app->handle(Lyn::Http::Request->new(method => 'POST', path => '/_lyn/rpc', headers => { 'x-lyn-rpc' => 1, 'content-type' => 'application/json' },
+        body => '{"fn":"save_it","args":[0]}'));
+    is($bad->status, 500, 'the server function dies');
+    my $pages = { '/' => page_of($html), '/_lyn/rpc' => served($bad), '/good' => served($good) };
+    browser('the error, then none', $pages, '/', <<'JS');
+start();
+await settle();
+$('#a').click();
+await until(() => $('#msg').textContent !== '-');
+assert.match($('#msg').textContent, /bad input|Internal server error/, 'postfix: $@ is the error');
+assert.deepStrictEqual(errors, [], 'nothing throws');
+pages['/_lyn/rpc'] = pages['/good'];
+$('#b').click();
+await until(() => $('#msg').textContent.startsWith('['));
+assert.strictEqual($('#msg').textContent, '[]', 'no error: $@ is empty');
+JS
+};
+
+subtest 'live() of job_progress() shows the progress a job publishes' => sub {
+    require Lyn::Queue;
+    Lyn::Queue->reset;
+    Lyn::Queue->define('import', sub ($payload, $job) { $job->progress(40, 'Imported 2/5'); return 1; });
+    my $app = app_of('ui/pages/jobs/[id].lynp' => <<'LYNP');
+sub JobPage($id) {
+    my $info = live("job:$id", job_progress($id));
+    return (<p id="job">{defined($info) ? "$info->{status} $info->{percent}%" : 'none'}</p>);
+}
+LYNP
+    my $id = Lyn::Queue->dispatch('import', {});
+    my $res = $app->handle(Lyn::Http::Request->new(path => "/jobs/$id"));
+    like($res->body, qr{id="job"[^>]*>(?:<!--[^>]*-->)?queued 0%<}, 'the page shows the queued job');
+    unlike($res->body, qr/"rpc":"job_progress"/, 'no RPC refreshes it');
+    ok(!$app->project->server_registry->has('job_progress'), 'job_progress is no server function');
+    my ($grant) = $res->body =~ /"grant":"([^"]+)"/;
+    ok($grant, 'the page has a grant for the job channel');
+
+    Lyn::Queue->work_next;
+    my $poll = $app->handle(Lyn::Http::Request->new(path => '/_lyn/live', query_string => "channels=job%3A$id&grants=$grant&since=0"));
+    is($poll->status, 200, 'the poll is allowed');
+    my ($ev) = reverse grep { $_->{channel} eq "job:$id" } @{ $JSON->decode($poll->body)->{events} };
+    is($ev->{payload}{percent}, 100, 'the event carries the progress') or diag $poll->body;
+
+    my $pages = { "/jobs/$id" => page_of($res), '/_lyn/live' => served($poll) };
+    browser('the page shows the progress', $pages, "/jobs/$id", <<'JS');
+const fetch_ = global.fetch;
+global.fetch = (u, o) => fetch_(String(u).startsWith('/_lyn/live') ? '/_lyn/live' : u, o);
+start();
+await settle();
+await until(() => $('#job').textContent !== 'queued 0%');
+assert.strictEqual($('#job').textContent, 'completed 100%');
+JS
 };
 
 done_testing;

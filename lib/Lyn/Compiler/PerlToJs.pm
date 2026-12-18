@@ -150,6 +150,8 @@ sub emit_handler ($self, $raw_code, $default_param = 'e') {
         $self->{locals}{$bare_p} = 1;
         # (`$e` / `$el` in a handler without a signature is the event / element)
         $param_list = $bare_p =~ /\A\w+\z/ ? "\$$bare_p" : $default_param;
+        # (unless the handler declares a `my $e` of its own: JS can't `let` a name its function takes)
+        $param_list = '__ev' if $bare_p =~ /\A\w+\z/ && $body_raw =~ /\bmy\s*(?:\(\s*[^)]*)?\$\Q$bare_p\E\b/;
     }
 
     my $body_js = $self->emit_block_body($body_raw, return_last => ($default_param eq 'el' ? 1 : 0));
@@ -305,6 +307,7 @@ sub _let ($self, $name) {
 
 sub emit_block_body ($self, $raw, %opts) {
     local $self->{scope} = {};
+    local $self->{eval_err} = $self->{eval_err};    # (the JS variable that holds $@ after an eval of this block)
     my $return_last = $opts{return_last} ? 1 : 0;
     my $stmts = Lyn::Compiler::Analyzer::_split_top_statements($raw);
     return '' unless @$stmts;
@@ -341,6 +344,12 @@ sub emit_block_body ($self, $raw, %opts) {
                 $catch = (defined($err_var) ? "let \$$err_var = (__err && __err.message ? __err.message : String(__err)); " : '')
                     . $self->emit_stmt($if);
                 $i++;
+            } elsif (grep { /\$\@/ } @$stmts[ $i + 1 .. $n - 1 ]) {
+                # `eval { ... }; $msg = $@ if $@;`, `my $err = $@;`...: $@ is the error of this eval for the statements after it
+                my $var = '__eval_err' . ++$self->{eval_seq};
+                $self->{eval_err} = $var;
+                push @out, "let $var = null; try { $try_body } catch (__err) { $var = __err; }";
+                next;
             }
             push @out, "try { $try_body } catch (__err) { $catch }";
             next;
@@ -1129,7 +1138,10 @@ sub _transpile_tokens ($self, $code) {
 
         # `$@` error variable in catch block
         if ($rest =~ /\A\$\@/) {
-            $out .= '(__err && __err.message ? __err.message : String(__err))';
+            my $v = $self->{in_catch} ? '__err' : $self->{eval_err};
+            $self->_fail('$@ is read where no eval { ... } before it in this block sets it: write eval { ... }; if ($@) { ... }')
+                unless defined $v;
+            $out .= "($v ? ($v.message ? $v.message : String($v)) : '')";
             $i += 2;
             next;
         }

@@ -521,6 +521,47 @@ subtest 'middleware(...) on a page, a layout, an endpoint and a server function'
     %Lyn::Http::App::NAMED_MIDDLEWARE = ();
 };
 
+subtest 'server context: a value per request, server_only, allow, strict' => sub {
+    require Lyn::Context;
+    Lyn::Context->reset;
+    Lyn::Context->define('plan', resolve => sub ($req, $user) { $user ? 'GOLD-PLAN' : 'FREE-PLAN' }, allow => ['billing']);
+    Lyn::Context->define('tenant', default => 'TENANT-7', server_only => 1);
+    my $page = <<'LYNP';
+sub Index() {
+    my $plan   = context('plan', 'none');
+    my $tenant = context('tenant', 'none');
+    my $theme  = context('theme', 'light');
+    my $n = state(0);
+    return (<p onClick={sub { $n++; }}>{$plan} {$tenant} {$theme} {$n}</p>);
+}
+LYNP
+    my $app = app_of('ui/pages/index.lynp' => $page);
+    $app->middleware(dark => sub ($req, $next) { Lyn::Context->set('theme', 'DARK-THEME'); $next->($req) });
+    my $html = get($app, '/')->body;
+    like($html =~ s/<!--.*?-->//gr, qr/FREE-PLAN TENANT-7 light/, 'the server renders the resolved and default values');
+    unlike($html =~ s/<p[^>]*>.*?<\/p>//sr, qr/TENANT-7|FREE-PLAN/, 'server_only, and a user allow refuses: not in the page state');
+    $html = get($app, '/', user => { id => 1, roles => ['billing'] })->body;
+    like($html, qr/GOLD-PLAN/, 'per request: resolved for the user');
+    like($html =~ s/<p[^>]*>.*?<\/p>//sr, qr/GOLD-PLAN/, 'allowed: in the state');
+    unlike($html =~ s/<p[^>]*>.*?<\/p>//sr, qr/TENANT-7/, 'server_only never');
+
+    my $app2 = app_of('ui/pages/index.lynp' => "middleware('dark');\n$page");
+    $app2->middleware(dark => sub ($req, $next) { Lyn::Context->set('theme', 'DARK-THEME'); $next->($req) });
+    like(get($app2, '/')->body, qr/DARK-THEME/, 'Lyn::Context->set in a middleware');
+    unlike(get($app, '/')->body, qr/DARK-THEME/, 'for that request only');
+
+    Lyn::Context->strict(1);
+    {
+        local $SIG{__WARN__} = sub {};
+        open(my $save, '>&', \*STDERR); open(STDERR, '>', '/dev/null');
+        my $res = get($app, '/');
+        open(STDERR, '>&', $save);
+        is($res->status, 500, 'strict: an undefined key is an error');
+    }
+    like(eval { Lyn::Runtime::ContextStore->new->get('theme'); 1 } ? '' : $@, qr/context\('theme'\) is not defined/, 'which says so');
+    Lyn::Context->reset;
+};
+
 # A loopback SMTP server on $port that offers STARTTLS (with $cert/$key) and AUTH PLAIN LOGIN, for $n sessions.
 # Writes each session's commands and message to $log.
 sub smtp_server ($port, $n, $log, $cert, $key) {
@@ -569,8 +610,8 @@ subtest 'mail: STARTTLS, AUTH, text and HTML, attachments, queue => 1' => sub {
     require Lyn::Mail;
     my $dir = tempdir(CLEANUP => 1);
     my ($cert, $key) = ("$dir/cert.pem", "$dir/key.pem");
-    system('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', $key, '-out', $cert, '-days', '1',
-        '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1') == 0 or plan skip_all => 'no openssl';
+    system("openssl req -x509 -newkey rsa:2048 -nodes -keyout '$key' -out '$cert' -days 1 -subj /CN=127.0.0.1 "
+        . "-addext subjectAltName=IP:127.0.0.1 >/dev/null 2>&1") == 0 or plan skip_all => 'no openssl';
     eval { require IO::Socket::SSL; 1 } or plan skip_all => 'IO::Socket::SSL is not installed';
     my $log = "$dir/smtp.log";
     my $pid = smtp_server(4741, 2, $log, $cert, $key) or plan skip_all => 'port 4741 is taken';

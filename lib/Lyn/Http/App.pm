@@ -235,6 +235,7 @@ sub handle ($self, $req) {
     local $Lyn::Permissions::RESOLVER         = $Lyn::Permissions::RESOLVER;
     local $Lyn::Permissions::GRANTED_OVERRIDE = $Lyn::Permissions::GRANTED_OVERRIDE;
     local $Lyn::Runtime::Page::CURRENT;
+    local %Lyn::Runtime::ContextStore::REQUEST = ();    # (Lyn::Context->set: this request's)
     Lyn::Auth->clear_cache;
     $req->trust_proxies($self->{config}->trusted_proxies);
     # A JSON body is decoded only up to max_json_body (decoding costs about a CPU-second per MB)

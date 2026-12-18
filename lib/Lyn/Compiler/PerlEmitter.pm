@@ -186,7 +186,7 @@ sub _emit_component ($self, $comp) {
         push @header, "    my \%__lyn_live = ();";
         # What the server decided (the conditions that read no state), values kept for later, and what the browser
         # code of the rendered markup reads
-        push @header, "    my (\@__lyn_c, \%__lyn_v, \%__lyn_cap);";
+        push @header, "    my (\@__lyn_c, \%__lyn_v, \%__lyn_cap, \%__lyn_ctxkey);";
         push @header, "    my \$__lyn_title = Lyn::Runtime::Page->title;" if $self->_sets_title($plan);
     }
 
@@ -239,6 +239,9 @@ sub _finish_sub ($self, $name, $state_names, $title) {
         "            my \$__meta = \$${pkg}::__LYN_META{'$name'} || {};",
         '            my %__state;',
         (map { "            \$__state{'$_'} = \$$_ if \$__got{'s.$_'};" } @$state_names),
+        '            # (a context value the policy of its key keeps from this user: see Lyn::Context)',
+        '            $__state{$_} = Lyn::Runtime::ContextStore->client_value($__lyn_ctxkey{$_}, $__state{$_}, $__lyn_ctx->user)',
+        '                for grep { exists $__state{$_} } keys %__lyn_ctxkey;',
         '            delete $__lyn_live{$_} for grep { !$__got{"s.$_"} } keys %__lyn_live;',
         '            $__lyn_ctx->register_island(',
         '                id      => $__lyn_id,',
@@ -484,6 +487,7 @@ sub _emit_statement ($self, $n, $plan) {
         my $key_code = $n->{parts}[0] // "''";
         my $def_code = $n->{parts}[1] // 'undef';
         return ("    \$$vn = (\$__lyn_ctx ? \$__lyn_ctx->context_store->get($key_code, $def_code) : ($def_code));",
+            ($plan->{is_interactive} ? ("    \$__lyn_ctxkey{'$vn'} = ($key_code);") : ()),
             "    \$__lyn_ctx->context_store->set($key_code, \$$vn) if \$__lyn_ctx && !\$__lyn_ctx->context_store->exists_key($key_code);");
     }
     # `my $x = live('chan', fn(...));` or `my $x = live(fn(...));`

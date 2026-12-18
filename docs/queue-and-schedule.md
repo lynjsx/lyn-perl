@@ -46,6 +46,14 @@ sub JobBanner($job_id = '') {
 }
 ```
 
+`job_progress($id)` reads the job's file, and the page takes the progress from the job's events: no RPC. With a worker in another process, share the events:
+
+```perl
+# bootstrap.pl
+Lyn::Queue->use_directory('storage/queue');
+Lyn::Runtime::LiveHub->global->use_directory('storage/live');
+```
+
 ## Running the Worker
 
 ```bash

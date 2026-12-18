@@ -302,4 +302,60 @@ subtest 'MySQL/MariaDB and PostgreSQL through a DBI handle' => sub {
     like($sqlite->{native}{log}[-1], qr/sqlite_master/, 'and reads sqlite_master');
 };
 
+subtest 'a job that lynp queue:work runs shows its progress in the web process' => sub {
+    require Lyn::Queue;
+    require Lyn::Runtime::LiveHub;
+    my $boot = <<'PL';
+use feature 'signatures';
+no warnings 'experimental::signatures';
+use File::Basename qw(dirname);
+use Lyn::Queue;
+use Lyn::Runtime::LiveHub;
+my $root = dirname(__FILE__);
+Lyn::Queue->use_directory("$root/storage/queue");
+Lyn::Runtime::LiveHub->global->use_directory("$root/storage/live");
+Lyn::Queue->define('import', sub ($payload, $job) { $job->progress(40, 'Imported 2/5'); return 1; });
+1;
+PL
+    my $page = <<'LYNP';
+sub JobPage($id) {
+    my $info = live("job:$id", job_progress($id));
+    return (<p id="job">{defined($info) ? "$info->{status} $info->{percent}% $info->{message}" : 'none'}</p>);
+}
+LYNP
+    my $dir = app_dir({ 'bootstrap.pl' => $boot, 'ui/pages/jobs/[id].lynp' => $page });
+    Lyn::Runtime::LiveHub->reset;
+    my $app = Lyn::Http::App->new(root => $dir, dev => 0);
+    my $id = Lyn::Queue->dispatch('import', {});
+    my $res = $app->handle(Lyn::Http::Request->new(path => "/jobs/$id"));
+    like($res->body, qr{>(?:<!--[^>]*-->)?queued 0% Queued<}, 'queued');
+    my ($grant) = $res->body =~ /"grant":"([^"]+)"/;
+    my $cursor = Lyn::Runtime::LiveHub->global->cursor;
+
+    my $out = `$^X -I$FindBin::Bin/../lib $FindBin::Bin/../bin/lynp queue:work $dir --once 2>&1`;
+    like($out, qr/Processed 1 job/, 'the worker, another process, runs it') or diag $out;
+
+    my $poll = $app->handle(Lyn::Http::Request->new(path => '/_lyn/live', query_string => "channels=job%3A$id&grants=$grant&since=$cursor"));
+    my @ev = grep { $_->{channel} eq "job:$id" } @{ $JSON->decode($poll->body)->{events} };
+    is_deeply([ map { "$_->{payload}{status} $_->{payload}{percent}" } @ev ], [ 'running 0', 'running 40', 'completed 100' ],
+        "the web process's poll gets the worker's events") or diag $poll->body;
+    like($app->handle(Lyn::Http::Request->new(path => "/jobs/$id"))->body, qr{>(?:<!--[^>]*-->)?completed 100% Imported 2/5<},
+        'a new render reads the job file');
+    Lyn::Runtime::LiveHub->reset;
+    Lyn::Queue->reset;
+};
+
+subtest 'the live log keeps its last events when it rotates' => sub {
+    my $dir = tempdir(CLEANUP => 1);
+    my $a = Lyn::Runtime::LiveHub->new(max_events => 5)->use_directory($dir, max_bytes => 300);
+    my $b = Lyn::Runtime::LiveHub->new(max_events => 5)->use_directory($dir, max_bytes => 300);
+    $a->notify('c', { n => $_ }) for 1 .. 20;
+    is($b->cursor, 20, 'the other hub sees every id');
+    is_deeply([ map { $_->{payload}{n} } @{ $b->since(15, ['c']) } ], [ 16 .. 20 ], 'and the last events');
+    $b->notify('c', { n => 21 });
+    is_deeply([ map { $_->{payload}{n} } @{ $a->since(19, ['c']) } ], [ 20, 21 ], 'both ways');
+    ok(-s "$dir/events.log" < 1000, 'the log stays small');
+    is((stat "$dir/events.log")[2] & 0777, 0600, 'owner-only');
+};
+
 done_testing;

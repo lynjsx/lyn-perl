@@ -140,7 +140,14 @@ sub update_progress ($self, $id, %opts) {
 }
 
 sub progress ($self, $id) {
-    my $rec = $self->{jobs}{$id} or return undef;
+    # A worker process (`lynp queue:work`) runs the job and writes its file: that file is the job's progress
+    if (defined($self->{storage_dir}) && defined($id) && $id =~ /\Ajob_[0-9a-f]+\z/) {
+        if (my $disk = $self->_read_job("$id.json")) {
+            if (my $mine = $self->{jobs}{$id}) { %$mine = %$disk; }    # (in place: a running job holds its record)
+            else { $self->{jobs}{$id} = $disk; push @{ $self->{order} }, $id; }
+        }
+    }
+    my $rec = $self->{jobs}{$id // ''} or return undef;
     # Browsers get this (job_progress, the live channels). An error text may name hosts, paths or values: production
     # only says that the job failed. failed_jobs() has the text.
     my ($error, $message) = @$rec{qw(error message)};

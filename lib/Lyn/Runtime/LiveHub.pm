@@ -134,7 +134,102 @@ sub _user_key ($user) {
     return 'any';
 }
 
+# Several processes (a `lynp queue:work` worker, `lynp schedule:run`, Starman workers) share their events through a
+# directory: each event is a line of `events.log`, numbered under a lock, and every hub reads the lines it hasn't seen
+# before it answers. Without it, the events stay in the process that published them.
+sub use_directory ($self, $dir, %opts) {
+    require File::Path;
+    File::Path::make_path($dir, { mode => 0700 }) unless -d $dir;
+    die "LiveHub->use_directory: $dir is not a directory\n" unless -d $dir;
+    $self->{dir}       = $dir;
+    $self->{log_max}   = $opts{max_bytes} // 1_048_576;    # (then the log keeps its last max_events events)
+    $self->{log_pos}   = 0;
+    $self->{log_ino}   = undef;
+    $self->{events}    = [];
+    $self->{cursor}    = 0;
+    $self->_sync;
+    return $self;
+}
+
+sub directory ($self) { $self->{dir} }
+
+my $JSON_LINE;
+sub _json_line () { $JSON_LINE //= do { require JSON::PP; JSON::PP->new->utf8(1)->canonical(1)->allow_nonref(1)->allow_blessed(1)->convert_blessed(1) } }
+
+sub _with_lock ($self, $cb) {
+    require Fcntl;
+    my $path = "$self->{dir}/events.lock";
+    sysopen(my $lock, $path, Fcntl::O_RDWR() | Fcntl::O_CREAT() | Fcntl::O_NOFOLLOW(), 0600) or die "LiveHub lock failed: $!\n";
+    flock($lock, Fcntl::LOCK_EX()) or die "LiveHub lock failed: $!\n";
+    my @r = $cb->();
+    close $lock;
+    return wantarray ? @r : $r[0];
+}
+
+# Reads the events other processes (and this one) appended since the last read
+sub _sync ($self) {
+    return unless defined $self->{dir};
+    my $path = "$self->{dir}/events.log";
+    open(my $fh, '<:raw', $path) or return;
+    my @st = stat($fh);
+    if (!defined($self->{log_ino}) || $self->{log_ino} != $st[1] || $st[7] < $self->{log_pos}) {
+        $self->{log_ino} = $st[1];    # (a new or rotated log: read it again, keeping only the events not yet seen)
+        $self->{log_pos} = 0;
+    }
+    return if $st[7] == $self->{log_pos};
+    seek($fh, $self->{log_pos}, 0);
+    while (defined(my $line = <$fh>)) {
+        last unless $line =~ /\n\z/;    # (a line being written)
+        $self->{log_pos} += length($line);
+        my $ev = eval { _json_line()->decode($line) };
+        next unless ref($ev) eq 'HASH' && defined($ev->{id}) && $ev->{id} > $self->{cursor};
+        push @{ $self->{events} }, $ev;
+        $self->{cursor} = $ev->{id};
+    }
+    close $fh;
+    $self->_trim;
+    return;
+}
+
+sub _trim ($self) {
+    if (@{ $self->{events} } > $self->{max_events}) {
+        splice(@{ $self->{events} }, 0, @{ $self->{events} } - $self->{max_events});
+    }
+}
+
+sub _append ($self, $channel, $payload) {
+    return $self->_with_lock(sub {
+        my $path = "$self->{dir}/events.log";
+        my $last = 0;
+        if (open(my $seq, '<', "$self->{dir}/events.seq")) { $last = int(<$seq> // 0); close $seq; }
+        my $ev = { id => $last + 1, channel => "$channel", payload => $payload, ts => int(time() * 1000) };
+        my $line = _json_line()->encode($ev) . "\n";
+        if (-e $path && -s _ > $self->{log_max}) {    # rotate: keep the last events
+            $self->_sync;
+            my $tmp = "$path.tmp$$";
+            open(my $out, '>:raw', $tmp) or die "LiveHub log failed: $!\n";
+            chmod 0600, $tmp;
+            print $out _json_line()->encode($_) . "\n" for @{ $self->{events} };
+            close $out;
+            rename($tmp, $path) or die "LiveHub log failed: $!\n";
+        }
+        require Fcntl;
+        sysopen(my $fh, $path, Fcntl::O_WRONLY() | Fcntl::O_APPEND() | Fcntl::O_CREAT() | Fcntl::O_NOFOLLOW(), 0600)
+            or die "LiveHub log failed: $!\n";
+        binmode($fh, ':raw');
+        print $fh $line;
+        close $fh;
+        open(my $seq, '>', "$self->{dir}/events.seq.tmp$$") or die "LiveHub log failed: $!\n";
+        print $seq $ev->{id};
+        close $seq;
+        rename("$self->{dir}/events.seq.tmp$$", "$self->{dir}/events.seq") or die "LiveHub log failed: $!\n";
+        $self->_sync;
+        return $ev;
+    });
+}
+
 sub notify ($self, $channel, $payload = undef) {
+    return $self->_append($channel, $payload) if defined $self->{dir};
     $self->{cursor}++;
     my $ev = {
         id      => $self->{cursor},
@@ -143,17 +238,16 @@ sub notify ($self, $channel, $payload = undef) {
         ts      => int(time() * 1000),
     };
     push @{ $self->{events} }, $ev;
-    if (@{ $self->{events} } > $self->{max_events}) {
-        splice(@{ $self->{events} }, 0, @{ $self->{events} } - $self->{max_events});
-    }
+    $self->_trim;
     return $ev;
 }
 
-sub cursor ($self) { $self->{cursor} }
+sub cursor ($self) { $self->_sync; $self->{cursor} }
 
 # Events after `$after_cursor` on the given channels. An empty channel list matches nothing: callers must
 # name (and be authorized for) every channel they read.
 sub since ($self, $after_cursor, $channels = []) {
+    $self->_sync;
     my %want = map { $_ => 1 } @{ $channels // [] };
     return [] unless %want;
     my @matched;
@@ -166,11 +260,13 @@ sub since ($self, $after_cursor, $channels = []) {
 }
 
 sub etag_for ($self, $channels = []) {
+    $self->_sync;
     my $key = join(',', sort @$channels) . ':' . $self->{cursor};
     return '"' . substr(sha1_hex($key), 0, 16) . '"';
 }
 
 sub stats ($self) {
+    $self->_sync;
     my %by_ch;
     for my $ev (@{ $self->{events} }) {
         $by_ch{ $ev->{channel} }++;

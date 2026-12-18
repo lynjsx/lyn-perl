@@ -1,3 +1,5 @@
+package Coop::Ui::Pages;
+
 sub coop_decide_loan($loan_id, $decision) {
     return Coop::Store->decide_loan($loan_id, $decision);
 }

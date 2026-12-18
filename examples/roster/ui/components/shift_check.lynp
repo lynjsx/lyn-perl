@@ -1,0 +1,28 @@
+package Roster::Ui::Components;
+
+sub check_shift_length($hours) {
+    return $hours >= 9 ? "Too long: split this shift" : "Allowed, with a 30-minute break";
+}
+
+# Asks the server with check_shift_length() and shows the answer: the if follows the state in the browser.
+sub ShiftCheck() {
+    my $hours = state(4);
+    my $answer = state('');
+
+    if ($answer ne '') {
+        return (
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>{$answer}</strong>
+                {" "}<button type="button" class="btn btn-sm" onClick={sub { $answer = ''; }}>Change</button>
+            </div>
+        );
+    }
+    return (
+        <div class="card" style="display:block;margin-top:16px;padding:16px">
+            <strong>Shift length:</strong> {$hours} hours
+            {" "}<button type="button" class="btn btn-sm" disabled={$hours <= 4} onClick={sub { $hours = $hours - 1; }}>Less</button>
+            {" "}<button type="button" class="btn btn-sm" onClick={sub { $hours = $hours + 1; }}>More</button>
+            {" "}<button type="button" class="btn btn-sm btn-primary" onClick={sub { $answer = check_shift_length($hours); }}>Check the rules</button>
+        </div>
+    );
+}

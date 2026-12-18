@@ -1,3 +1,5 @@
+package Site::Ui::Pages;
+
 sub NotFound($path = '') {
     Page->title('Page Not Found — Tea & Craft');
     return (

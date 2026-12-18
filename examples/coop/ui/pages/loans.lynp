@@ -1,3 +1,5 @@
+package Coop::Ui::Pages;
+
 sub coop_apply_loan($loan_type, $principal, $term_months, $comaker_id, $purpose = '') {
     return Coop::Store->apply_loan($loan_type, $principal, $term_months, $comaker_id, $purpose);
 }
@@ -145,6 +147,7 @@ sub Loans() {
                     </div>
                 </form>
             </div>
+            <CoMakerCheck />
         </section>
     );
 }

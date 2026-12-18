@@ -1,3 +1,5 @@
+package Roster::Ui::Pages;
+
 sub roster_switch_persona($staff_id) {
     return Roster::Store->set_active_user($staff_id);
 }

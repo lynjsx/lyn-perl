@@ -1,0 +1,28 @@
+package Site::Ui::Components;
+
+sub quote_delivery($items) {
+    return $items >= 5 ? "Free delivery in 2 days" : "Delivery in 2 days for \$4";
+}
+
+# Asks the server with quote_delivery() and shows the answer: the if follows the state in the browser.
+sub DeliveryQuote() {
+    my $items = state(1);
+    my $answer = state('');
+
+    if ($answer ne '') {
+        return (
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>{$answer}</strong>
+                {" "}<button type="button" class="btn btn-sm" onClick={sub { $answer = ''; }}>Change</button>
+            </div>
+        );
+    }
+    return (
+        <div class="card" style="display:block;margin-top:16px;padding:16px">
+            <strong>Delivery:</strong> {$items} items
+            {" "}<button type="button" class="btn btn-sm" disabled={$items <= 1} onClick={sub { $items = $items - 1; }}>Less</button>
+            {" "}<button type="button" class="btn btn-sm" onClick={sub { $items = $items + 1; }}>More</button>
+            {" "}<button type="button" class="btn btn-sm btn-primary" onClick={sub { $answer = quote_delivery($items); }}>Ask the shop</button>
+        </div>
+    );
+}

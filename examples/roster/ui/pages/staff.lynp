@@ -1,3 +1,5 @@
+package Roster::Ui::Pages;
+
 sub roster_add_staff($name, $email, $dept_code, $role, $title, $skills = '') {
     return Roster::Store->add_staff($name, $email, $dept_code, $role, $title, $skills);
 }
@@ -164,6 +166,7 @@ sub StaffDirectory() {
                     </article>
                 } @{$filtered}}
             </div>
+            <ShiftCheck />
         </section>
     );
 }

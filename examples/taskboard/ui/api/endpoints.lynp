@@ -1,3 +1,5 @@
+package Taskboard::Ui::Api;
+
 # Live task board KPIs and upload counters
 admin(group => 'Dashboard', type => 'stats', title => 'Board KPIs', order => 1);
 route('/api/stats', methods => ['GET']);

@@ -137,6 +137,73 @@ sub use ($self, $mw) {
     return $self;
 }
 
+# Named middleware, for the pages, layouts, endpoints and server functions that ask for it with middleware('name'):
+# `$app->middleware(audit => sub ($req, $next) { ...; return $next->($req) })`, or for every app (bootstrap.pl)
+# `Lyn::Http::App->define_middleware(audit => sub ...)`
+our %NAMED_MIDDLEWARE;
+sub define_middleware ($class, %pairs) {
+    for my $name (keys %pairs) {
+        die "middleware $name: a code ref\n" unless ref($pairs{$name}) eq 'CODE';
+        $NAMED_MIDDLEWARE{$name} = $pairs{$name};
+    }
+    return $class;
+}
+sub middleware ($self, %pairs) {
+    for my $name (keys %pairs) {
+        die "middleware $name: a code ref\n" unless ref($pairs{$name}) eq 'CODE';
+        $self->{named_middleware}{$name} = $pairs{$name};
+    }
+    return $self;
+}
+
+# $final->($req) wrapped in the named middleware, the first name outermost. An unknown name fails closed (500).
+sub _with_middleware ($self, $names, $req, $final) {
+    my $next = $final;
+    for my $name (reverse @{ $names // [] }) {
+        my $mw = $self->{named_middleware}{$name} // $NAMED_MIDDLEWARE{$name}
+            // die Lyn::HttpError->new("middleware('$name') is not registered", status => 500);
+        my $inner = $next;
+        $next = sub ($r) {
+            my $res = $mw->($r, $inner);
+            return blessed($res) && $res->isa('Lyn::Http::Response') ? $res : Lyn::Http::Response->json($res);
+        };
+    }
+    return $next->($req);
+}
+
+# A server function's middleware: it runs the call where the middleware calls $next; one that answers itself refuses
+# the call with its status (and its body's error, if any)
+sub _rpc_middleware ($self, $req) {
+    return sub ($names, $call) {
+        my ($called, $result);
+        my $res = $self->_with_middleware($names, $req, sub ($r) { $called = 1; $result = $call->(); Lyn::Http::Response->json({ ok => 1 }) });
+        return $result if $called;
+        my $msg = eval { JSON::PP::decode_json($res->body)->{error} } // ($res->status == 401 ? 'Authentication required' : 'Forbidden');
+        die Lyn::HttpError->new($msg, status => $res->status >= 400 ? $res->status : 403);
+    };
+}
+
+# A page's props: its route parameters, and the query parameters its component takes. params(...) types them: a
+# route parameter that isn't of its type is no match (undef), a query parameter a 400 (its message as the 2nd value).
+sub _page_props ($self, $route, $params, $req) {
+    my $comp = $self->{project}->components->{ $route->{comp} } // return ($params);
+    my %props = %{ $params // {} };
+    my $q = $req->query;
+    for my $p (@{ $comp->{params} // [] }) {
+        my $n = $p->{name};
+        $props{$n} = $q->{$n} if !exists($props{$n}) && exists($q->{$n}) && $n ne 'children';
+    }
+    my $types = $comp->{param_types} or return (\%props);
+    for my $n (sort keys %$types) {
+        next unless exists $props{$n};
+        my ($ok, $v) = Lyn::Runtime::ServerRegistry->coerce($types->{$n}, $props{$n});
+        return (undef) if !$ok && exists $params->{$n};
+        return (undef, "$n must be " . Lyn::Runtime::ServerRegistry::_type_name($types->{$n})) unless $ok;
+        $props{$n} = $v;
+    }
+    return (\%props);
+}
+
 sub from_dir ($class, $dir = '.', %overrides) {
     my $cfg = Lyn::Config->load($dir, %overrides);
     return $class->new(config => $cfg);
@@ -350,6 +417,8 @@ sub _dispatch ($self, $req) {
     my ($ep, $ep_params) = $self->{project}->match_endpoint($method, $path);
     if ($ep) {
         $req->route_params($ep_params);
+        return $self->_with_middleware($ep->{middleware}, $req, sub ($r) { $self->_handle_endpoint($ep, $ep_params, $r) })
+            if @{ $ep->{middleware} // [] };
         return $self->_handle_endpoint($ep, $ep_params, $req);
     }
 
@@ -362,24 +431,32 @@ sub _dispatch ($self, $req) {
     # 9. File-based & route-annotated `.lynp` pages
     if ($method eq 'GET' || $method eq 'HEAD') {
         my ($route, $params) = $self->{project}->match_page($path);
-        if ($route) {
+        my ($props, $bad) = $route ? $self->_page_props($route, $params, $req) : ();
+        if ($route && ($props || defined $bad)) {
             if (my $deny = $self->_page_guard($route, $req)) {
                 return $deny;
             }
+            return Lyn::Http::Response->html('<!doctype html><title>400</title><h1>400 Bad Request</h1><p>'
+                . Lyn::Runtime::Helpers::_lyn_esc($bad) . '</p>', status => 400) if defined $bad;
             $self->_throttle_page($route, $req);
-            my $out = $self->{project}->render_page(
-                $route,
-                $params,
-                path    => $path,
-                query   => $req->query,
-                user    => $req->user,
-                request => $req,
-            );
-            if ($out->{redirect}) {
-                # Page->redirect already refused external targets unless the page allowed them
-                return Lyn::Http::Response->redirect($out->{redirect}[0], status => $out->{redirect}[1], allow_external => 1);
-            }
-            return Lyn::Http::Response->html($out->{html}, status => $out->{status}, headers => $out->{headers});
+            my $render = sub ($r) {
+                my $out = $self->{project}->render_page(
+                    $route,
+                    $props,
+                    path    => $path,
+                    query   => $r->query,
+                    user    => $r->user,
+                    request => $r,
+                );
+                if ($out->{redirect}) {
+                    # Page->redirect already refused external targets unless the page allowed them
+                    return Lyn::Http::Response->redirect($out->{redirect}[0], status => $out->{redirect}[1], allow_external => 1);
+                }
+                return Lyn::Http::Response->html($out->{html}, status => $out->{status}, headers => $out->{headers});
+            };
+            my $comps = $self->{project}->components;
+            my @mw = map { @{ ($comps->{$_} // {})->{middleware} // [] } } @{ $route->{layouts} // [] }, $route->{comp};
+            return @mw ? $self->_with_middleware(\@mw, $req, $render) : $render->($req);
         }
     }
 
@@ -578,6 +655,7 @@ sub _handle_rpc ($self, $req) {
                         client_ip => $req->remote_addr,
                         admin_waived => $waived,
                         service   => $req->{lyn_service_call},
+                        middleware => $self->_rpc_middleware($req),
                     );
                 });
             };
@@ -603,6 +681,7 @@ sub _handle_rpc ($self, $req) {
             client_ip => $req->remote_addr,
             admin_waived => $waived,
             service   => $req->{lyn_service_call},
+            middleware => $self->_rpc_middleware($req),
         );
     });
 
@@ -743,6 +822,19 @@ sub _handle_endpoint ($self, $ep, $params, $req) {
         while (@call_args && !$present[-1]) {
             pop @call_args;
             pop @present;
+        }
+        # params(id => 'int', ...): a path part not of its type is no such resource (404), any other argument a 400
+        if (my $types = $ep->{param_types}) {
+            my @p = @{ $ep->{fn_params} // [] };
+            for my $i (0 .. $#call_args) {
+                next unless $present[$i];
+                my $n = ($p[$i] // {})->{name} // next;
+                my $t = $types->{$n} or next;
+                my ($ok, $v) = Lyn::Runtime::ServerRegistry->coerce($t, $call_args[$i]);
+                die Lyn::HttpError->new(exists $params->{$n} ? 'Not found' : "$n must be " . Lyn::Runtime::ServerRegistry::_type_name($t),
+                    status => exists $params->{$n} ? 404 : 400) unless $ok;
+                $call_args[$i] = $v;
+            }
         }
         return $ep->{sub}->(@call_args);
     });

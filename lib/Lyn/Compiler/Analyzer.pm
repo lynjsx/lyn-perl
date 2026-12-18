@@ -23,6 +23,8 @@ my %BAD_ARGS = (
     permission => "permission(...) takes one key written as a string, then options: permission('tasks.edit', label => 'Edit')",
     rate_limit => 'rate_limit takes numbers: rate_limit(max => 20, per => 60)',
     admin      => "admin(...): the guard is called ability and is written as a string: admin(ability => 'ops')",
+    params     => "params(...) gives each argument a type, written as a string: params(id => 'int', page => 'int', q => 'str') (int, num, bool, str)",
+    middleware => "middleware(...) takes the names of middleware registered with \$app->middleware(name => sub { ... }), as strings: middleware('audit')",
 );
 
 sub new ($class, $source, %opts) {
@@ -42,6 +44,7 @@ sub analyze ($self) {
     my (@components, @functions, @top_level);
     my ($pending_route, $pending_auth, $pending_rate, $pending_admin, $pending_doc);
     my @pending_perms;
+    my %pending_more;    # params => { name => type }, middleware => [names]
 
     my $pos = 0;
     my $len = length($src);
@@ -53,7 +56,7 @@ sub analyze ($self) {
     };
     my $need_sub = sub () {
         my ($kw) = (defined $pending_auth ? 'auth' : (), @pending_perms ? 'permission' : (), defined $pending_route ? 'route' : (),
-            defined $pending_rate ? 'rate_limit' : (), defined $pending_admin ? 'admin' : ());
+            defined $pending_rate ? 'rate_limit' : (), defined $pending_admin ? 'admin' : (), sort keys %pending_more);
         $fail->("$kw(...) must stand directly above the sub it is for, with only other annotations and comments between") if $kw;
     };
 
@@ -100,7 +103,7 @@ sub analyze ($self) {
         }
 
         # Top-level annotations right above `sub`: route(...); auth(...); rate_limit(...); admin(...); permission(...);
-        if ($rest =~ /\A(route|auth|rate_limit|admin|permission)\b(?!\s*=)/) {
+        if ($rest =~ /\A(route|auth|rate_limit|admin|permission|params|middleware)\b(?!\s*=)/) {
             my $kw = $1;
             my ($stmt, $end_pos) = _read_statement($src, $pos);
             $fail->("Write $kw(...); with parentheses and nothing after them") unless $stmt =~ /\A\w+\s*\(.*\)\s*;?\s*\z/s;
@@ -112,6 +115,8 @@ sub analyze ($self) {
             elsif ($kw eq 'rate_limit')   { $pending_rate  = $ann; }
             elsif ($kw eq 'admin')        { $pending_admin = $ann; }
             elsif ($kw eq 'permission')   { push @pending_perms, $ann if defined $ann; }
+            elsif ($kw eq 'params')       { $pending_more{params} = { %{ $pending_more{params} // {} }, %$ann }; }
+            elsif ($kw eq 'middleware')   { push @{ $pending_more{middleware} }, @$ann; }
             $pos = $end_pos;
             next;
         }
@@ -145,6 +150,8 @@ sub analyze ($self) {
                     permissions => [@pending_perms],
                     doc         => $pending_doc // '',
                 );
+                $comp->{param_types} = $pending_more{params};
+                $comp->{middleware}  = $pending_more{middleware} // [];
                 push @components, $comp;
             } else {
                 push @functions, {
@@ -162,8 +169,17 @@ sub analyze ($self) {
                     doc                  => $pending_doc // '',
                     called_from_handlers => 0,
                     can_run_in_browser   => 0,
+                    param_types          => $pending_more{params},
+                    middleware           => $pending_more{middleware} // [],
                 };
             }
+            if (my $types = $pending_more{params}) {    # (a type for an argument the sub doesn't take would check nothing)
+                my %have = map { $_->{name} => 1 } @$params;
+                my ($stray) = grep { !$have{$_} } sort keys %$types;
+                die Lyn::CompileError->new("params(...) names $stray, which $name does not take", file => $self->{file}, line => $line, col => 1)
+                    if defined $stray;
+            }
+            %pending_more = ();
 
             ($pending_route, $pending_auth, $pending_rate, $pending_admin, $pending_doc) = (undef, undef, undef, undef, undef);
             @pending_perms = ();
@@ -175,6 +191,7 @@ sub analyze ($self) {
         $need_sub->();
         ($pending_route, $pending_auth, $pending_rate, $pending_admin, $pending_doc) = (undef, undef, undef, undef, undef);
         @pending_perms = ();
+        %pending_more = ();
         my ($stmt, $end_pos) = _read_statement($src, $pos);
         push @top_level, { code => $stmt, line => $line } if $stmt =~ /\S/;
         $pos = $end_pos > $pos ? $end_pos : $pos + 1;
@@ -206,7 +223,7 @@ sub analyze ($self) {
         my @at;
         my $stmts = _split_top_statements($sub->{body}, \@at);
         for my $i (0 .. $#$stmts) {
-            my ($kw) = $stmts->[$i] =~ /\A(route|auth|rate_limit|permission|admin)\s*\(/ or next;
+            my ($kw) = $stmts->[$i] =~ /\A(route|auth|rate_limit|permission|admin|params|middleware)\s*\(/ or next;
             next if $fn_by_name{$kw};
             my $before = substr($sub->{body}, 0, $at[$i]);
             die Lyn::CompileError->new("$kw(...) has no effect inside $sub->{name}: move it directly above the sub",
@@ -442,6 +459,22 @@ sub _parse_annotation ($kw, $stmt) {
         my ($ability) = map { /\A['"]?ability['"]?\s*(?:=>|:)\s*(.+)\z/s ? $1 : () } @parts;
         return undef if exists($opts{ability}) && !(defined($ability) && (_quoted($ability) // '') =~ /\S/);
         return \%opts;
+    }
+    if ($kw eq 'params') {
+        my %types;
+        for my $p (@parts) {
+            my ($n, $t) = $p =~ /\A['"]?([A-Za-z_]\w*)['"]?\s*=>\s*(.+)\z/s or return undef;
+            $t = _quoted($t) // return undef;
+            $t = { float => 'num', number => 'num', string => 'str', boolean => 'bool', integer => 'int' }->{$t} // $t;
+            return undef unless $t =~ /\A(?:int|num|bool|str)\z/;
+            $types{$n} = $t;
+        }
+        return %types ? \%types : undef;
+    }
+    if ($kw eq 'middleware') {
+        my @names = map { _quoted($_) // return undef } @parts;
+        return undef if !@names || grep { !/\A[\w.:-]+\z/ } @names;
+        return \@names;
     }
     if ($kw eq 'permission') {
         return undef unless @parts;

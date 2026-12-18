@@ -455,6 +455,72 @@ assert.match($('#msg').textContent, /^422 name is required \/ 422 \/ .*required/
 JS
 };
 
+sub get ($app, $path, %o) {
+    my ($p, $q) = split /\?/, $path, 2;
+    return $app->handle(Lyn::Http::Request->new(method => 'GET', path => $p, query_string => $q // '', remote_addr => '9.9.9.9', %o));
+}
+
+subtest 'params(...): typed route, query and endpoint arguments' => sub {
+    my $app = app_of(
+        'ui/pages/users/[id].lynp' => <<'LYNP',
+params(id => 'int', page => 'int', full => 'bool');
+sub UserPage($id, $page = 1, $full = 0, $tab = 'posts') {
+    return <p id="u">{"user " . ($id + 1) . " page $page full $full tab $tab"}</p>;
+}
+LYNP
+        'ui/api/notes.lynp' => <<'LYNP',
+route('/api/notes/:id', methods => ['GET']);
+params(id => 'int', limit => 'int');
+sub show_note($id, $limit = 10) {
+    return { id => $id, limit => $limit, next => $id + 1 };
+}
+
+params(qty => 'int');
+sub add_to_cart($sku, $qty) {
+    return "$sku x" . ($qty * 2);
+}
+LYNP
+        'ui/pages/index.lynp' => "sub Home() {\n    return (<p onClick={sub { add_to_cart('a', 1); }}>x</p>);\n}\n",
+    );
+    ok(ref $app, 'compiles') or return diag $app;
+    like(get($app, '/users/41')->body, qr/user 42 page 1 full 0 tab posts/, 'a typed route parameter');
+    like(get($app, '/users/41?page=3&full=yes&tab=likes')->body, qr/user 42 page 3 full 1 tab likes/, 'query parameters the page takes, typed');
+    is(get($app, '/users/abc')->status, 404, 'a route parameter of another type: no such page');
+    is(get($app, '/users/41?page=x')->status, 400, 'a query parameter of another type: 400');
+    is_deeply($JSON->decode(get($app, '/api/notes/7?limit=3')->body), { id => 7, limit => 3, next => 8 }, 'endpoint: typed');
+    is(get($app, '/api/notes/x')->status, 404, 'endpoint: a bad path part is 404');
+    is(get($app, '/api/notes/7?limit=lots')->status, 400, 'endpoint: a bad query value is 400');
+    is_deeply([ rpc($app, 'add_to_cart', [ 'a', '3' ]) ], [ 200, { ok => JSON::PP::true, result => 'a x6' } ], 'server function: typed');
+    is((rpc($app, 'add_to_cart', [ 'a', 'many' ]))[0], 400, 'server function: a bad argument is 400');
+    like(check_of('ui/a.lynp' => "params(nope => 'int');\nsub f(\$x) { 1 }\n")->{diagnostics}[0]{message}, qr/names nope, which f does not take/, 'a type for an argument the sub does not take');
+    like(check_of('ui/a.lynp' => "params(x => 'date');\nsub f(\$x) { 1 }\n")->{diagnostics}[0]{message}, qr/int, num, bool, str/, 'an unknown type');
+};
+
+subtest 'middleware(...) on a page, a layout, an endpoint and a server function' => sub {
+    my @log;
+    Lyn::Http::App->define_middleware(
+        audit => sub ($req, $next) { push @log, 'audit ' . $req->path; return $next->($req) },
+        members => sub ($req, $next) { return $req->user ? $next->($req) : Lyn::Http::Response->json({ error => 'Members only' }, status => 403) },
+    );
+    my $app = app_of(
+        'ui/pages/admin/layout.lynp' => "middleware('audit');\nsub AdminLayout(\$children) {\n    return (<main>{\$children}</main>);\n}\n",
+        'ui/pages/admin/index.lynp' => "middleware('members');\nsub AdminHome() {\n    return (<p onClick={sub { secret(); }}>admin</p>);\n}\n",
+        'ui/api/x.lynp' => "route('/api/x');\nmiddleware('audit', 'members');\nsub x(\$req) { return { ok => 1 }; }\n\nmiddleware('members');\nsub secret() { return 'shh'; }\n",
+        'ui/pages/index.lynp' => "middleware('nope');\nsub Home() {\n    return (<p>home</p>);\n}\n",
+    );
+    is(get($app, '/admin')->status, 403, 'the page refuses a visitor');
+    is_deeply(\@log, ['audit /admin'], "the layout's middleware runs first");
+    is(get($app, '/admin', user => { id => 1 })->status, 200, 'and serves a member');
+    @log = ();
+    is(get($app, '/api/x')->status, 403, 'an endpoint');
+    is_deeply(\@log, ['audit /api/x'], 'in order');
+    my ($st, $body) = rpc($app, 'secret');
+    is_deeply([ $st, $body->{error} ], [ 403, 'Members only' ], 'a server function, with the middleware status and error');
+    is((rpc($app, 'secret', [], user => { id => 1 }))[0], 200, 'which a member may call');
+    is(get($app, '/')->status, 500, 'an unknown middleware name fails closed');
+    %Lyn::Http::App::NAMED_MIDDLEWARE = ();
+};
+
 # A loopback SMTP server on $port that offers STARTTLS (with $cert/$key) and AUTH PLAIN LOGIN, for $n sessions.
 # Writes each session's commands and message to $log.
 sub smtp_server ($port, $n, $log, $cert, $key) {

@@ -50,6 +50,8 @@ sub register ($self, $name, $code, %meta) {
         rate_limit  => $meta{rate_limit},
         has_signature => $meta{has_signature} ? 1 : 0,
         callers     => [ @{ $meta{callers} // [] } ],
+        param_types => $meta{param_types},
+        middleware  => $meta{middleware} // [],
     };
     return $self;
 }
@@ -197,7 +199,41 @@ sub invoke ($self, $name, $args = [], %ctx) {
         die Lyn::HttpError->new("Missing arguments for $name()", status => 400)
             if @call_args < $required;
     }
-    return $fn->{code}->(@call_args);
+    # params(id => 'int', ...): each typed argument as its type, or a 400
+    if (my $types = $fn->{param_types}) {
+        my @p = @{ $fn->{params} // [] };
+        for my $i (0 .. $#call_args) {
+            my $t = $types->{ ($p[$i] // {})->{name} // '' } or next;
+            my ($ok, $v) = Lyn::Runtime::ServerRegistry->coerce($t, $call_args[$i]);
+            die Lyn::HttpError->new("Argument $p[$i]{name} of $name() must be " . _type_name($t), status => 400) unless $ok;
+            $call_args[$i] = $v;
+        }
+    }
+    my $code = $fn->{code};
+    my $mw = $fn->{middleware} // [];
+    return $code->(@call_args) unless @$mw && $ctx{middleware};
+    return $ctx{middleware}->($mw, sub { $code->(@call_args) });
+}
+
+my %TYPE_NAME = (int => 'an integer', num => 'a number', bool => 'true or false', str => 'text');
+sub _type_name ($t) { $TYPE_NAME{$t} // $t }
+
+# (ok, value) of $v as a params() type: int, num, bool, str. undef stays undef (a default or a missing argument).
+sub coerce ($class, $type, $v) {
+    return (1, undef) unless defined $v;
+    return (0, undef) if ref($v) && !(ref($v) eq 'JSON::PP::Boolean' && $type eq 'bool');
+    if ($type eq 'int') {
+        return "$v" =~ /\A[+-]?\d{1,18}\z/ ? (1, 0 + $v) : (0, undef);
+    }
+    if ($type eq 'num') {
+        return "$v" =~ /\A[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\z/ ? (1, 0 + $v) : (0, undef);
+    }
+    if ($type eq 'bool') {
+        return (1, $v ? 1 : 0) if ref($v);
+        my $s = lc("$v");
+        return $s =~ /\A(?:1|true|yes|on)\z/ ? (1, 1) : $s =~ /\A(?:0|false|no|off|)\z/ ? (1, 0) : (0, undef);
+    }
+    return (1, "$v");
 }
 
 1;

@@ -340,6 +340,8 @@ sub rebuild ($self) {
                     admin       => $comp->{admin},
                     doc         => $comp->{doc} // '',
                     params      => $comp->{params},
+                    param_types => $comp->{param_types},
+                    middleware  => $comp->{middleware} // [],
                 };
 
                 # Explicit `route('/path');` annotation on a component
@@ -379,6 +381,8 @@ sub rebuild ($self) {
                         rate_limit  => $fn->{rate_limit},
                         file        => $path,
                         line        => $fn->{line},
+                        param_types => $fn->{param_types},
+                        middleware  => $fn->{middleware} // [],
                     };
                 }
                 # Lowercase subs are server functions. Over /_lyn/rpc only those some browser code calls answer (the
@@ -398,6 +402,8 @@ sub rebuild ($self) {
                         admin       => $fn->{admin},
                         doc         => $fn->{doc} // '',
                         rate_limit  => $fn->{rate_limit},
+                        param_types => $fn->{param_types},
+                        middleware  => $fn->{middleware} // [],
                     };
                     next;
                 }
@@ -413,6 +419,8 @@ sub rebuild ($self) {
                     admin         => $fn->{admin},
                     doc           => $fn->{doc} // '',
                     rate_limit    => $fn->{rate_limit},
+                    param_types   => $fn->{param_types},
+                    middleware    => $fn->{middleware} // [],
                 );
             }
         }
@@ -457,6 +465,8 @@ sub rebuild ($self) {
             doc         => $af->{doc} // '',
             rate_limit  => $af->{rate_limit},
             callers     => $browser_calls{$fname},
+            param_types => $af->{param_types},
+            middleware  => $af->{middleware} // [],
         );
     }
 

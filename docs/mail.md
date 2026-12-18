@@ -26,7 +26,7 @@ Lyn::Mail->use_driver(Lyn::Mail::SmtpDriver->new(
 ));
 ```
 
-TLS uses IO::Socket::SSL (a CPAN module; macOS and most Linux distributions ship it): without it, `starttls` and `tls` die with a clear message. AUTH over a plain connection is refused, except to this machine. There is no HTTP API driver.
+TLS uses IO::Socket::SSL (a CPAN module; macOS and most Linux distributions ship it), loaded only when you ask for TLS: without it, `starttls` and `tls` die with a clear message. AUTH over a plain connection is refused, except to this machine. There is no HTTP API driver.
 
 ## Send Plain or HTML Email
 

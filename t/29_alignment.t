@@ -715,6 +715,22 @@ subtest 'mail: STARTTLS, AUTH, text and HTML, attachments, queue => 1' => sub {
     Lyn::Queue->reset;
 };
 
+subtest 'mail: TLS is optional, loaded only when asked for' => sub {
+    my $run = sub ($code) {
+        open(my $fh, '-|', $^X, (map { "-I$_" } "$FindBin::Bin/../lib"), '-MLyn::Mail', '-e', $code) or die $!;
+        local $/;
+        my $out = <$fh> // '';
+        close $fh;
+        return $out;
+    };
+    my $hide = q{BEGIN { unshift @INC, sub { die "hidden\n" if $_[1] eq 'IO/Socket/SSL.pm'; return } } };
+    my $send = q{my $ok = eval { Lyn::Mail::SmtpDriver->new(host => '127.0.0.1', port => 1, encryption => '%s')->deliver({ to => 'a@x.io', from => 'b@x.io', text => 'x' }); 1 }; print $@; };
+    my $loaded = q{print $INC{'IO/Socket/SSL.pm'} ? ' LOADED' : ' not loaded';};
+    like($run->($hide . sprintf($send, $_)), qr/encryption => '$_' needs IO::Socket::SSL \(cpanm IO::Socket::SSL\)/, "$_ without it: a clear error")
+        for qw(starttls tls);
+    like($run->(sprintf($send, 'none') . $loaded), qr/(?:connect failed|SMTP error).* not loaded\z/s, 'a plain connection never loads it');
+};
+
 # A DBI handle to a new SQLite database, or undef without DBD::SQLite
 sub sqlite_dbh () {
     return eval { require DBI; require DBD::SQLite; DBI->connect('dbi:SQLite:dbname=:memory:', '', '', { RaiseError => 1, PrintError => 0 }) };
@@ -893,6 +909,42 @@ subtest 'models: relations, eager loading, hidden columns' => sub {
     is_deeply(Al::User->visible(Al::User->find(1)), { id => 1, name => 'Ada' }, 'visible');
     like(eval { Al::Note->with('nope')->get; 1 } ? '' : $@, qr/Al::Note has no relation 'nope'/, 'an unknown relation');
     like(eval { Al::Note->query->select('title')->with('user')->get; 1 } ? '' : $@, qr/select 'user_id' too/, 'a missing key column');
+    Lyn::Db->reset;
+};
+
+subtest 'sign-in helper and Bearer tokens' => sub {
+    my $dir = tempdir(CLEANUP => 1);
+    my $db = Lyn::Db->connect("$dir/app.db");
+    $db->execute('CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, password TEXT, role TEXT, active INTEGER);');
+    my @it = (iterations => 2000);
+    Lyn::Db->table('users')->insert({ id => 7, email => 'ada@x.io', role => 'admin', active => 1, password => Lyn::Auth->hash_password('s3cret', iterations => 1000) });
+    Lyn::Db->table('users')->insert({ id => 8, email => 'no@x.io', active => 1 });
+    is(Lyn::Auth->attempt('ada@x.io', 'wrong', @it), undef, 'a wrong password');
+    is(Lyn::Auth->attempt('nobody@x.io', 's3cret', @it), undef, 'an unknown email');
+    is(Lyn::Auth->attempt('no@x.io', '', @it), undef, 'an account without a password');
+    is(Lyn::Auth->attempt('ada@x.io', 's3cret', @it, where => { active => 0 }), undef, 'a condition');
+    is(Lyn::Auth->attempt({ '!=' => 'x' }, 's3cret', @it), undef, 'a hash is no email');
+    my $user = Lyn::Auth->attempt('ada@x.io', 's3cret', @it);
+    is_deeply($user, { id => 7, email => 'ada@x.io', role => 'admin', active => 1 }, 'the user, without the password');
+    like(Lyn::Db->table('users')->where('id', 7)->first->{password}, qr/\Apbkdf2\$2000\$/, 'a weaker hash is renewed');
+    ok(Lyn::Auth->attempt('ada@x.io', 's3cret', @it), 'and still signs in');
+
+    my $session = Lyn::Auth->session_middleware;
+    my $res = Lyn::Auth->sign_in(Lyn::Http::Response->redirect('/'), $user, keep => ['role']);
+    my ($tok) = $res->headers->{'Set-Cookie'} =~ /\Alyn_session=([^;]+);.*HttpOnly/ or diag explain $res->headers;
+    my $req = sub (%h) { Lyn::Http::Request->new(method => 'GET', path => '/', headers => \%h) };
+    my $who = sub ($r) { Lyn::Http::Response->json({ id => $r->user ? $r->user->{id} : undef, role => $r->user ? $r->user->{role} : undef }) };
+    my $in = $req->(Cookie => "lyn_session=$tok");
+    is_deeply($JSON->decode($session->($in, $who)->body), { id => 7, role => 'admin' }, 'sign_in: the next request is signed in');
+    Lyn::Auth->sign_out($in, Lyn::Http::Response->redirect('/'));
+    is($JSON->decode($session->($req->(Cookie => "lyn_session=$tok"), $who)->body)->{id}, undef, 'sign_out revokes the session');
+
+    my $bearer = Lyn::Auth->bearer_middleware;
+    my $api = Lyn::Auth->encode_session({ id => 7 }, purpose => 'api', ttl => 60);
+    is($JSON->decode($bearer->($req->(Authorization => "Bearer $api"), $who)->body)->{id}, 7, 'a Bearer token signs in');
+    is($bearer->($req->(Authorization => 'Bearer ' . Lyn::Auth->encode_session({ id => 7 })), $who)->status, 401, 'a session cookie value is no API token');
+    is($bearer->($req->(Authorization => "Bearer ${api}0"), $who)->status, 401, 'nor is a changed one');
+    is($bearer->($req->(), $who)->status, 200, 'without the header the request goes on, as a guest');
     Lyn::Db->reset;
 };
 

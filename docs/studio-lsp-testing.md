@@ -13,7 +13,7 @@ Development mode (`lynp serve` or `dev => 1`) ships built-in, zero-config **Hot 
 
 > Studio is a development tool. It is enabled only in dev mode and served only to loopback clients that carry no proxy headers. Set `"studio_remote": true` in `lyn.json` to override (not recommended). Mutating Studio API calls require the `X-Lyn-Studio: 1` header, which the Studio UI sends.
 
-Auto-enabled during development, **Lyn Studio** delivers the exact same dark/light Developer Management UI across Lyn PHP, Lyn Rails, Lyn Go, and Lyn Perl:
+Auto-enabled during development, **Lyn Studio** delivers the exact same dark/light Developer Management UI across Lyn PHP, Lyn Ruby, Lyn Go, and Lyn Perl:
 
 - **Overview & Redacted ENV**: Perl version, `.lynp` file count, Static vs Interactive split, and redacted `LYN_*`/`PLACK_*`/`MOJO_*`/`DANCER_*` variables
 - **Routes & RPC Playground**: Inspect pages & endpoints and run any Perl Server RPC directly with timing + formatted JSON output

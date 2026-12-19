@@ -24,7 +24,7 @@ Configure any LSP client (Neovim, Helix, Emacs, VS Code) to launch `lynp lsp` fo
 
 ## Lyn Studio (`/_lyn/studio`)
 
-Enabled automatically during development, **Lyn Studio** shares the exact unified layout across Lyn PHP, Lyn Rails, and Lyn Perl:
+Enabled automatically during development, **Lyn Studio** shares the exact unified layout across Lyn PHP, Lyn Ruby, and Lyn Perl:
 
 - **Overview & Redacted ENV**: Perl version, `.lynp` count, Static vs Interactive component split, and redacted `LYN_*`/`PLACK_*`/`MOJO_*`/`DANCER_*` variables
 - **Routes & RPC Playground**: Inspect pages, JSON endpoints, and invoke any Perl Server RPC directly from the browser with timing + formatted JSON output

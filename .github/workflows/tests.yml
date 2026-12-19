@@ -47,5 +47,7 @@ jobs:
         run: |
           cpanm --notest --installdeps .
           cpanm --notest DBI DBD::SQLite
+      - name: live() in several tabs
+        run: node t/js/live_tabs.mjs
       - name: Tests
         run: prove -l t

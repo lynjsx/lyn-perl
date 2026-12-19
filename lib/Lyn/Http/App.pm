@@ -777,9 +777,11 @@ sub _handle_live ($self, $req) {
         );
     }
 
+    # The cursor first: an event that comes between the two reads is in the next answer too, not lost
+    my $up_to  = $hub->cursor;
     my $events = $hub->since($cursor, \@channels);
     return Lyn::Http::Response->json(
-        { cursor => $hub->cursor, events => $events },
+        { cursor => $up_to, events => $events },
         headers => { 'ETag' => $etag, 'Cache-Control' => 'private, no-cache' },
     );
 }

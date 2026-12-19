@@ -83,7 +83,7 @@ Lyn::Auth->revoke_user_sessions($user->{id});
 
 Revocations are kept in `Lyn::Cache` until the token would have expired (`revoke_user_sessions`: for 400 days), and `Lyn::Cache->flush` doesn't remove them. When several processes serve the app, configure a shared store (`Lyn::Cache->use_store(Lyn::Cache::FileStore->new(...))` or Redis). Issue a fresh token at login and whenever the user's role changes.
 
-Middleware is added in the app's `app.psgi`, which `lynp serve` runs too (see [Middleware Pipeline](endpoints.md#middleware-pipeline-appuse)).
+Middleware is added in the app's `app.psgi`, which `lynp serve` runs too (see [Middleware Pipeline](endpoints.md#middleware-pipeline-app-use)).
 Attach `Lyn::Auth->session_middleware` to hydrate `$req->user` automatically on every request, and issue the cookie with `session_cookie`. It sets `HttpOnly`, `SameSite=Lax` and `Path=/`, and adds `Secure` in production:
 
 ```perl

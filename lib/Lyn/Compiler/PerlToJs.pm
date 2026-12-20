@@ -179,6 +179,16 @@ sub _runner ($self, $vn) {
     return $v->{k} eq 'runner' ? $v->{idx} : undef;
 }
 
+# A handler can't change a variable the component's body computes, though it was declared with state(): the body would
+# compute it again on the next change
+sub _fail_computed ($self, $vn) {
+    return if !$self->{ctx} || $self->{locals}{$vn};
+    my $id = $self->{ctx}{scope}{"\$$vn"} // return;
+    return unless $self->{flow}{computed_id}{$id};
+    $self->_fail("state variable \"\$$vn\" is computed in the component body and also changed in an event handler. Change it in one place: "
+        . 'compute it in the body, or let handlers change it and compute a second variable from it');
+}
+
 # How a `my $save = sub { ... };` of the component compiles, or undef when the variable is none: (event parameter) => { code, async }
 sub _handler ($self, $vn) {
     if (!$self->{ctx}) {
@@ -1231,11 +1241,12 @@ sub _transpile_tokens ($self, $code) {
                     last;
                 }
             }
+            my $is_lhs = (substr($code, $i) =~ /\A\s*(?:=(?![>=])|\+=|-=|\*=|\/=|\.=|\+\+|--)/) ? 1 : 0;
+            $self->_fail_computed($vn) if $is_lhs;
             if (!@chain && substr($code, $i) =~ /\A\s*(?:=(?![>=])|\+=|-=|\*=|\/=|\.=|\+\+|--)/ && (my $v = $self->_value_of("\$$vn"))) {
                 $self->_fail("\$$vn is computed from state, so a handler can't change it: change the state it is computed from, or make it state")
                     if $v->{k} =~ /\A(?:leaf|tree)\z/;
             }
-            my $is_lhs = (substr($code, $i) =~ /\A\s*(?:=(?![>=])|\+=|-=|\*=|\/=|\.=|\+\+|--)/) ? 1 : 0;
             for (my $ci = 0; $ci < @chain; $ci++) {
                 my $step = $chain[$ci];
                 my $is_last_lhs = $is_lhs && ($ci == $#chain);

@@ -269,13 +269,24 @@ sub _analyze_component ($self, %args) {
     my $body_line = $args{body_line} // $args{line} // 1;
     my $uses_page_path = ($body =~ /\bPage->path\b/) ? 1 : 0;
     my $uses_nav       = ($uses_page_path || $body =~ /\bnavigate\s*\(/) ? 1 : 0;
-    my $is_interactive = ($uses_page_path || $self->_body_has_events($body)
-        || $body =~ /\bmy\s+\$\w+\s*=\s*(?:state|context|live)\s*\(|\bmy\s*\([^)]+\)\s*=\s*call\s*\(/) ? 1 : 0;
+    my $has_events = $uses_page_path || $self->_body_has_events($body) || $body =~ /\bmy\s*\([^)]+\)\s*=\s*call\s*\(/;
 
-    # What the body computes and returns, followed through its ifs (see Lyn::Compiler::Flow)
-    my $flow = Lyn::Compiler::Flow->new(
-        file => $self->{file}, jsx => $self->{jsx}, name => $args{name}, line => $args{line}, interactive => $is_interactive,
-    )->analyze($body, $body_line, $args{params} // []);
+    # What the body computes and returns, followed through its ifs (see Lyn::Compiler::Flow). A state() variable that
+    # the body assigns is a computed one, as if it were declared without state(): then the body is read again that way.
+    my ($flow, $is_interactive, %computed);
+    while (1) {
+        $is_interactive = $has_events ? 1 : 0;
+        while ($body =~ /\bmy\s+\$(\w+)\s*=\s*(state|context|live)\s*\(/g) { $is_interactive = 1 unless $2 eq 'state' && $computed{$1}; }
+        $flow = Lyn::Compiler::Flow->new(
+            file => $self->{file}, jsx => $self->{jsx}, name => $args{name}, line => $args{line}, interactive => $is_interactive,
+            computed => \%computed,
+        );
+        local $@;
+        my $error = eval { $flow->analyze($body, $body_line, $args{params} // []); 1 } ? undef : $@;
+        my @new = grep { !$computed{$_} } keys %{ $flow->{assigned} };
+        if (!@new) { die $error if defined $error; last; }
+        @computed{@new} = (1) x @new;
+    }
 
     return {
         name           => $args{name},

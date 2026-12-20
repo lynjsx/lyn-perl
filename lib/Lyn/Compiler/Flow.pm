@@ -46,6 +46,9 @@ sub new ($class, %o) {
         name        => $o{name} // 'Component',
         line        => $o{line} // 1,
         interactive => $o{interactive} ? 1 : 0,
+        computed    => $o{computed} // {},    # state() variables that the body assigns: here they are plain ones
+        computed_id => {},                    # (their numbers in a scope)
+        assigned    => {},                    # state() variables found assigned in the body
         seq         => 0,
         sites       => [],
         effects     => [],
@@ -273,9 +276,9 @@ sub _names ($code) {
 }
 
 # The variables a statement changes: name => 'set' (another value) or 'in' (what it holds is changed in place)
-sub _changed ($code) {
+# ($m: the code with its strings blanked)
+sub _changed ($code, $m = _mask($code)) {
     my %out;
-    my $m = _mask($code);
     my $tail = qr/(?:(?:->\s*)?(?:(?<b>\{(?:[^{}]++|(?&b))*\})|(?<s>\[(?:[^\[\]]++|(?&s))*\]))|->\s*\@\*)/;
     my $op = qr{(?:\*\*|//|\|\||&&|<<|>>|[-+*/.x%|&^])?=(?![=~>])};
     my $note = sub ($sig, $name, $path) {
@@ -570,8 +573,29 @@ sub _value ($self, $code, $st, $line, $kind = 'scalar') {
     return { %$v, k => 'plain', react => 0, trivial => $code =~ /\A\s*(?:undef|''|""|-?\d+(?:\.\d+)?)\s*\z/ ? 1 : 0 };
 }
 
+# The body assigns a state(), context(), live() or call() variable
+sub _assigns_state ($self, $v, $sname, $line) {
+    my $what = $v->{what};
+    return $self->{assigned}{ $v->{name} } = 1 if $what eq 'state';
+    $self->_err("$sname is $what(...), which only event handlers change (onClick={sub { $sname = ...; }}): the component's body runs on the "
+        . 'server. Assign another variable (my $x = ...;)', $line);
+}
+
+# The same for what a piece of code assigns, but not in the subs in it, which run later
+sub _assigned_in ($self, $code, $st, $line) {
+    my $now = _mask($code) =~ s/\bsub\s*(?:\([^()]*\))?\s*(\{(?:[^{}]++|(?1))*\})/sub/gr;
+    my $changed = _changed($code, $now);
+    for my $n (sort grep { $changed->{$_} eq 'set' } keys %$changed) {
+        my $v = value_of($st, $n) // next;
+        next if $v->{k} ne 'state' || $now =~ /\bmy\s*(?:\([^()]*)?\Q$n\E\b/;
+        $self->_assigns_state($v, $n, $line);
+    }
+    return;
+}
+
 # Statements that change variables in place: a value that depends on state is lost to the browser
 sub _change ($self, $code, $st, $node) {
+    $self->_assigned_in($code, $st, $node->{line}) unless ($node->{k} // '') eq 'loop'; # (a loop's statements are read one by one)
     my $changed = _changed($code);
     my $r;
     for my $n (sort keys %$changed) {
@@ -668,6 +692,7 @@ sub _run_node ($self, $n, $st) {
 
 sub _run_loop ($self, $n, $st) {
     $n->{inner} = [];
+    $self->_assigned_in($n->{head}, $st, $n->{line});
     $self->_change($n->{code}, $st, { %$n, snaps => $n->{inner} });
     my $r = $self->react($n->{head}, _ctx($st));
     my $in = _clone($st);
@@ -1048,6 +1073,15 @@ sub _run_stmt ($self, $n, $st) {
     my $line = $n->{line};
     my $snaps = $n->{snaps} //= [];
 
+    # A state() variable that the body assigns: `my $x = VALUE;`
+    my $computed;
+    if (!$st->{depth} && $c =~ /\A(my\s+\$([A-Za-z_]\w*)\s*=\s*)state\s*\((.*)\)\z/s && $self->{computed}{$2}) {
+        my ($my, $value) = ($1, $3);
+        $computed = "\$$2";
+        $value =~ s/\s+\z//;
+        $c = $n->{code} = $my . (length $value ? $value : 'undef');
+    }
+
     # state(), context(), live(), call()
     if ($c =~ /(?|\Amy\s+\$([A-Za-z_]\w*)\s*=\s*(state|context|live)\s*\((.*)\)\z|\A(my)\s*\([^)]+\)\s*=\s*(call)\s*\((.*)\)\z)/s) {
         my ($name, $what, $args) = ($1, $2, _trim($3));
@@ -1061,10 +1095,11 @@ sub _run_stmt ($self, $n, $st) {
             my $spec = &{"${A}::_parse_call_spec"}($lhs, $args, $self->{file}, $line);
             my $idx = @{ $self->{call_specs} };
             @$spec{qw(ctx line idx)} = (_ctx($st), $line, $idx);
+            $spec->{target_line} = $line + _lines(substr($c, 0, index($c, $spec->{target})));
             push @{ $self->{call_specs} }, $spec;
             for my $slot (sort keys %{ $spec->{vars} }) {
                 my $vn = $spec->{vars}{$slot} // next;
-                $self->_declare($st, "\$$vn", $slot eq 'run' ? { k => 'runner', idx => $idx, react => 0 } : { k => 'state', name => $vn, react => 1, call => $idx });
+                $self->_declare($st, "\$$vn", $slot eq 'run' ? { k => 'runner', idx => $idx, react => 0 } : { k => 'state', what => 'call', name => $vn, react => 1, call => $idx });
             }
             $n->{spec} = $spec;
         } elsif ($what eq 'state') {
@@ -1081,7 +1116,7 @@ sub _run_stmt ($self, $n, $st) {
             }
             $n->{parts} = \@parts;
         }
-        $self->_declare($st, "\$$name", { k => 'state', name => $name, react => 1, context => $what eq 'context' ? 1 : 0 }) unless $what eq 'call';
+        $self->_declare($st, "\$$name", { k => 'state', what => $what, name => $name, react => 1, context => $what eq 'context' ? 1 : 0 }) unless $what eq 'call';
         @$n{qw(t name)} = ($what, $name);
         return undef;
     }
@@ -1149,10 +1184,15 @@ sub _run_stmt ($self, $n, $st) {
         }
         for (@new) {
             my ($name, $v) = @$_;
-            if ($my) { $self->_declare($st, $name, $v, $snaps); next; }
+            if ($my) {
+                my $bid = $self->_declare($st, $name, $v, $snaps);
+                $self->{computed_id}{$bid} = 1 if ($computed // '') eq $name;
+                next;
+            }
             my $bid = $st->{scope}{$name} // next;
             my $old = $st->{store}{$bid};
-            next if $old && $old->{k} =~ /\A(?:state|runner)\z/; # (state's first value)
+            $self->_assigns_state($old, $name, $line) if $old && $old->{k} eq 'state';
+            next if $old && $old->{k} =~ /\A(?:state|runner)\z/;
             $self->_set($st, $bid, $name, $v, $snaps);
         }
         return undef;

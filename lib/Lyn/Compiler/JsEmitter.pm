@@ -10,10 +10,12 @@ my $JSON = JSON::PP->new->utf8(0)->allow_nonref(1);
 sub _j ($v) { $JSON->encode($v) }
 use Lyn::Compiler::PerlToJs;
 
-sub new ($class, $analysis, $plans) {
+# (debug => 1: the code has the marks of Lyn::Compiler::DebugCode)
+sub new ($class, $analysis, $plans, %opts) {
     return bless {
         analysis => $analysis,
         plans    => $plans // {},
+        debug    => $opts{debug},
     }, $class;
 }
 
@@ -64,6 +66,7 @@ sub emit ($self) {
             components     => \%comp_info,
             file           => $a->{file},
             line           => $comp->{line},
+            debug          => $self->{debug},
         );
         # (errors in browser code point at the markup they come from)
         my $at = sub ($item) {
@@ -138,7 +141,7 @@ sub emit ($self) {
                 push @fields, 'vars: { ' . join(', ', @vp) . ' }';
 
                 if ($spec->{is_callback}) {
-                    my $h = $p2j->emit_handler($spec->{target}, '...__args');
+                    my $h = $p2j->emit_handler($spec->{target}, '...__args', $spec->{target_line});
                     my $fn_code = $h->{code};
                     # Ensure callback arrow starts with async so runtime/call.js can await cleanly
                     $fn_code = "async $fn_code" unless $fn_code =~ /\Aasync\s/;
@@ -264,9 +267,10 @@ sub emit ($self) {
             server_fns  => \%server_fns,
             file        => $a->{file},
             line        => $fn->{line},
+            debug       => $self->{debug},
         );
         my $params_js = join(', ', map { "\$$_->{name}" } @{ $fn->{params} });
-        my $body_js   = $p2j->emit_block_body($fn->{body}, return_last => 1);
+        my $body_js   = $p2j->emit_function_body($fn);
         $no_server->($p2j, "$fname()", $fn->{line});
         $emitted{$fname} = "__pe.fn.$fname = ($params_js) => { $body_js };\n";
         push @todo, $body_js =~ /__pe\.fn\.(\w+)/g;
@@ -288,6 +292,7 @@ sub emit ($self) {
             components  => \%comp_info,
             file        => $a->{file},
             line        => $comp->{line},
+            debug       => $self->{debug},
         );
         my @defaults;
         for my $prm (@{ $comp->{params} }) {
@@ -314,16 +319,17 @@ sub emit ($self) {
             server_fns  => \%server_fns,
             file        => $a->{file},
             line        => $fn->{line},
+            debug       => $self->{debug},
         );
         my $params_js = join(', ', map { "\$$_->{name}" } @{ $fn->{params} });
-        my $body_js   = $p2j->emit_block_body($fn->{body}, return_last => 1);
+        my $body_js   = $p2j->emit_function_body($fn);
         $no_server->($p2j, "$fname()", $fn->{line});
         $emitted{$fname} = "__pe.fn.$fname = ($params_js) => { $body_js };\n";
         push @todo, $body_js =~ /__pe\.fn\.(\w+)/g;
         $fn_pl{$_} = 1 for @{ $p2j->used_pl };
     }
-    $fn_js .= $emitted{$_} for sort keys %emitted;
-    $fn_js .= $cmp_emitted{$_} for sort keys %cmp_emitted;
+    my @fn_parts = ((map { [ $_, $emitted{$_} ] } sort keys %emitted), map { [ $_, $cmp_emitted{$_} ] } sort keys %cmp_emitted);
+    $fn_js .= $_->[1] for @fn_parts;
     if (%cmp_modules) {
         for my $m (grep { $_->{interactive} } values %comp_meta) {
             my %all = map { $_ => 1 } @{ $m->{modules} }, keys %cmp_modules;
@@ -343,6 +349,7 @@ sub emit ($self) {
         components   => \%comp_js,
         meta         => \%comp_meta,
         browser_fn   => $fn_js,
+        fn_parts     => \@fn_parts,    # (the same, each with its name)
         extern_calls => \%extern,
     };
 }

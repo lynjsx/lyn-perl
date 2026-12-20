@@ -34,7 +34,7 @@ Lyn::Context->strict(1);       # context('other', ...) with no define is an erro
 Lyn::Context->set('theme', 'dark');
 ```
 
-`context('cart', [])` reads the request's value, then the resolver, then the default. The server renders with every value; the islands' state carries a `server_only` value, or one `allow`/`guard` refuses this user, as `undef`.
+`context('cart', [])` reads the request's value, then the resolver, then the default. The component body can't assign the variable; event handlers do. The server renders with every value; the islands' state carries a `server_only` value, or one `allow`/`guard` refuses this user, as `undef`.
 
 ## Reactive `Page->title`, `Page->head`, `Page->path` & `Page->redirect`
 

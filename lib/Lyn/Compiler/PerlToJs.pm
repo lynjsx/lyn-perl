@@ -8,6 +8,7 @@ no warnings 'experimental::signatures';
 use JSON::PP ();
 use Lyn::Errors;
 use Lyn::Compiler::Flow;
+use Lyn::Compiler::DebugCode;
 
 my $JSON = JSON::PP->new->utf8(0)->allow_nonref(1);
 sub _j ($v) { $JSON->encode($v) }
@@ -71,6 +72,7 @@ sub new ($class, %opts) {
         file           => $opts{file},
         line           => $opts{line},
         loop_depth     => 0,
+        debug          => $opts{debug},    # mark the statements of handlers with their lines (Lyn::Compiler::DebugCode)
         used_pl        => {},
         used_modules   => {},
         needs_async    => 0,
@@ -105,7 +107,7 @@ sub sync_await ($self)   { $self->{sync_await} }
 # app's other .lynp files: Lyn::Project checks that one of them has it, a compile error otherwise.
 sub extern_calls ($self) { $self->{extern_calls} }
 
-sub emit_handler ($self, $raw_code, $default_param = 'e') {
+sub emit_handler ($self, $raw_code, $default_param = 'e', $line = undef) {
     my $code = $raw_code // '';
     $code =~ s/^\s+|\s+$//g;
     my $prev_async = $self->{needs_async};
@@ -154,6 +156,7 @@ sub emit_handler ($self, $raw_code, $default_param = 'e') {
         $param_list = '__ev' if $bare_p =~ /\A\w+\z/ && $body_raw =~ /\bmy\s*(?:\(\s*[^)]*)?\$\Q$bare_p\E\b/;
     }
 
+    local $self->{place} = $self->{debug} ? { code => $code, line => $line // $self->{line} // 1, pos => 0 } : undef;
     my $body_js = $self->emit_block_body($body_raw, return_last => ($default_param eq 'el' ? 1 : 0));
     $self->{locals} = \%saved_locals;
 
@@ -177,6 +180,16 @@ sub _runner ($self, $vn) {
     return $self->{call_runners}{$vn} unless $self->{ctx};
     my $v = $self->_value_of("\$$vn") // return undef;
     return $v->{k} eq 'runner' ? $v->{idx} : undef;
+}
+
+# A handler can't change a variable the component's body computes, though it was declared with state(): the body would
+# compute it again on the next change
+sub _fail_computed ($self, $vn) {
+    return if !$self->{ctx} || $self->{locals}{$vn};
+    my $id = $self->{ctx}{scope}{"\$$vn"} // return;
+    return unless $self->{flow}{computed_id}{$id};
+    $self->_fail("state variable \"\$$vn\" is computed in the component body and also changed in an event handler. Change it in one place: "
+        . 'compute it in the body, or let handlers change it and compute a second variable from it');
 }
 
 # How a `my $save = sub { ... };` of the component compiles, or undef when the variable is none: (event parameter) => { code, async }
@@ -305,17 +318,41 @@ sub _let ($self, $name) {
     return 'let ';
 }
 
+# JS for the body of a helper function that the browser runs
+sub emit_function_body ($self, $fn) {
+    local $self->{place} = $self->{debug} ? { code => $fn->{body}, line => $fn->{body_line} // $fn->{line}, pos => 0 } : undef;
+    return $self->emit_block_body($fn->{body}, return_last => 1);
+}
+
+# For debugging: the .lynp lines of a block's statements (at $starts in $raw). {place} is the code around the block,
+# with its line; a block that isn't in there as it is has none.
+sub _statement_lines ($self, $raw, $starts) {
+    my $place = $self->{place} // return ();
+    my $at = index($place->{code}, $raw, $place->{pos});
+    $at = index($place->{code}, $raw) if $at < 0;
+    return () if $at < 0;
+    $place->{pos} = $at + length $raw;
+    my $line = $place->{line} + (substr($place->{code}, 0, $at) =~ tr/\n//);
+    return map { $line + (substr($raw, 0, $_) =~ tr/\n//) } @$starts;
+}
+
 sub emit_block_body ($self, $raw, %opts) {
     local $self->{scope} = {};
     local $self->{eval_err} = $self->{eval_err};    # (the JS variable that holds $@ after an eval of this block)
     my $return_last = $opts{return_last} ? 1 : 0;
-    my $stmts = Lyn::Compiler::Analyzer::_split_top_statements($raw);
+    my $stmts = Lyn::Compiler::Analyzer::_split_top_statements($raw, \my @starts);
     return '' unless @$stmts;
 
     my @out;
     my $n = scalar(@$stmts);
+    my @lines = $self->_statement_lines($raw, \@starts);
+    my $place = sub ($i) { defined $lines[$i] ? { code => $stmts->[$i], line => $lines[$i], pos => 0 } : undef };
+    my $mark  = sub ($i) { defined $lines[$i] ? Lyn::Compiler::DebugCode::mark($lines[$i]) : '' };
+    my $done  = @lines ? Lyn::Compiler::DebugCode::done() : '';
     for (my $i = 0; $i < $n; $i++) {
         my $st = $stmts->[$i];
+        local $self->{place} = $place->($i);
+        my $from = $mark->($i);
         $st =~ s/^\s+|\s+$//g;
         next unless length($st);
         my $is_last = ($i == $n - 1);
@@ -341,23 +378,24 @@ sub emit_block_body ($self, $raw, %opts) {
                     $err_var = $2;
                     $self->{locals}{$err_var} = 1;
                 }
-                $catch = (defined($err_var) ? "let \$$err_var = (__err && __err.message ? __err.message : String(__err)); " : '')
-                    . $self->emit_stmt($if);
+                $self->{place} = $place->($i + 1);
+                $catch = $mark->($i + 1) . (defined($err_var) ? "let \$$err_var = (__err && __err.message ? __err.message : String(__err)); " : '')
+                    . $self->emit_stmt($if) . $done;
                 $i++;
             } elsif (grep { /\$\@/ } @$stmts[ $i + 1 .. $n - 1 ]) {
                 # `eval { ... }; $msg = $@ if $@;`, `my $err = $@;`...: $@ is the error of this eval for the statements after it
                 my $var = '__eval_err' . ++$self->{eval_seq};
                 $self->{eval_err} = $var;
-                push @out, "let $var = null; try { $try_body } catch (__err) { $var = __err; }";
+                push @out, "${from}let $var = null; try { $try_body } catch (__err) { $var = __err; }";
                 next;
             }
-            push @out, "try { $try_body } catch (__err) { $catch }";
+            push @out, "${from}try { $try_body } catch (__err) { $catch }";
             next;
         }
 
-        push @out, $self->emit_stmt($st, as_return => ($return_last && $is_last));
+        push @out, $from . $self->emit_stmt($st, as_return => ($return_last && $is_last));
     }
-    return join(' ', @out);
+    return join(' ', @out) . $done;
 }
 
 # The first statement modifier (`STMT if COND`, `unless`, `for`, `foreach`, `while`, `until`) outside strings,
@@ -1231,11 +1269,12 @@ sub _transpile_tokens ($self, $code) {
                     last;
                 }
             }
+            my $is_lhs = (substr($code, $i) =~ /\A\s*(?:=(?![>=])|\+=|-=|\*=|\/=|\.=|\+\+|--)/) ? 1 : 0;
+            $self->_fail_computed($vn) if $is_lhs;
             if (!@chain && substr($code, $i) =~ /\A\s*(?:=(?![>=])|\+=|-=|\*=|\/=|\.=|\+\+|--)/ && (my $v = $self->_value_of("\$$vn"))) {
                 $self->_fail("\$$vn is computed from state, so a handler can't change it: change the state it is computed from, or make it state")
                     if $v->{k} =~ /\A(?:leaf|tree)\z/;
             }
-            my $is_lhs = (substr($code, $i) =~ /\A\s*(?:=(?![>=])|\+=|-=|\*=|\/=|\.=|\+\+|--)/) ? 1 : 0;
             for (my $ci = 0; $ci < @chain; $ci++) {
                 my $step = $chain[$ci];
                 my $is_last_lhs = $is_lhs && ($ci == $#chain);
@@ -1553,7 +1592,7 @@ sub emit_jsx_vnode ($self, $node) {
             my $v;
             if ($a->{name} =~ /\Aon[A-Z]/) {
                 if ($a->{kind} eq 'expr') {
-                    my $h = $self->emit_handler($a->{value}, $a->{name} eq 'onMount' ? 'el' : 'e');
+                    my $h = $self->emit_handler($a->{value}, $a->{name} eq 'onMount' ? 'el' : 'e', $a->{code_line});
                     $v = $h->{code};
                 } else {
                     $v = 'null';
@@ -1592,7 +1631,7 @@ sub emit_jsx_vnode ($self, $node) {
             my $k = _j($a->{name});
             my $v = $a->{kind} eq 'string' ? _j($a->{value})
                   : $a->{kind} eq 'bool'   ? 'true'
-                  : ($a->{name} =~ /\Aon[A-Z]/ ? $self->emit_handler($a->{value})->{code} : $self->emit_expr($a->{value}));
+                  : ($a->{name} =~ /\Aon[A-Z]/ ? $self->emit_handler($a->{value}, 'e', $a->{code_line})->{code} : $self->emit_expr($a->{value}));
             push @pairs, "$k: $v";
         }
         # A component in markup the browser renders again: one of this file without state, rendered by its

@@ -10,6 +10,7 @@ use Encode qw(encode_utf8);
 use Lyn::Compiler::Analyzer;
 use Lyn::Compiler::PerlEmitter;
 use Lyn::Compiler::JsEmitter;
+use Lyn::Compiler::DebugCode;
 
 sub compile_source ($class, $source, %opts) {
     my $file = $opts{file} // '<eval>';
@@ -25,6 +26,7 @@ sub compile_source ($class, $source, %opts) {
     $perl_code =~ s/\n1;\n\z/\n$meta_perl\n1;\n/;
 
     return {
+        $opts{debug} ? (debug_js => _debug_js($js, $file, $analysis, $emitted->{plans})) : (),
         file           => $file,
         package        => $pkg,
         hash           => sha1_hex(encode_utf8($source)),
@@ -45,6 +47,20 @@ sub compile_file ($class, $path, %opts) {
     my $src = <$fh>;
     close $fh;
     return $class->compile_source($src, file => $path, %opts);
+}
+
+# The browser code again as the dev server sends it, for debuggers (Lyn::Compiler::DebugCode): the components' by name,
+# and a list of the functions'
+sub _debug_js ($js, $file, $analysis, $plans) {
+    my $debug = Lyn::Compiler::JsEmitter->new($analysis, $plans, debug => 1)->emit;
+    my ($base) = $file =~ m{([^/\\]+)\z};
+    my $ready = sub ($name, $code, $plain) {
+        return $plain if Lyn::Compiler::DebugCode::strip($code) ne $plain;    # (never other code than production has)
+        return Lyn::Compiler::DebugCode::browser($code, $file, "lyn:///$base.$name.js");
+    };
+    my %components = map { $_ => length $js->{components}{$_} ? $ready->($_, $debug->{components}{$_}, $js->{components}{$_}) : '' } keys %{ $js->{components} };
+    my @functions  = map { $ready->(@{ $debug->{fn_parts}[$_] }, $js->{fn_parts}[$_][1]) } 0 .. $#{ $js->{fn_parts} };
+    return { components => \%components, functions => \@functions };
 }
 
 # The names of the server functions this file's browser code calls over /_lyn/rpc: those its JS calls, and those

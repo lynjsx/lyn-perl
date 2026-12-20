@@ -60,6 +60,30 @@ value can't end the element), and is not updated by the browser. The browser nev
 a `<base>` element itself: in markup it renders again (a block that reads state), one renders nothing there and is
 reported once (`rendering <script>`), so put scripts outside the parts of an island that change.
 
+When an `if` chooses the value, you can declare the variable with `state()` to show readers that it changes on the page:
+
+```perl
+sub Stock() {
+    my $count = state(0);
+    my $level = state('low');
+    if ($count > 2) {
+        $level = 'high';
+    } else {
+        $level = 'low';
+    }
+
+    return <button onClick={sub { $count++; }}>{$count}: {$level}</button>;
+}
+```
+
+`$level` starts at `'low'` and follows `$count`. Because the component body assigns it, it is computed, and works exactly
+like `my $level = 'low';`. If nothing it reads is state, it is computed once, on the server.
+
+Change a variable in one place. If the body computes it, an event handler can't set it: the next state change would
+overwrite what the handler set. `lynp check` reports `state variable "$level" is computed in the component body and also
+changed in an event handler`. Let handlers change one `state()` variable, and compute a second variable from it. The
+component body can't assign a `context()`, `live()` or `call()` variable.
+
 ## Conditions: `if`
 
 An `if` that reads state works the way it reads. Values assigned in its branches update in the browser, and so does the
@@ -157,7 +181,7 @@ The compiler reports, at the file and line, what keeps the browser from computin
 - A server call in a branch of state (`$rows = load_rows() if $open;`): the browser can't make it. Call it in a `my` before
   the `if`, or in a handler, and keep its answer in state.
 - `state`, `context`, `live` or `call` in an `if` or a loop, or after a return that depends on state: declare them at the top.
-- Assigning a computed local in a handler: change the state it is computed from.
+- Assigning a computed local in a handler, also one declared with `state()`: change the state it is computed from.
 
 ```
 ui/pages/inbox.lynp:9:1: in browser code, $rows is computed after the return on line 6, which depends on state, so the

@@ -83,6 +83,8 @@ my @FORMS = (
     [ 'no first value', 'my $level = state(); $level = "high" if $count > 1;', 'my $level = undef; $level = "high" if $count > 1;', [ '', '', 'high', 'high' ] ],
     [ 'list assignment', 'my $level = state(1); ($level, my $b) = ($count, 2);', 'my $level = 1; ($level, my $b) = ($count, 2);', [qw(0 1 2 3)] ],
     [ 'no state read', 'my $level = state("user"); $level = "admin" if "a" eq "a";', 'my $level = "user"; $level = "admin" if "a" eq "a";', [qw(admin admin admin admin)] ],
+    [ 'after a double-quoted text', 'my $level = state("low"); if ($count > 1) { my $t = uc("it\'s"); $level = "$t high"; }',
+        'my $level = "low"; if ($count > 1) { my $t = uc("it\'s"); $level = "$t high"; }', [ 'low', 'low', "IT'S high", "IT'S high" ] ],
     [ 'a loop without state', 'my $level = state(0); for my $n (1, 2) { $level += $n; }', 'my $level = 0; for my $n (1, 2) { $level += $n; }', [qw(3 3 3 3)] ],
 );
 for my $form (@FORMS) {

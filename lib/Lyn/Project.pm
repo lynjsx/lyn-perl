@@ -17,6 +17,7 @@ use Lyn::Env;
 use Lyn::Errors;
 use Lyn::Permissions;
 use Lyn::Compiler::FileCompiler;
+use Lyn::Compiler::DebugCode;
 use Lyn::Runtime::ServerRegistry;
 use Lyn::Runtime::BrowserRuntime;
 use Lyn::Runtime::ComponentContext;
@@ -296,6 +297,7 @@ sub rebuild ($self) {
     my %new_files;
     my @hashes;
     my %browser_calls;    # name => the files whose browser code calls it
+    my $dev = $self->{config}->dev && !Lyn::Env->is_production ? 1 : 0;
 
     my $ok = eval {
         for my $path (@$paths) {
@@ -314,7 +316,7 @@ sub rebuild ($self) {
             } else {
                 $PKG_SEQ++;
                 my $pkg = 'Lyn::Compiled::M_' . $PKG_SEQ . '_' . substr(sha1_hex("$path:$mt:$sha"), 0, 10);
-                $compiled = Lyn::Compiler::FileCompiler->compile_file($path, package => $pkg);
+                $compiled = Lyn::Compiler::FileCompiler->compile_file($path, package => $pkg, debug => $dev);
                 $self->_eval_compiled($compiled);
             }
             $new_files{$path} = { mtime => $mt, size => $sz, hash => $sha, compiled => $compiled };
@@ -330,6 +332,7 @@ sub rebuild ($self) {
                     sub         => $subref,
                     js          => $compiled->{js_components}{$cname} // '',
                     browser_fn  => $compiled->{js_browser_fn}         // '',
+                    debug_js    => $compiled->{debug_js},
                     meta        => $compiled->{meta}{$cname}          // { interactive => 0, modules => [], pl => [] },
                     file        => $path,
                     line        => $comp->{line},
@@ -484,7 +487,9 @@ sub rebuild ($self) {
 
 sub _eval_compiled ($self, $compiled) {
     my $code = $compiled->{perl_code};
-    my $ok = eval $code;
+    # (under Perl's debugger, so that it can set breakpoints in the file)
+    my $debug = $compiled->{debug_js} && Lyn::Compiler::DebugCode::debugging();
+    my $ok = $debug ? eval { Lyn::Compiler::DebugCode::load_perl($code, $compiled->{file} =~ s/["\r\n]/_/gr) } : eval $code;
     if (!$ok) {
         my $err = $@ || 'Unknown Perl eval error';
         die Lyn::CompileError->new("Compiled Perl error in $compiled->{file}: $err",
@@ -766,17 +771,18 @@ sub runtime_scripts_for_ctx ($self, $ctx, %opts) {
     # Each file's functions and each component in a script of its own: one that fails does not stop the others
     my (@bfn_js, @reg_js);
     my %seen_bfn;
+    my $dev = defined($opts{dev}) ? ($opts{dev} ? 1 : 0) : ($self->{config}->dev ? 1 : 0);
+    $dev = 0 if Lyn::Env->is_production;
     for my $cname (@{ $ctx->used_components }) {
         my $c = $self->{components}{$cname};
         next unless $c;
+        my $debug = $dev ? $c->{debug_js} : undef;    # (with source maps: Lyn::Compiler::DebugCode)
         if (length($c->{browser_fn}) && !$seen_bfn{$c->{file}}++) {
-            push @bfn_js, $c->{browser_fn};
+            push @bfn_js, $debug ? @{ $debug->{functions} } : $c->{browser_fn};
         }
-        push @reg_js, $c->{js} if length($c->{js} // '');
+        push @reg_js, $debug ? $debug->{components}{$cname} : $c->{js} if length($c->{js} // '');
     }
     my $comp_js = [ @bfn_js, @reg_js ];
-    my $dev = defined($opts{dev}) ? ($opts{dev} ? 1 : 0) : ($self->{config}->dev ? 1 : 0);
-    $dev = 0 if Lyn::Env->is_production;
     return Lyn::Runtime::BrowserRuntime->runtime_tags(
         modules     => $ctx->used_modules,
         used_pl     => $ctx->used_pl,

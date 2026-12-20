@@ -6,7 +6,11 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 
 use IO::Socket::INET;
+use Cwd ();
+use Digest::SHA qw(sha256_hex);
 use Errno ();
+use HTTP::Tiny ();
+use IO::Handle ();
 use Socket ();
 use Time::HiRes qw(time);
 
@@ -34,6 +38,35 @@ my %STATUS_TEXT = (
     500 => 'Internal Server Error',
     501 => 'Not Implemented',
 );
+
+# Names the project on the hot-reload address, for `lynp serve --reuse`: a hash, so it gives away no path
+our $PROJECT_HEADER = 'X-Lyn-Project';
+
+sub project_id ($class, $config) {
+    my $root = Cwd::realpath($config->root) // $config->root;
+    utf8::encode($root) if utf8::is_utf8($root);
+    return substr(sha256_hex("lyn-project\0$root"), 0, 16);
+}
+
+# Whether a server has the port: one that answers, or one that keeps another from listening there
+sub taken ($class, $host, $port) {
+    return 0 unless $port;
+    # (with a Timeout, older versions of IO::Socket give a socket for a refused connection too: is it connected?)
+    my $peer = IO::Socket::INET->new(PeerHost => _reachable($host), PeerPort => $port, Proto => 'tcp', Timeout => 1);
+    return 1 if $peer && defined $peer->connected;
+    return 0 if IO::Socket::INET->new(LocalHost => $host, LocalPort => $port, Proto => 'tcp', Listen => 1, ReuseAddr => 1);
+    return $!{EADDRINUSE} ? 1 : 0;    # (listen says what else is wrong with the address)
+}
+
+# Whether the server there is the dev server of this project
+sub serves ($class, $host, $port, $config) {
+    my $res = HTTP::Tiny->new(timeout => 5, max_redirect => 0, proxy => undef, http_proxy => undef)
+        ->get('http://' . _reachable($host) . ":$port/_lyn/hmr");
+    return ($res->{headers}{ lc $PROJECT_HEADER } // '') eq $class->project_id($config) ? 1 : 0;
+}
+
+# An address to connect to: 0.0.0.0 stands for every address of this machine
+sub _reachable ($host) { return $host eq '0.0.0.0' ? '127.0.0.1' : $host }
 
 sub new ($class, %opts) {
     return bless {
@@ -77,6 +110,7 @@ sub run ($self, %opts) {
         print "Lyn Perl dev server listening on http://$self->{host}:$self->{port}\n";
         print "Lyn Studio available at        http://$self->{host}:$self->{port}/_lyn/studio\n";
         print "Lyn Admin UI:                  http://$self->{host}:$self->{port}/_lyn/admin\n";
+        STDOUT->flush;    # (whatever started this, VS Code for one, waits for these lines)
     }
 
     my $max_reqs = $opts{max_requests} // 0;

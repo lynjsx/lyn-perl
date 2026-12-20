@@ -22,6 +22,7 @@ use Lyn::Permissions;
 use Lyn::Service;
 use Lyn::Http::Request;
 use Lyn::Http::Response;
+use Lyn::Http::DevServer ();
 use Lyn::Runtime::BrowserRuntime;
 use Lyn::Runtime::ComponentContext;
 use Lyn::Runtime::Helpers ();    # (the error pages escape with it)
@@ -284,7 +285,10 @@ sub _respond ($self, $req) {
         } else {
             $res = Lyn::Http::Response->json(
                 $self->{project}->hmr_fingerprint,
-                headers => { 'Cache-Control' => 'no-store' },
+                headers => {
+                    'Cache-Control' => 'no-store',
+                    $Lyn::Http::DevServer::PROJECT_HEADER => Lyn::Http::DevServer->project_id($cfg),
+                },
             );
         }
         $self->_apply_security_headers($res, $req) if $cfg->security_headers;

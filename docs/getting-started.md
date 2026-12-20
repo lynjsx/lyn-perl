@@ -37,6 +37,9 @@ Open:
 - **Lyn Studio**: `http://127.0.0.1:8083/_lyn/studio`
 - **Lyn Admin**: `http://127.0.0.1:8083/_lyn/admin`
 
+In VS Code, the options of **Run and Debug** start the app and stop at breakpoints in `.lynp` files: see
+[Debug in VS Code](cli.md#debug-in-vs-code).
+
 Edit any `.lynp` page or component under `ui/` to hot-swap markup and handlers while keeping island `state()` and scroll position intact, or edit `public/style.css` to reload styles without touching DOM state. In production (`LYN_ENV=production` or `dev => 0`), HMR is disabled completely (`/_lyn/hmr` returns `404`, no `<meta name="lyn-hmr">` or `hmr.js` is emitted, and static MPA pages ship 0 bytes of JS).
 
 ## Environment Variables & `.env`

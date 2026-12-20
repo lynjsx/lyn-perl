@@ -70,6 +70,7 @@ lynp — Lyn Perl (.lynp) CLI
 Usage:
   lynp new <dir>                         Scaffold a new zero-dep Lyn Perl app
   lynp serve [dir] [--port N] [--host H] [--split=api|ui]  Start DevServer + Lyn Studio + Lyn Admin
+  lynp serve [dir] --reuse                                 The same; exits with 0 when this project's dev server already has the port
   lynp check [dir] [--format text|json|github]             Compile & check all .lynp files
   lynp list  [dir] [--json]                                List pages, JSON endpoints, and RPCs
   lynp compile <file.lynp> [--js]                          Inspect compiled Perl or JS output
@@ -185,20 +186,102 @@ sub Home() {
 }
 INDEX
 
+    _write_vscode($root);
+
     print "Created Lyn Perl app in $root\n";
     print "Run: lynp serve $target\n";
     return 0;
 }
 
-sub _cmd_serve ($class, @argv) {
-    my ($dir, $port, $host, $split) = ('.', undef, undef, undef);
+# How VS Code starts the dev server and stops at breakpoints in .lynp files (docs/cli.md, "Debug in VS Code")
+sub _write_vscode ($root) {
+    my $dir = File::Spec->catdir($root, '.vscode');
+    make_path($dir);
+    my $n = 0;
+    my %rank = map { $_ => ++$n } qw(version name label type request program command configurations);    # (what one looks for first)
+    my $json = JSON::PP->new->utf8->pretty->indent_length(2)->space_before(0)
+        ->sort_by(sub { ($rank{$JSON::PP::a} // 99) <=> ($rank{$JSON::PP::b} // 99) || $JSON::PP::a cmp $JSON::PP::b });
+    my %browser = (type => 'chrome', request => 'launch', webRoot => '${workspaceFolder}', skipFiles => ['**/_lyn/**']);
+    _write_new(File::Spec->catfile($dir, 'launch.json'), $json->encode({
+        version        => '0.2.0',
+        configurations => [
+            { name => 'Lyn: browser only', %browser, url => 'http://127.0.0.1:8083', preLaunchTask => 'lynp serve' },
+            {
+                name => 'Lyn: server only', type => 'perl', request => 'launch', program => '${workspaceFolder}/.vscode/serve.pl',
+                root => '${workspaceFolder}', args => [ '--port', '8090' ], exec => 'perl', execArgs => [], env => {}, inc => [],
+                console => 'integratedTerminal', sessions => 'single', stopOnEntry => JSON::PP::false,
+            },
+            {
+                name => 'Lyn: browser at 8090', %browser, url => 'http://127.0.0.1:8090', preLaunchTask => 'wait for port 8090',
+                presentation => { hidden => JSON::PP::true },
+            },
+        ],
+        compounds => [ {
+            name => 'Lyn: full stack (server + browser)', configurations => [ 'Lyn: server only', 'Lyn: browser at 8090' ],
+            stopAll => JSON::PP::true,
+        } ],
+    }));
+    _write_new(File::Spec->catfile($dir, 'tasks.json'), $json->encode({
+        version => '2.0.0',
+        tasks   => [
+            {
+                label => 'lynp serve', type => 'shell', command => 'lynp serve --reuse', options => { cwd => '${workspaceFolder}' },
+                isBackground => JSON::PP::true,
+                problemMatcher => {
+                    owner      => 'lyn',
+                    pattern    => { regexp => '^(__lyn_none__)(\\d+)(.*)$', file => 1, line => 2, message => 3 },
+                    background => {
+                        activeOnStart => JSON::PP::true, beginsPattern => '^__lyn_none__$',
+                        endsPattern   => 'dev server (listening|already listening) on http',
+                    },
+                },
+            },
+            {
+                label => 'wait for port 8090', type => 'process', command => 'perl',
+                args  => [ '-MIO::Socket::INET', '-e',
+                    q{for (1 .. 150) { exit if IO::Socket::INET->new('127.0.0.1:8090'); select(undef, undef, undef, 0.2) } die "nothing answers on port 8090\n"} ],
+                presentation => { reveal => 'silent' }, problemMatcher => [],
+            },
+        ],
+    }));
+    _write_new(File::Spec->catfile($dir, 'settings.json'), $json->encode({ 'debug.allowBreakpointsEverywhere' => JSON::PP::true }));
+    _write_new(File::Spec->catfile($dir, 'serve.pl'), <<'SERVE');
+# `lynp serve` under Perl's debugger: what "Lyn: server only" in launch.json runs.
+use v5.34;
+use Lyn::Cli;
+
+# The app is compiled before the program starts, so that breakpoints in its .lynp files can be set at the start
+my $serve;
+BEGIN { $serve = Lyn::Cli->prepare_serve(@ARGV) }
+exit $serve->();
+SERVE
+    return;
+}
+
+sub _cmd_serve ($class, @argv) { return $class->prepare_serve(@argv)->() }
+
+# Loads the app, and returns the sub that serves it and returns the exit status
+sub prepare_serve ($class, @argv) {
+    my ($dir, $port, $host, $split, $reuse) = ('.', undef, undef, undef, 0);
     while (@argv) {
         my $a = shift @argv;
         if ($a eq '--port' || $a eq '-p')    { $port  = shift @argv; }
         elsif ($a eq '--host' || $a eq '-h') { $host  = shift @argv; }
         elsif ($a =~ /\A--(?:split|only)=(.+)\z/) { $split = $1; }
         elsif ($a eq '--split' || $a eq '--only') { $split = shift @argv; }
+        elsif ($a eq '--reuse')              { $reuse = 1; }
         else                                 { $dir   = $a; }
+    }
+    # Before the app's own code runs: a server that says it runs has to have the port
+    my $given = Lyn::Config->load($dir);
+    my ($at, $on) = ($host // $given->host, defined($port) ? int($port) : $given->port);
+    if (Lyn::Http::DevServer->taken($at, $on)) {
+        if ($reuse && Lyn::Http::DevServer->serves($at, $on, $given)) {
+            print "Lyn Perl dev server already listening on http://$at:$on: it is this project's\n";
+            return sub { 0 };
+        }
+        warn "$at:$on is already in use by another " . ($reuse ? 'server' : 'program') . ": stop it, or choose another port with --port\n";
+        return sub { 1 };
     }
     # Before the app is built: an `api` node reads its role to require signed calls (and a secret in production)
     if (defined $split) {
@@ -212,8 +295,14 @@ sub _cmd_serve ($class, @argv) {
         host => $host // $config->host,
         port => defined($port) ? int($port) : $config->port,
     );
-    $srv->run;
-    return 0;
+    return sub {
+        if (!eval { $srv->listen; 1 }) {
+            warn $@ =~ s/ at \S+ line \d+\.?\n\z//r . ": choose another port with --port\n";
+            return 1;
+        }
+        $srv->run;
+        return 0;
+    };
 }
 
 # (app, config) for `lynp serve`: app.psgi's answer (a PSGI app or a Lyn::Http::App) when the directory has one

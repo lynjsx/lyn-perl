@@ -5,7 +5,7 @@
 | Command | Description |
 | --- | --- |
 | `lynp new <dir>` | Scaffold a ready-to-run zero-dep Lyn Perl app (`lyn.json`, `app.psgi`, `ui/pages/`) |
-| `lynp serve [dir] [--port 8083]` | Start the pure-Perl `IO::Socket::INET` DevServer + Lyn Studio |
+| `lynp serve [dir] [--port 8083]` | Start the pure-Perl `IO::Socket::INET` DevServer + Lyn Studio; `--reuse` exits with 0 when this project's dev server already has the port |
 | `lynp check [dir] [--format text\|json\|github]` | Compile and verify every `.lynp` file (great for CI / GitHub Actions) |
 | `lynp list [dir] [--json]` | Print all discovered pages, JSON endpoints, and Server RPCs |
 | `lynp compile <file.lynp> [--js]` | Inspect generated Perl SSR code or browser JS island code |

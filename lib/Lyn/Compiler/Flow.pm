@@ -276,9 +276,9 @@ sub _names ($code) {
 }
 
 # The variables a statement changes: name => 'set' (another value) or 'in' (what it holds is changed in place)
-sub _changed ($code) {
+# ($m: the code with its strings blanked)
+sub _changed ($code, $m = _mask($code)) {
     my %out;
-    my $m = _mask($code);
     my $tail = qr/(?:(?:->\s*)?(?:(?<b>\{(?:[^{}]++|(?&b))*\})|(?<s>\[(?:[^\[\]]++|(?&s))*\]))|->\s*\@\*)/;
     my $op = qr{(?:\*\*|//|\|\||&&|<<|>>|[-+*/.x%|&^])?=(?![=~>])};
     my $note = sub ($sig, $name, $path) {
@@ -584,7 +584,7 @@ sub _assigns_state ($self, $v, $sname, $line) {
 # The same for what a piece of code assigns, but not in the subs in it, which run later
 sub _assigned_in ($self, $code, $st, $line) {
     my $now = _mask($code) =~ s/\bsub\s*(?:\([^()]*\))?\s*(\{(?:[^{}]++|(?1))*\})/sub/gr;
-    my $changed = _changed($now);
+    my $changed = _changed($code, $now);
     for my $n (sort grep { $changed->{$_} eq 'set' } keys %$changed) {
         my $v = value_of($st, $n) // next;
         next if $v->{k} ne 'state' || $now =~ /\bmy\s*(?:\([^()]*)?\Q$n\E\b/;
@@ -1095,6 +1095,7 @@ sub _run_stmt ($self, $n, $st) {
             my $spec = &{"${A}::_parse_call_spec"}($lhs, $args, $self->{file}, $line);
             my $idx = @{ $self->{call_specs} };
             @$spec{qw(ctx line idx)} = (_ctx($st), $line, $idx);
+            $spec->{target_line} = $line + _lines(substr($c, 0, index($c, $spec->{target})));
             push @{ $self->{call_specs} }, $spec;
             for my $slot (sort keys %{ $spec->{vars} }) {
                 my $vn = $spec->{vars}{$slot} // next;

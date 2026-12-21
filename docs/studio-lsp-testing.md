@@ -17,6 +17,7 @@ Auto-enabled during development, **Lyn Studio** delivers the exact same dark/lig
 
 - **Overview & Environment**: Perl version, `.lynp` file count, Static vs Interactive split, and the values loaded from `.env` files with `Lyn::Env->load` plus the `LYN_*`/`PLACK_*`/`MOJO_*`/`DANCER_*` process variables. The value of a sensitive key (`SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `KEY`, `CREDENTIAL`, `AUTH`, `PRIVATE`, `DSN`, `DATABASE_URL`) arrives with its middle hidden (`sk_l••••••••3f9a`; values under 8 characters are hidden whole). For a value from a `.env` file, **Unmask** shows the full value and **Copy** copies it; both fetch it then from `POST /_lyn/studio/api/env/reveal`, which only Studio's own page can call (`POST`, `X-Lyn-Studio: 1`, same-site) and which only gives values loaded from `.env` files, never the process environment. A secret set only in the process environment stays masked.
 - **Routes & RPC Playground**: Inspect pages & endpoints and run any Perl Server RPC directly with timing + formatted JSON output
+- **Components**: the component graph: props, what renders what, pages and layouts, and who reads or writes each context ([details](#components-the-component-graph))
 - **Auth → Account Impersonation**: See the app as any account in one click, without its password ([how it works](#account-impersonation))
 - **Live Hub**: Inspect live cursor/channels and broadcast test notifications to connected browsers
 - **Jobs & Queue**: Track queued, running, completed, and failed background jobs with live percentage progress
@@ -24,6 +25,20 @@ Auto-enabled during development, **Lyn Studio** delivers the exact same dark/lig
 - **Diagnostics**: Static `.lynp` check + per-file emitted JS bytes, runtime modules, and tree-shaken `__pe.pl` helpers
 - **UI Kit**: Add the built-in [DataTable, Pagination, VirtualList & CrudPanel](ui-kit.md) components, export any project `.lynp` file as a `.lyn-ui.json` bundle, and install a pasted bundle
 - **Topbar `Admin` Link**: Click **Admin** in the Studio topbar to jump straight to `/_lyn/admin` (the Application Admin Console)
+
+### Components: the component graph
+
+The **Components** tab draws the app from the compiler's own reading of every `.lynp` file (nothing is run):
+
+- Every component as a box: pages (with their route), layouts and components, in columns from the pages to what they render. A page is a file under `ui/pages/` (its last component) or a sub with `route('/path');` above it; `not_found.lynp` shows as the page for `/*`; the `layout.lynp` of a folder is the layout of the pages in it and in the folders below.
+- **Renders**: an arrow from a component to each component it uses, labelled with the props it passes (`title, count, children`), tags inside `{...}` (a `map { <Card ... /> }`) and attribute values included. `permission="..."` on a tag is a guard, not a prop, and is left out. A layout's dashed arrow points to the pages it wraps.
+- **Props**: a sub's parameters in order, with the default as written (`$count = 0`). Perl has no types, so the type is empty unless `params(id => 'int')` gives one; a parameter without a default is required (a list `@rest` never is).
+- **Contexts** as round boxes:
+  - `client:cart`, shared state: `my $cart = context('cart', [])`. A component *writes* it when its code changes the variable anywhere besides the declaration, handlers included: `$cart = ...`, `$cart->{n} += 1`, `push @{$cart}, $sku`, `delete $cart->{id}`, `$n++`. Otherwise it reads it.
+  - `server:plan`, the value the server gives a key: `Lyn::Context->define('plan', ...)` or `Lyn::Context->set('plan', ...)`, in `bootstrap.pl` (shown as the writer by its path), a component or a server function. A component whose `context('plan', ...)` renders with that value reads it.
+- Click a box for its details: the props, what it renders and with which props, who renders it (and a required prop they leave out), the layouts around it, and its contexts. Clicking a context lists who writes and who reads it.
+- The list on the left filters by name, route or file; scroll to zoom and drag to move. Components that nothing renders, and files that don't compile (with the line and message), are listed when nothing is selected; the rest of the graph is still drawn.
+- `GET /_lyn/studio/api/graph` answers the same data as JSON: `{components: [{id, name, file, line, kind, route, layouts, props: [{name, type, required, default}], renders: [{component, tag, props, line}], contexts: [{id, key, kind, access, variable}]}], contexts: [{id, key, kind, default, readers, writers}], problems: [{file, line, message}]}`. A component's id is its name (a component is known by its name in the whole app); a tag no component has gets `component: null`. Every Lyn port answers it in this shape and draws it with the same view (`lib/Lyn/studio-graph.js`).
 
 ### Account Impersonation
 

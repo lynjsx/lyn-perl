@@ -5,6 +5,9 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 
+# The values read from .env files by load(), for Studio's .env view (the process environment is not in here)
+my %LOADED;
+
 sub load ($class, $path = '.env', %opts) {
     my $overwrite = $opts{overwrite} ? 1 : 0;
     return {} unless defined($path) && -f $path;
@@ -36,10 +39,32 @@ sub load ($class, $path = '.env', %opts) {
         }
 
         $loaded{$k} = $v;
+        $LOADED{$k} = $v;
         $ENV{$k} = $v if $overwrite || !exists $ENV{$k};
     }
     close $fh;
     return \%loaded;
+}
+
+# A value loaded from a .env file by load() (not the process environment), or undef.
+sub loaded ($class, $key) { defined($key) ? $LOADED{$key} : undef }
+
+# The keys loaded from .env files by load(), sorted.
+sub loaded_keys ($class) { [ sort keys %LOADED ] }
+
+# Forgets what load() read (for tests); %ENV is left as it is.
+sub reset_loaded ($class) { %LOADED = (); return; }
+
+# Hides the middle of a value, keeping a few characters at each end so two values can be told apart:
+# under 8 characters it is hidden whole, 8-15 keep 2 at each end, 16 or more keep 4. By character, so a
+# multibyte character is never cut in half (a UTF-8 byte string is decoded first).
+sub mask_middle ($class, $value) {
+    my $s = $value // '';
+    utf8::decode($s) unless utf8::is_utf8($s);
+    my $len = length($s);
+    return "\x{2022}" x 8 if $len < 8;
+    my $keep = $len >= 16 ? 4 : 2;
+    return substr($s, 0, $keep) . ("\x{2022}" x 8) . substr($s, -$keep);
 }
 
 sub get ($class, $key, $default = undef) {

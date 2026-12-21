@@ -9,6 +9,7 @@ use POSIX qw(strftime);
 use JSON::PP qw(encode_json);
 use Cwd qw(realpath);
 use File::Spec;
+use File::Basename ();
 use Scalar::Util ();
 use Lyn;
 use Lyn::Http::Response;
@@ -48,6 +49,10 @@ sub handle ($self, $req) {
     }
     if ($m eq 'GET' && $sub eq '/api/routes') {
         return Lyn::Http::Response->json($self->_routes_payload);
+    }
+    if ($m eq 'GET' && $sub eq '/api/graph') {
+        # Components, props, what renders what, and the contexts each component reads or writes
+        return Lyn::Http::Response->json($self->{project}->graph);
     }
     if ($m eq 'GET' && $sub eq '/api/live') {
         return Lyn::Http::Response->json($self->_live_payload);
@@ -342,6 +347,18 @@ sub _diagnostics_payload ($self) {
     };
 }
 
+my $GRAPH_JS;
+sub _graph_js () {
+    return $GRAPH_JS //= do {
+        my $path = File::Spec->catfile(File::Basename::dirname(__FILE__), 'studio-graph.js');
+        open my $fh, '<:raw', $path or die "Cannot read $path: $!";
+        local $/;
+        my $js = <$fh>;
+        close $fh;
+        $js;
+    };
+}
+
 sub _render_html ($self, $base) {
     my $rpc_json  = encode_json($self->{project}->config->rpc_path);
     my $base_json = encode_json($base);
@@ -429,6 +446,7 @@ sub _render_html ($self, $base) {
   <nav class="tb-center" aria-label="Primary sections">
     <button class="top-nav active" data-tab="overview">Overview</button>
     <button class="top-nav" data-tab="routes">Routes &amp; RPC</button>
+    <button class="top-nav" data-tab="graph">Components</button>
     <button class="top-nav" data-tab="auth">Auth</button>
     <button class="top-nav" data-tab="live">Live Hub</button>
     <button class="top-nav" data-tab="queue">Jobs &amp; Queue</button>
@@ -515,12 +533,29 @@ async function loadTab(tab, sub = null) {
   refreshChrome();
   if (tab === 'overview') return renderOverview(sub || 'summary');
   if (tab === 'routes') return renderRoutes(sub || 'pages');
+  if (tab === 'graph') return renderGraph();
   if (tab === 'auth') return renderAuth();
   if (tab === 'live') return renderLive(sub || 'channels');
   if (tab === 'queue') return renderQueue(sub || 'all');
   if (tab === 'profiler') return renderProfiler(sub || 'all');
   if (tab === 'diagnostics') return renderDiagnostics(sub || 'check');
   if (tab === 'ui') return renderUi(sub || 'catalog');
+}
+
+// --- COMPONENT GRAPH (the same view in every Lyn port: studio-graph.js) ---
+async function renderGraph() {
+  activeSub = null;
+  setSidebar(`<div class="side-group">Components</div><div class="pad muted" style="padding:8px 10px;font-size:12px">Props, what renders what, and who reads or writes each context. Click a box to see its details; scroll to zoom, drag to move.</div>`);
+  setMain('<h1>Component graph <button class="btn sec" onclick="renderGraph()">Refresh</button></h1><div id="lyn-graph"><p class="muted">Reading the project…</p></div>');
+  let data;
+  try { data = await api('graph'); } catch (e) { data = { error: String(e && e.message || e) }; }
+  const box = document.getElementById('lyn-graph');
+  if (!box) return;
+  if (!data || data.error || !Array.isArray(data.components)) {
+    box.innerHTML = `<div class="card pad"><span class="badge b-err">Error</span> ${esc((data && data.error) || 'The graph could not be read')}</div>`;
+    return;
+  }
+  LynGraph.mount(box, data);
 }
 
 async function renderOverview(sub) {
@@ -969,6 +1004,8 @@ STUDIO_HTML
     $html =~ s/__PERL_VER__/$perl_ver/g;
     $html =~ s/__BASE_JSON__/$base_json/g;
     $html =~ s/__RPC_JSON__/$rpc_json/g;
+    # The component graph view: one file, the same in every Lyn port (after the placeholders, which it must not meet)
+    $html =~ s{</body>}{<script>\n${\ _graph_js()}</script>\n</body>};
     return $html;
 }
 

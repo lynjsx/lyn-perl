@@ -26,7 +26,7 @@ Configure any LSP client (Neovim, Helix, Emacs, VS Code) to launch `lynp lsp` fo
 
 Enabled automatically during development, **Lyn Studio** shares the exact unified layout across Lyn PHP, Lyn Ruby, and Lyn Perl:
 
-- **Overview & Redacted ENV**: Perl version, `.lynp` count, Static vs Interactive component split, and redacted `LYN_*`/`PLACK_*`/`MOJO_*`/`DANCER_*` variables
+- **Overview & Environment**: Perl version, `.lynp` file count, Static vs Interactive split, and the values loaded from `.env` files with `Lyn::Env->load` plus the `LYN_*`/`PLACK_*`/`MOJO_*`/`DANCER_*` process variables. The value of a sensitive key (`SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `KEY`, `CREDENTIAL`, `AUTH`, `PRIVATE`, `DSN`, `DATABASE_URL`) arrives with its middle hidden (`sk_l••••••••3f9a`; values under 8 characters are hidden whole). For a value from a `.env` file, **Unmask** shows the full value and **Copy** copies it; both fetch it then from `POST /_lyn/studio/api/env/reveal`, which only Studio's own page can call (`POST`, `X-Lyn-Studio: 1`, same-site) and which only gives values loaded from `.env` files, never the process environment. A secret set only in the process environment stays masked.
 - **Routes & RPC Playground**: Inspect pages, JSON endpoints, and invoke any Perl Server RPC directly from the browser with timing + formatted JSON output
 - **Live Hub**: Inspect live cursor/channels and publish test notifications to connected browsers
 - **Request Profiler**: Live request log with status badges, durations, and error filtering

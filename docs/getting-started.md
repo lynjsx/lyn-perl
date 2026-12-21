@@ -71,7 +71,7 @@ S3_ACCESS_KEY=your-access-key
 S3_SECRET_KEY=your-secret-key
 ```
 
-> **Security**: Never commit `.env` to Git. Keys matching `SECRET`, `TOKEN`, `PASSWORD`, `KEY`, `AUTH`, `DSN`, or `DATABASE_URL` are automatically redacted inside **Lyn Studio → Overview → Environment**.
+> **Security**: Never commit `.env` to Git. Keys matching `SECRET`, `TOKEN`, `PASSWORD`, `KEY`, `AUTH`, `DSN`, or `DATABASE_URL` have the middle of their value hidden inside **Lyn Studio → Overview → Environment** (**Unmask** and **Copy** fetch the full value of one loaded from a `.env` file).
 
 ## Project Layout
 

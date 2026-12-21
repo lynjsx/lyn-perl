@@ -529,15 +529,7 @@ sub _build_file_routes ($self, $paths) {
         }
         next if $explicit_files{$path};
 
-        # Derive URL pattern from file path (`pages/index.lynp` -> `/`, `pages/users/[id].lynp` -> `/users/:id`)
-        my $url = '/' . $rel;
-        $url =~ s{\\}{/}g;
-        $url =~ s/\.lynp\z//;
-        $url =~ s{/index\z}{};
-        $url = '/' unless length($url);
-        $url =~ s{\[\.\.\.([A-Za-z_]\w*)\]}{*$1}g;
-        $url =~ s{\[([A-Za-z_]\w*)\]}{:$1}g;
-
+        my $url = _page_url($rel);
         my ($rx, $pnames) = _compile_route_pattern($url);
         push @{ $self->{page_routes} }, {
             pattern  => $url,
@@ -549,6 +541,18 @@ sub _build_file_routes ($self, $paths) {
             explicit => 0,
         };
     }
+}
+
+# The URL of a file under `ui/pages/`, from its path there (`index.lynp` -> `/`, `users/[id].lynp` -> `/users/:id`)
+sub _page_url ($rel) {
+    my $url = '/' . $rel;
+    $url =~ s{\\}{/}g;
+    $url =~ s/\.lynp\z//;
+    $url =~ s{/index\z}{};
+    $url = '/' unless length($url);
+    $url =~ s{\[\.\.\.([A-Za-z_]\w*)\]}{*$1}g;
+    $url =~ s{\[([A-Za-z_]\w*)\]}{:$1}g;
+    return $url;
 }
 
 # Guards on components that would not run (files: path => compiled file):
@@ -638,7 +642,9 @@ sub _check_extern_calls ($self, $files) {
     return 1;
 }
 
-sub _layouts_for_file ($self, $file) {
+# The layouts around a page file, outermost first ($files: path => { compiled => { components } }, the loaded files
+# unless given)
+sub _layouts_for_file ($self, $file, $files = $self->{files}) {
     my $pages_dir = File::Spec->canonpath(File::Spec->catdir($self->{config}->ui_dir, 'pages'));
     my $dir = File::Spec->canonpath(dirname($file));
     my @layouts;
@@ -651,8 +657,8 @@ sub _layouts_for_file ($self, $file) {
     for my $step ('', @segs) {
         $cur = length($step) ? File::Spec->catdir($cur, $step) : $pages_dir;
         my $lf = File::Spec->canonpath(File::Spec->catfile($cur, 'layout.lynp'));
-        if (exists $self->{files}{$lf}) {
-            my $comps = $self->{files}{$lf}{compiled}{components};
+        if (exists $files->{$lf}) {
+            my $comps = $files->{$lf}{compiled}{components};
             push @layouts, $comps->[-1]{name} if @$comps;
         }
     }
@@ -870,6 +876,13 @@ sub write_cache ($self) {
         $count++;
     }
     return $count;
+}
+
+# The component graph Lyn Studio draws: components, props, what renders what, pages, layouts and contexts
+# (see Lyn::Project::Graph)
+sub graph ($self) {
+    require Lyn::Project::Graph;
+    return Lyn::Project::Graph->build($self);
 }
 
 sub clear_cache ($self) {

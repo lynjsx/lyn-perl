@@ -28,6 +28,7 @@ Enabled automatically during development, **Lyn Studio** shares the exact unifie
 
 - **Overview & Redacted ENV**: Perl version, `.lynp` count, Static vs Interactive component split, and redacted `LYN_*`/`PLACK_*`/`MOJO_*`/`DANCER_*` variables
 - **Routes & RPC Playground**: Inspect pages, JSON endpoints, and invoke any Perl Server RPC directly from the browser with timing + formatted JSON output
+- **Components**: the component graph: props, what renders what, pages and layouts, and who reads or writes each context ([details](studio-lsp-testing.md#components-the-component-graph))
 - **Live Hub**: Inspect live cursor/channels and publish test notifications to connected browsers
 - **Request Profiler**: Live request log with status badges, durations, and error filtering
 - **Diagnostics**: Run compiler checks and inspect per-file emitted JS byte sizes, modules, and tree-shaken `__pe.pl` helpers

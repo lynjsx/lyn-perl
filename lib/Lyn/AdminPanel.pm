@@ -1756,7 +1756,11 @@ sub _html_esc ($s) {
 # The pages (lib/Lyn/Dev/ui: the same files in every Lyn port)
 
 sub _render_html ($self) {
-    return Lyn::Dev::Ui->page('admin.html', __BASE_JSON__ => Lyn::Dev::Ui->script_json($self->{prefix}), __ADMIN_TITLE__ => _html_esc($self->{title}));
+    return Lyn::Dev::Ui->page('admin.html',
+        __BASE_JSON__    => Lyn::Dev::Ui->script_json($self->{prefix}),
+        __ADMIN_TITLE__  => _html_esc($self->{title}),
+        __ADMIN_PREFIX__ => _html_esc($self->{prefix}),
+    );
 }
 
 sub _render_login_html ($self, $req) {

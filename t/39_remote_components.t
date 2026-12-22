@@ -5,12 +5,15 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 use utf8;
 use Test::More;
+use Cwd qw(abs_path);
 use Digest::SHA qw(sha256_hex);
 use File::Spec;
+use File::Temp qw(tempdir);
 use FindBin qw($RealBin);
 use lib "$RealBin/lib";
 use Encode ();
 use IO::Socket::INET;
+use IPC::Open3 qw(open3);
 use JSON::PP ();
 use MIME::Base64 ();
 use Time::HiRes ();
@@ -363,6 +366,31 @@ subtest "somebody else's code" => sub {
     like($page->("sub Demo() { return <b>x</b>; }\n", seconds => 0.3), qr/still running\. Try again/, 'one run at a time');
     close $lock;
     like($page->("sub Demo() { return <b>x</b>; }\n"), qr/<b>x<\/b>/, 'and then the next');
+};
+
+subtest "macOS's sandbox around it" => sub {
+    if ($^O ne 'darwin' || !-x '/usr/bin/sandbox-exec') {
+        is_deeply([ Lyn::Ui::RemoteDemo::_mac_sandbox($^X, '/tmp') ], [], 'only there');
+        return;
+    }
+    # On its own, without what the process gives up itself
+    my $dir = abs_path(tempdir(CLEANUP => 1)) . '/a "folder" ü';
+    mkdir $dir or die $!;
+    symlink abs_path("$RealBin/../lib"), "$dir/lib" or die $!;
+    spew("$dir/mine", 'mine');
+    my $other = app_dir('secret' => 'of somebody');
+    my @sandbox = Lyn::Ui::RemoteDemo::_mac_sandbox($^X, $dir);
+    my $run = sub ($code) {
+        my $pid = open3(my $in, my $out, undef, @sandbox, $^X, "-I$dir/lib", '-MIO::Socket::INET', '-e', "print eval { $code } // 'no'", $dir, $other);
+        my $said = do { local $/; <$out> } // '';
+        waitpid $pid, 0;
+        return $said;
+    };
+    my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 5) or die $!;
+    my $port   = $server->sockport;
+    is($run->('require Lyn::Json; open my $f, "<", "$ARGV[0]/mine" or die; <$f>'), 'mine', 'it runs, and reads its folder and the library');
+    is($run->($_->[1]), 'no', "no way to $_->[0]") for [ 'the network', "IO::Socket::INET->new('127.0.0.1:$port') ? 'yes' : undef" ], [ 'a file of another folder', 'my $f; open($f, "<", "$ARGV[1]/secret") ? <$f> : undef' ],
+        [ 'write', 'open(my $f, ">", "$ARGV[0]/new") ? "yes" : undef' ], [ 'another program', 'no warnings; exec { "/bin/echo" } "echo", "yes"; undef' ], [ 'a process of its own', 'my $p = fork; defined $p ? ($p ? "yes" : "") : undef' ];
 };
 
 subtest "the demo's process, from inside" => sub {

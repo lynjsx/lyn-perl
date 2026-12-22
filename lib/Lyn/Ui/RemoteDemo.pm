@@ -16,6 +16,7 @@ use File::Temp ();
 use JSON::PP ();
 use POSIX qw(WNOHANG);
 use Time::HiRes ();
+use Lyn::Runtime::BrowserRuntime;
 
 # Renders a component of a remote library together with its demo, for Studio's UI Kit tab.
 #
@@ -26,6 +27,7 @@ use Time::HiRes ();
 #  - only the environment variables in @ENVIRONMENT: nothing from .env, no keys, no tokens;
 #  - no way to open a file, a folder or a connection, to start a program or to load a module: the process uses up its
 #    file descriptors before it runs that code, and compiles it with those operators switched off (Opcode);
+#  - on macOS, the system's own sandbox as well: no network, no other program, only its folder and Perl's own files;
 #  - limits on its time, output and memory; its whole process group is killed when it goes over one;
 #  - one run at a time per demo.
 #
@@ -84,7 +86,7 @@ sub _run ($dir, $limit) {
     my $script = join '; ', (map { "ulimit $_ 2>/dev/null" }
         '-c 0', '-t ' . (int($limit->{seconds}) + 1), '-f 40000', '-n 64', '-v ' . $limit->{memory_mb} * 1024), 'exec "$@"';
     my $perl = File::Spec->file_name_is_absolute($^X) ? $^X : $Config::Config{perlpath};
-    my @command = ('/bin/sh', '-c', $script, 'sh', $perl, "-I$dir/lib", '-MLyn::Ui::DemoProcess', '-e', 'Lyn::Ui::DemoProcess->main', $dir);
+    my @command = ('/bin/sh', '-c', $script, 'sh', _mac_sandbox($perl, $dir), $perl, "-I$dir/lib", '-MLyn::Ui::DemoProcess', '-e', 'Lyn::Ui::DemoProcess->main', $dir);
     my %env = (
         PATH => '/usr/bin:/bin',
         HOME => $dir, TMPDIR => $dir,
@@ -126,6 +128,22 @@ sub _run ($dir, $limit) {
         die "The demo doesn't work: " . Encode::decode('UTF-8', $why) . "\n";
     }
     return _slurp($out);
+}
+
+# The start of the command that puts it in macOS's sandbox, by the program that has always come with the system;
+# elsewhere nothing
+sub _mac_sandbox ($perl, $dir) {
+    my $program = '/usr/bin/sandbox-exec';
+    return () unless $^O eq 'darwin' && -x $program;
+    my $quote = sub ($path) { return '"' . $path =~ s/(["\\])/\\$1/gr . '"' };
+    my $real  = Cwd::realpath($perl);
+    # (/usr/bin/perl of macOS starts /usr/bin/perl5.34)
+    my $may_start = join ' ', (map { '(literal ' . $quote->($_) . ')' } $perl, $real), '(regex #"^/usr/bin/perl5[0-9.]*$")';
+    my @read = grep { $_ ne '/' } qw(/System /usr /opt /Library/Perl /Library/Apple /private/etc/localtime /private/var/db/timezone /dev /nix/store),
+        dirname(dirname($real)), Cwd::realpath("$dir/lib"), Cwd::realpath(Lyn::Runtime::BrowserRuntime->dist_dir), $dir;
+    my $may_read = join ' ', '(literal "/")', map { '(subpath ' . $quote->($_) . ')' } @read;
+    return ($program, '-p', join ' ', '(version 1) (allow default) (deny network*) (deny process-fork) (deny process-exec*)', "(allow process-exec* $may_start)",
+        '(deny file-write*) (allow file-write* (literal "/dev/null"))', "(deny file-read-data) (allow file-read-data $may_read)", '(deny file-map-executable (subpath ' . $quote->($dir) . '))');
 }
 
 # What the process holds in memory. Linux has the limit from ulimit -v; macOS doesn't know that one.

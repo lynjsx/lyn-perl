@@ -5,11 +5,14 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 
+use Errno ();
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL O_TRUNC O_NOFOLLOW);
 use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
 use File::Spec;
 use JSON::PP ();
 
+use Lyn::Compiler::Analyzer;
 use Lyn::Compiler::FileCompiler;
 
 # Shareable UI component library (`lynp ui:list`, `ui:add`, `ui:export`, `ui:install`).
@@ -24,6 +27,7 @@ our $LANG   = 'lynp';
 
 my $COMPONENTS_DIR = File::Spec->catdir(dirname(File::Spec->rel2abs(__FILE__)), 'components');
 my $MAX_BUNDLE     = 2 * 1024 * 1024;
+my $MAX_SOURCE     = 200_000;    # bytes of a component to install: compiling takes many times the memory; the built-in ones have a few thousand
 
 my @CATALOG = (
     {
@@ -78,7 +82,8 @@ sub add ($class, $component, $dest_dir, %opts) {
     return _write_component($found->{name}, _slurp($found->{file}), $dest_dir, $opts{overwrite});
 }
 
-# Packages any `.lynp` file into a shareable bundle (compiling it first); writes it to $opts{out} when given
+# Packages any `.lynp` file into a shareable bundle (compiling it first); writes it to $opts{out} when given. With
+# `components` (the project's, by name), the bundle says under `requires` which of the others it uses.
 sub export ($class, $file, %opts) {
     die "Component file not found: $file\n" unless defined($file) && -f $file;
     die "Only .lynp files can be exported: $file\n" unless $file =~ /\.lynp\z/;
@@ -100,6 +105,9 @@ sub export ($class, $file, %opts) {
         components  => \@names,
         source      => $source,
     };
+    my $known = $opts{components} // {};
+    my @uses  = grep { exists $known->{$_} } $class->uses($source, $file);
+    $bundle->{requires} = \@uses if @uses;
 
     if (defined $opts{out}) {
         my $dir = dirname($opts{out});
@@ -137,14 +145,41 @@ sub install ($class, $path_or_json, $dest_dir, %opts) {
         die "Unsupported UI bundle language '$lang' (expected \"$LANG\")\n";
     }
 
-    my $name   = _sanitize_name($bundle->{name} // '');
-    my $source = $bundle->{source};
-    die "UI bundle is missing component source\n" unless defined($source) && !ref($source) && length($source);
+    for my $key (qw(name source)) {
+        die "The UI bundle's \"$key\" must be text\n" if ref $bundle->{$key};
+    }
+    my $source = $bundle->{source} // '';
+    die "UI bundle is missing component source\n" unless length $source;
+    my @requires = ref($bundle->{requires}) eq 'ARRAY' ? grep { defined && !ref } @{ $bundle->{requires} } : ();
+    return $class->install_source($bundle->{name}, $source, $dest_dir, %opts, requires => \@requires);
+}
 
+# Checks a component's source and writes it into $dest_dir as <Name>.lynp; returns the path. With `components` (the
+# names a project has), a component that uses others the project doesn't have isn't installed: it couldn't render.
+sub install_source ($class, $name, $source, $dest_dir, %opts) {
+    $name = _sanitize_name($name);
+    utf8::encode(my $bytes = $source);
+    die "$name is larger than 200,000 bytes, the most a component to install may have\n" if length($bytes) > $MAX_SOURCE;
     my $compiled = _compile($source, "$name.lynp");
     die "UI bundle '$name' contains no Lyn components\n" unless @{ $compiled->{components} };
-
+    if ($opts{components}) {
+        my %have = map { $_ => 1 } @{ $opts{components} };
+        my %seen;
+        my @missing = grep { !$have{$_} && !$seen{$_}++ } @{ $opts{requires} // [] }, $class->uses($source, "$name.lynp");
+        die "$name needs " . join(', ', @missing) . ", which this project doesn't have: install that first\n" if @missing;
+    }
     return _write_component($name, $source, $dest_dir, $opts{overwrite});
+}
+
+# The components a source uses but doesn't declare, in order
+sub uses ($class, $source, $file) {
+    require Lyn::Project::Graph;
+    my $analysis = Lyn::Compiler::Analyzer->new($source, file => $file)->analyze;
+    my (@uses, %seen);
+    $seen{ $_->{name} } = 1 for @{ $analysis->{components} };
+    Lyn::Project::Graph::_jsx_code($_->{body}, $analysis->{jsx_nodes} // [], sub ($tag) { push @uses, $tag->{name} unless $seen{ $tag->{name} }++ })
+        for @{ $analysis->{components} };
+    return @uses;
 }
 
 sub _compile ($source, $file) {
@@ -158,12 +193,26 @@ sub _compile ($source, $file) {
 }
 
 sub _write_component ($name, $source, $dest_dir, $overwrite) {
-    my $safe = _sanitize_name($name);
-    make_path($dest_dir) unless -d $dest_dir;
-    my $path = File::Spec->catfile($dest_dir, "$safe.lynp");
-    die "Component already exists: $path (pass --force to overwrite)\n" if -e $path && !$overwrite;
-    _spew($path, $source);
+    my $path = File::Spec->catfile($dest_dir, _sanitize_name($name) . '.lynp');
+    utf8::encode($source);
+    write_new($path, $source, $overwrite, 'Component');
     return $path;
+}
+
+# Writes a generated or installed file. Never through a symbolic link: that would change a file outside the folder it
+# goes to. Without $overwrite the file is created or it fails: of two at once, one writes it and the other says it exists.
+sub write_new ($path, $bytes, $overwrite, $what) {
+    die "$path is a symbolic link; not writing through it\n" if -l $path;
+    my $dir = dirname($path);
+    make_path($dir, { error => \my $problems }) unless -d $dir;
+    die "Cannot create $dir\n" unless -d $dir;
+    my $fh;
+    if (!sysopen $fh, $path, O_WRONLY | O_CREAT | O_NOFOLLOW | ($overwrite ? O_TRUNC : O_EXCL), 0666) {
+        die "$what already exists: $path (pass --force to overwrite)\n" if $!{EEXIST};
+        die "Cannot write $path: $!\n";
+    }
+    print {$fh} $bytes and close $fh or die "Cannot write $path: $!\n";
+    return;
 }
 
 sub _sanitize_name ($name) {

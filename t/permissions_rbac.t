@@ -392,7 +392,9 @@ is(_req($app, 'DELETE', '/_lyn/admin/api/rbac/permissions',
 my $admin_html = _req($app, 'GET', '/_lyn/admin', cookie => $cookie)->body;
 like($admin_html, qr/data-tab="rbac"/, 'Access Control tab present in topbar');
 like($admin_html, qr/function renderRbacView\(/, 'Access Control UI renderer present');
-like($admin_html, qr/Permissions &amp; RBAC|Permissions & RBAC/, 'Permissions & RBAC docs guide present');
+my ($rbac_docs) = grep { $_->{id} eq 'rbac' } @{ Lyn::Dev::PortInfo->admin_docs->{sections} };
+is($rbac_docs->{label}, 'Permissions & RBAC', 'Permissions & RBAC docs guide present');
+like($rbac_docs->{html}, qr/Permission Objects/, 'with its text');
 like($admin_html, qr/rbacSelectedRoleId = newId;\s*rbacDraftRoleId = null;\s*renderRbacView\(\);/s, 'rbacCreateRole auto-select fix present');
 like($admin_html, qr/if \(activeRole && !rbacLoading\) rbacSelectedRoleId = activeRole\.id;/, 'activeRole !rbacLoading guard present');
 

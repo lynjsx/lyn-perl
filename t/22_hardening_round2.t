@@ -435,8 +435,9 @@ check 'H-53 sessions of an authenticate callback work as before' => sub {
 
 check 'dev sign-in: not for a rebound host name, and never valid in production' => sub {
     seed_users();
-    my $app = admin_app(ability => 'admin');
+    my $app = admin_app();
     is(admin_call($app, 'POST', 'api/dev-login', { id => 1 }, Host => 'evil.example:8083')->status, 403, 'a page of another host name that resolves to 127.0.0.1');
+    is(admin_call(admin_app(ability => 'admin'), 'POST', 'api/dev-login', { id => 1 })->status, 403, 'not where an ability says who may come in');
     my $ok = admin_call($app, 'POST', 'api/dev-login', { id => 1 });
     is($ok->status, 200, 'localhost');
     my ($c) = ($ok->header('Set-Cookie') // '') =~ /\A([^;]+)/;
@@ -625,7 +626,7 @@ LYNP
 
 check 'H-44 exported cells are not formulas' => sub {
     my $js = Lyn::AdminPanel->new(project => Lyn::Http::App->new(root => $DIR, dev => 1)->project)->_render_html;
-    my ($fn) = $js =~ /(const escCsv = v => .*?;\n)  const lines/s;
+    my ($fn) = $js =~ /(const csvText = [^\n]*;\n\s*const escCsv = [^\n]*;\n)/;
     ok($fn, 'escCsv found') or return;
     my $node = (grep { -x "$_/node" } split /:/, $ENV{PATH} // '')[0];
     SKIP: {

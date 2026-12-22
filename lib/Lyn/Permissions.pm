@@ -1018,6 +1018,7 @@ sub create_user_group {
     die "User group name is required.\n" unless length($clean_name);
     my $clean_slug = _slugify(CORE::defined($slug) && $slug =~ /\S/ ? $slug : $clean_name);
     $description =~ s/^\s+|\s+$//g;
+    _existing_roles($role_ids);    # (before anything is saved)
 
     my $id;
     if (_use_db()) {
@@ -1080,6 +1081,7 @@ sub update_user_group {
     $clean_name =~ s/^\s+|\s+$//g;
     die "User group name is required.\n" unless length($clean_name);
     $description =~ s/^\s+|\s+$//g;
+    _existing_roles($role_ids);    # (before anything is saved)
 
     if (_use_db()) {
         ensure_tables();
@@ -1120,13 +1122,22 @@ sub update_user_group {
     return get_user_group($id);
 }
 
+# The ids of a list, each once. Dies for a role that doesn't exist: whoever holds its id would silently get the role that
+# is given this id later.
+sub _existing_roles ($role_ids) {
+    my %seen;
+    my @ids = grep { $_ > 0 && !$seen{$_}++ } map { int($_) } @{ ref($role_ids) eq 'ARRAY' ? $role_ids : [] };
+    my %is  = @ids ? map { $_->{id} => 1 } @{ list_roles() } : ();
+    for my $id (@ids) { die "Role #$id not found.\n" unless $is{$id} }
+    return @ids;
+}
+
 sub set_group_roles {
     my @args = @_;
     _strip_class(\@args);
     my $group_id = int(shift(@args) // 0);
     my $role_ids = shift @args;
-    my %seen;
-    my @clean = grep { $_ > 0 && !$seen{$_}++ } map { int($_) } @{ ref($role_ids) eq 'ARRAY' ? $role_ids : [] };
+    my @clean = _existing_roles($role_ids);
 
     if (_use_db()) {
         ensure_tables();
@@ -1181,8 +1192,7 @@ sub set_user_roles {
     my $uid      = shift(@args) // '';
     my $role_ids = shift @args;
     my $uid_str  = "$uid";
-    my %seen;
-    my @clean = grep { $_ > 0 && !$seen{$_}++ } map { int($_) } @{ ref($role_ids) eq 'ARRAY' ? $role_ids : [] };
+    my @clean = _existing_roles($role_ids);
 
     if (_use_db()) {
         ensure_tables();

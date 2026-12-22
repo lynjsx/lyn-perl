@@ -59,6 +59,28 @@ sub _reset_all () {
     Lyn::AdminPanel->reset_rate_limits;
 }
 
+# A group or user that holds the id of a role nobody made yet would silently get the one that is given this id later
+sub refuses_unknown_roles ($where, $group_id, $role_id) {
+    my $before = scalar @{ Lyn::Permissions->list_user_groups };
+    my %tries = (
+        create_user_group => sub { Lyn::Permissions->create_user_group(name => 'New', role_ids => [ $role_id, 999 ]) },
+        update_user_group => sub { Lyn::Permissions->update_user_group($group_id, name => 'Renamed', role_ids => [999]) },
+        set_group_roles   => sub { Lyn::Permissions->set_group_roles($group_id, [ $role_id, '999' ]) },
+        set_user_roles    => sub { Lyn::Permissions->set_user_roles(77, [ $role_id, 999 ]) },
+    );
+    for my $name (sort keys %tries) {
+        ok(!eval { $tries{$name}->(); 1 }, "$where: $name refuses a role that doesn't exist");
+        is($@, "Role #999 not found.\n", 'and names it');
+    }
+    is(scalar @{ Lyn::Permissions->list_user_groups }, $before, 'no group is made');
+    my $group = Lyn::Permissions->get_user_group($group_id);
+    isnt($group->{name}, 'Renamed', 'none is changed');
+    is_deeply($group->{roleIds}, [$role_id], 'and it keeps its roles');
+    is_deeply(Lyn::Permissions->inspect_user(77)->{roles}, [], 'nor does a user get any');
+    is_deeply(Lyn::Permissions->set_user_roles(78, [ $role_id, $role_id, 0 ]), [$role_id], 'one that exists is fine');
+    is_deeply(Lyn::Permissions->set_user_roles(78, []), [], 'so is none');
+}
+
 _reset_all();
 
 # 1. Wildcard & OR matching unit checks + both is_allowed() and isAllowed()
@@ -97,6 +119,7 @@ ok(Lyn::Permissions->allowed('mem.action', { id => 42, role => 'member' }), 'In-
 my $mem_insp = Lyn::Permissions->inspect_user(42);
 is(scalar(@{ $mem_insp->{groups} }), 1, 'In-memory inspect_user returns groups');
 is(scalar(@{ $mem_insp->{roles} }), 1, 'In-memory inspect_user returns roles');
+refuses_unknown_roles('in memory', $mem_grp->{id}, $mem_role->{id});
 ok(Lyn::Permissions->delete_user_group($mem_grp->{id}), 'In-memory delete_user_group works');
 ok(Lyn::Permissions->delete_role($mem_role->{id}), 'In-memory delete_role works');
 ok(Lyn::Permissions->delete_custom_permission('mem.action'), 'In-memory delete_custom_permission works');
@@ -136,6 +159,7 @@ my $billing_role = Lyn::Permissions->create_role(name => 'Billing Auditor', slug
 my $viewer_role  = Lyn::Permissions->create_role(name => 'Viewer',          slug => 'viewer',          description => 'Read-only',              permissions => ['analytics.view']);
 
 Lyn::Permissions->create_user_group(name => 'Triage Squad', slug => 'triage_squad', description => 'Bugs & board config', role_ids => [$triage_role->{id}],  member_ids => [$bob_id]);
+refuses_unknown_roles('in the database', Lyn::Permissions->list_user_groups->[0]{id}, $triage_role->{id});
 Lyn::Permissions->create_user_group(name => 'Finance Ops',  slug => 'finance_ops',  description => 'Billing & exports',   role_ids => [$billing_role->{id}], member_ids => [$bob_id]);
 Lyn::Permissions->create_user_group(name => 'Guests',       slug => 'guests',       description => 'Read only',           role_ids => [$viewer_role->{id}],  member_ids => [$carol_id]);
 

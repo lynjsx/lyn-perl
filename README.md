@@ -63,6 +63,7 @@ See the full [Admin Console (`/_lyn/admin`) & Granular RBAC](docs/admin.md) guid
 
 ### Getting Started
 - [Getting Started, Config & `.env`](docs/getting-started.md)
+- [Project Structure & lyn.json](docs/project-structure.md)
 - [Common Snippets & Cookbook](docs/snippets.md)
 - [CLI Commands & Scaffolding](docs/cli.md)
 

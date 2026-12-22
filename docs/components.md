@@ -348,4 +348,4 @@ sub Index() {
 ```
 
 Components and server functions are still found by name in the whole project, with nothing to import, so two files can't
-both have a `Card`. Other Perl code can't call `Shop::Ui::Components::Card`: put shared Perl in a module under `lib/`.
+both have a `Card`. Other Perl code can't call `Shop::Ui::Components::Card`: put shared Perl in a module under `app/`.

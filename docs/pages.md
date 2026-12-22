@@ -72,7 +72,7 @@ sub Layout($children = '') {
 }
 ```
 
-The layout's `<title>` element is always replaced: by `Page->title(...)` when the page sets one, otherwise by `"title"`
+The layout's `<title>` element is always replaced: by `Page->title(...)` when the page sets one, otherwise by `"name"`
 in `lyn.json` (default `"Lyn Perl App"`). Set the site's title in `lyn.json`, not in the layout's `<title>` text.
 
 ## SPA vs MPA & Shallow URL Navigation

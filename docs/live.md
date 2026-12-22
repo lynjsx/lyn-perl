@@ -36,7 +36,7 @@ live_notify("project:$project_id", { action => 'moved' });
 ## Several Processes
 
 ```perl
-# bootstrap.pl: the web process, `lynp queue:work`, `lynp schedule:run` and every Starman worker
+# app/boot.pl: the web process, `lynp queue:work`, `lynp schedule:run` and every Starman worker
 Lyn::Runtime::LiveHub->global->use_directory('storage/live');
 ```
 

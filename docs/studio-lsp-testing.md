@@ -4,27 +4,122 @@
 
 Development mode (`lynp serve` or `dev => 1`) ships built-in, zero-config **Hot Module Replacement** matching the cross-framework Lyn HMR protocol (`hmr.js`):
 
-- **State-preserving `.lynp` hot-swap**: Pages include `<meta name="lyn-hmr" content="/_lyn/hmr">`, mark all runtime scripts with `data-lyn-runtime` (with `window.__lyn.hmrPoll = true` for clean 500ms JSON polling against the single-threaded `DevServer`), and mark inline component registrations + tree-shaken `__pe.pl` helpers with `data-lyn-components`. When a `.lynp` file, `lyn.json`, `bootstrap.pl`, or `lib/*.pm` changes, the server recompiles modified `.lynp` files into fresh Perl packages and the browser swaps the updated DOM in place while preserving each island's `state()` (matched by component and position), shared `context()`, and scroll position, then dispatches a `lyn:hot` event on `document`. In dev mode all runtime modules load up-front with `data-lyn-runtime` so adding `live()`, `call()`, or dynamic blocks during an edit works immediately without a full browser reload.
+- **State-preserving `.lynp` hot-swap**: Pages include `<meta name="lyn-hmr" content="/_lyn/hmr">`, mark all runtime scripts with `data-lyn-runtime` (with `window.__lyn.hmrPoll = true` for clean 500ms JSON polling against the single-threaded `DevServer`), and mark inline component registrations + tree-shaken `__pe.pl` helpers with `data-lyn-components`. When a `.lynp` file, `lyn.json`, `app/boot.pl`, or a module in `app/` or `lib/` changes, the server recompiles modified `.lynp` files into fresh Perl packages and the browser swaps the updated DOM in place while preserving each island's `state()` (matched by component and position), shared `context()`, and scroll position, then dispatches a `lyn:hot` event on `document`. In dev mode all runtime modules load up-front with `data-lyn-runtime` so adding `live()`, `call()`, or dynamic blocks during an edit works immediately without a full browser reload.
 - **CSS-only hot-swap**: `GET /_lyn/hmr` returns `{ "code": "...", "css": "...", "version": "..." }` with `Cache-Control: no-store`. Editing any `.css` file under `public/` changes only `css`, causing the browser to cache-bust same-origin `<link rel="stylesheet">` tags (`?lyn-hmr=<timestamp>`) without re-fetching HTML or resetting island state.
 - **Compile-error overlay & automatic recovery**: `/_lyn/hmr` computes a stat-first fingerprint before recompiling and never invokes the compiler itself. If you save a `.lynp` syntax or Perl compile error, `/_lyn/hmr` still answers `200` with a new `code` hash, the page fetch returns HTTP `500` with `<title>Lyn error</title>` and a readable `<pre>` error, and the browser displays a top error overlay. Failed builds leave cached file metadata untouched so saving the fix immediately clears the overlay and restores the live page with island state intact.
 - **Loopback-only in dev & strictly off in production**: In dev mode, `/_lyn/hmr` enforces the same loopback, local `Host`, no-proxy, and same-site checks as Lyn Studio (answering before app middleware). Whenever `dev => 0` or the environment is production (`LYN_ENV=production`, `APP_ENV=production`, `PLACK_ENV=deployment|production`, or `MOJO_MODE=production`), Lyn omits `<meta name="lyn-hmr">` and `hmr.js`, returns `404` on `/_lyn/hmr`, and keeps production pages 100% tree-shaken (0 bytes of JS on static MPA pages).
 
-## Unified Lyn Studio (`/_lyn/studio`)
+## Lyn Studio (`/_lyn/studio`)
 
-> Studio is a development tool. It is enabled only in dev mode and served only to loopback clients that carry no proxy headers. Set `"studio_remote": true` in `lyn.json` to override (not recommended). Mutating Studio API calls require the `X-Lyn-Studio: 1` header, which the Studio UI sends.
+**Lyn Studio** is a developer management page at `/_lyn/studio`, on by itself while you develop (`lynp serve`). The page
+is the same file in every Lyn port, so what you know from one language holds in the others. It has a dark/light switch;
+when the window is narrow its tabs fold into a menu.
 
-Auto-enabled during development, **Lyn Studio** delivers the exact same dark/light Developer Management UI across Lyn PHP, Lyn Ruby, Lyn Go, and Lyn Perl:
+### Overview
 
-- **Overview & Environment**: Perl version, `.lynp` file count, Static vs Interactive split, and the values loaded from `.env` files with `Lyn::Env->load` plus the `LYN_*`/`PLACK_*`/`MOJO_*`/`DANCER_*` process variables. The value of a sensitive key (`SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `KEY`, `CREDENTIAL`, `AUTH`, `PRIVATE`, `DSN`, `DATABASE_URL`) arrives with its middle hidden (`sk_l••••••••3f9a`; values under 8 characters are hidden whole). For a value from a `.env` file, **Unmask** shows the full value and **Copy** copies it; both fetch it then from `POST /_lyn/studio/api/env/reveal`, which only Studio's own page can call (`POST`, `X-Lyn-Studio: 1`, same-site) and which only gives values loaded from `.env` files, never the process environment. A secret set only in the process environment stays masked.
-- **Routes & RPC Playground**: Inspect pages & endpoints and run any Perl Server RPC directly with timing + formatted JSON output
-- **Components**: the component graph: props, what renders what, pages and layouts, and who reads or writes each context ([details](#components-the-component-graph))
-- **Auth → Account Impersonation**: See the app as any account in one click, without its password ([how it works](#account-impersonation))
-- **Live Hub**: Inspect live cursor/channels and broadcast test notifications to connected browsers
-- **Jobs & Queue**: Track queued, running, completed, and failed background jobs with live percentage progress
-- **Request Profiler**: Live HTTP/RPC timing log with 4xx/5xx error filtering
-- **Diagnostics**: Static `.lynp` check + per-file emitted JS bytes, runtime modules, and tree-shaken `__pe.pl` helpers
-- **UI Kit**: Add the built-in [DataTable, Pagination, VirtualList & CrudPanel](ui-kit.md) components, export any project `.lynp` file as a `.lyn-ui.json` bundle, and install a pasted bundle
-- **Topbar `Admin` Link**: Click **Admin** in the Studio topbar to jump straight to `/_lyn/admin` (the Application Admin Console)
+- How many components (interactive or static), pages, JSON endpoints, server functions and database tables the project
+  has, its Perl and Lyn versions, how long the last compile took, and the recent errors.
+- **Cache**: the keys `Lyn::Cache` keeps, with their size and the time they have left (not their values). **Forget** one,
+  or **Flush** all.
+- **Environment**: the values loaded from `.env` files with `Lyn::Env->load`, plus the `LYN_*`/`PLACK_*`/`MOJO_*`/`DANCER_*`
+  process variables. The value of a sensitive key (`SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `KEY`, `CREDENTIAL`, `AUTH`,
+  `PRIVATE`, `DSN`, `DATABASE_URL`) arrives with its middle hidden (`sk_l••••••••3f9a`; values under 8 characters are
+  hidden whole). For a value from a `.env` file, **Unmask** shows the full value and **Copy** copies it; both fetch it then
+  from `POST /_lyn/studio/api/env/reveal`, which only Studio's own page can call and which only gives values loaded from
+  `.env` files, never the process environment.
+
+### Routes & RPC
+
+- Every page, JSON endpoint and server function with its HTTP method, its parameters and what guards it (`auth`,
+  `permission`, `rate_limit`, middleware).
+- **RPC Playground**: call a server function with JSON arguments, and see the status, the time and the answer.
+- **Microservices**: this node's name and role, and the services registered with `Lyn::Service->register`.
+
+### Auth & Middleware
+
+- **Account Impersonation**: see the app as any account in one click, without its password ([how it works](#account-impersonation)).
+- The app's middleware in the order it runs, and a table of every route and server function with what protects it.
+
+### Database
+
+- **Tables**: every table with its number of rows and its columns; click one to read its rows, page by page. `NULL` is
+  marked, and a binary value shows its size.
+- **SQL runner**: one reading statement at a time (`SELECT`, `WITH`, `VALUES`, `EXPLAIN`, `SHOW`, `DESCRIBE`, or a `PRAGMA`
+  that only reads), on a connection that refuses writes. Refused besides: functions that read the server's files, take
+  locks or wait, and comments or quotes that databases read in different ways. Tick **Allow write queries** to run
+  anything. The first 200 rows are shown.
+- **Migrations**: which ran and which didn't, with **Run Migrations** and **Rollback Last Batch**.
+- **Queue & Jobs**: how many jobs are pending, delayed, running and failed, with their payload and progress.
+  **Work Ready Jobs**, and for failed ones **Retry**, **Retry All**, **Forget** and **Flush Failed**. (The queue itself needs no
+  database.)
+
+### UI & Generator
+
+- **Built-in UI Kit**: add [DataTable, Pagination, VirtualList and CrudPanel](ui-kit.md) to the project.
+- **Online Component Explorer**: browse the components of a GitHub repository (`lynjsx/perl-components` by default), read
+  their source and documentation, see a live demo, and install one.
+  - **Pinned to a commit.** A branch can move between the moment you look at a component and the moment you install it. So
+    Lyn first resolves the branch to a commit, and reads every file at that commit.
+  - **`lyn-ui.lock.json`**, in the folder with `lyn.json`, records each install: the repository, branch, commit, file, and
+    the SHA-256 of the file as downloaded and as written. Commit it with your code. Installing again at a commit the file
+    already has must give the same download, or nothing is written.
+  - **A demo is somebody else's code.** It runs in a `perl` of its own, with none of the app's environment variables, no way
+    to open files or connections or to start programs, and limits on its time, memory and output. Its page is in a
+    sandboxed frame. This is a layer, not a container: it is still your user's process. Studio asks before it runs a
+    demo from another repository than the default one.
+- **CRUD generator**: `lynp make:crud` with a form ([guide](crud-generator.md)).
+- **Export** a project component as a `.lyn-ui.json` bundle, and **install** a pasted one.
+
+### Profiler and Diagnostics
+
+- **Profiler**: the last requests with their status, time, route and size, the headers (secrets removed), the SQL they ran
+  with the time of each statement, and what they put in `Lyn::Context`.
+- **Diagnostics**: `lynp check` in the browser: every compile problem with its file and line, and for each file the size
+  of its JavaScript, the runtime modules and the `__pe.pl` helpers it needs.
+
+The **Admin** link leads to `/_lyn/admin`, the Application Admin Console.
+
+The realtime channels have no tab. Two addresses answer about them: `GET /_lyn/studio/api/live` (the cursor, the channels
+and their last events) and `POST /_lyn/studio/api/live/notify` (`{"channel": "orders", "payload": {}}`, with the header
+`X-Lyn-Studio: 1`).
+
+### Who gets in
+
+Studio can run SQL and sign in as anyone, so it is for the developer at this computer:
+
+- **Never in production** (`LYN_ENV`, `APP_ENV` = `production`; `PLACK_ENV` = `deployment` or `production`; `MOJO_MODE` =
+  `production`): it answers `404`.
+- **Only this computer.** The request must come from `127.0.0.1` or `::1`. A tunnel (ngrok, cloudflared) or a proxy
+  connects from there too, for a visitor anywhere. So a request with a header that only those add (`X-Forwarded-*`,
+  `Forwarded`, `Via`, `X-Real-IP`, `CF-Connecting-IP`, `CF-Ray`, ...) gets `403`, whatever address the header gives, and
+  also at a name in `LYN_STUDIO_HOSTS`. `lynp serve --host 0.0.0.0` (to test from a phone) doesn't open Studio to the network.
+- **What passes on no such header opens Studio to everyone it lets in**, because nothing tells its visitors from you. Never
+  put these in front of a development server that others can reach: a raw TCP forward (`ssh -R`, `ngrok tcp`, a port
+  forwarded in a router), or a proxy that isn't set to pass the address on, such as nginx with only `proxy_pass`. To use
+  Studio on a remote machine, bring its port to your own computer (`ssh -L 8080:127.0.0.1:8080 ...`) and open
+  `http://localhost:8080/_lyn/studio`.
+- **Only at a local name.** A page on another site can point a name of its own at `127.0.0.1` (DNS rebinding). Studio
+  answers to `localhost`, `*.localhost` and IP addresses. To open it at another name, such as `myapp.test` from
+  `/etc/hosts`, allow it:
+  ```ini
+  # .env (comma-separated)
+  LYN_STUDIO_HOSTS=myapp.test
+  ```
+- **Only from its own page.** Requests from other sites are refused, and everything that changes something takes `POST` and
+  the header `X-Lyn-Studio: 1`.
+
+For a team's development server, let in who you choose with a guard, in `app.psgi`:
+
+```perl
+$app->studio(
+    guard         => sub ($req) { Lyn::Auth->can('admin', $req->user) },
+    allowed_hosts => ['dev.example.com'],
+);
+```
+
+Only `1` (or a JSON `true`) lets a request in: a guard that returns nothing, a text or a user's hash doesn't. With a guard,
+Studio answers to any name unless you list some, and then only to those. `"studio_remote": true` in `lyn.json` lifts the
+checks of the address and the name for everyone; use a guard instead.
 
 ### Components: the component graph
 
@@ -35,10 +130,10 @@ The **Components** tab draws the app from the compiler's own reading of every `.
 - **Props**: a sub's parameters in order, with the default as written (`$count = 0`). Perl has no types, so the type is empty unless `params(id => 'int')` gives one; a parameter without a default is required (a list `@rest` never is).
 - **Contexts** as round boxes:
   - `client:cart`, shared state: `my $cart = context('cart', [])`. A component *writes* it when its code changes the variable anywhere besides the declaration, handlers included: `$cart = ...`, `$cart->{n} += 1`, `push @{$cart}, $sku`, `delete $cart->{id}`, `$n++`. Otherwise it reads it.
-  - `server:plan`, the value the server gives a key: `Lyn::Context->define('plan', ...)` or `Lyn::Context->set('plan', ...)`, in `bootstrap.pl` (shown as the writer by its path), a component or a server function. A component whose `context('plan', ...)` renders with that value reads it.
+  - `server:plan`, the value the server gives a key: `Lyn::Context->define('plan', ...)` or `Lyn::Context->set('plan', ...)`, in `app/boot.pl` (shown as the writer by its path), a component or a server function. A component whose `context('plan', ...)` renders with that value reads it.
 - Click a box for its details: the props, what it renders and with which props, who renders it (and a required prop they leave out), the layouts around it, and its contexts. Clicking a context lists who writes and who reads it.
 - The list on the left filters by name, route or file; scroll to zoom and drag to move. Components that nothing renders, and files that don't compile (with the line and message), are listed when nothing is selected; the rest of the graph is still drawn.
-- `GET /_lyn/studio/api/graph` answers the same data as JSON: `{components: [{id, name, file, line, kind, route, layouts, props: [{name, type, required, default}], renders: [{component, tag, props, line}], contexts: [{id, key, kind, access, variable}]}], contexts: [{id, key, kind, default, readers, writers}], problems: [{file, line, message}]}`. A component's id is its name (a component is known by its name in the whole app); a tag no component has gets `component: null`. Every Lyn port answers it in this shape and draws it with the same view (`lib/Lyn/studio-graph.js`).
+- `GET /_lyn/studio/api/graph` answers the same data as JSON: `{components: [{id, name, file, line, kind, route, layouts, props: [{name, type, required, default}], renders: [{component, tag, props, line}], contexts: [{id, key, kind, access, variable}]}], contexts: [{id, key, kind, default, readers, writers}], problems: [{file, line, message}]}`. A component's id is its name (a component is known by its name in the whole app); a tag no component has gets `component: null`. Every Lyn port answers it in this shape and draws it with the same view (`lib/Lyn/Dev/ui/studio-graph.js`).
 
 ### Account Impersonation
 
@@ -58,7 +153,7 @@ Good to know:
 - **The app gets the `users` row** (without its password column). If your session holds fields that aren't columns of that table, return complete accounts from `accounts_resolver`. Use it too when users live somewhere else:
 
 ```perl
-# bootstrap.pl
+# app/boot.pl
 Lyn::Auth->configure(accounts_resolver => sub {
     return [ { id => 1, name => 'Ada', email => 'ada@example.com', role => 'admin' } ];
 });
@@ -70,7 +165,7 @@ While Lyn Studio (`/_lyn/studio`) is a development-only diagnostics dashboard, *
 
 - **Discovery & 9 Typed Renderers**: Auto-discovers admin routes/RPCs by convention or explicit `admin(...)` / `Lyn::Admin->register(...)` declarations and renders `stats`, `table`, `chart`, `log`, `detail`, `form`, `import`, `action`, and `custom` panels.
 - **CSV Import & Export**: Paired table exports with drag-and-drop CSV uploads, Paste CSV previews, and downloadable CSV templates.
-- **Auth & Localhost Dev Picker**: Built-in rate-limited login (`/_lyn/admin/login`), signed session cookies, and a development-only localhost quick sign-in picker for admin-role accounts.
+- **Auth & Localhost Dev Picker**: Built-in rate-limited login (`/_lyn/admin/login`), signed session cookies, and, only for you at this computer in development, a quick sign-in for admin-role accounts.
 - **Access Control & Built-in Docs**: Manage Granular RBAC Roles, User Groups, and discovered `.lynp` Permission Objects in the **Access Control** tab (`/_lyn/admin#rbac`), with SVG-only icons, a fixed bottom 9-guide `Documentation` dock on every tab, and contextual `Tab Docs` panels.
 
 See [Admin Console (/_lyn/admin) & Granular RBAC](admin.md) for the complete setup and API guide.
@@ -82,7 +177,7 @@ Zero-dependency stdio **LSP 3.17** server for Neovim, Helix, Emacs, and VS Code:
 - Document outline (`documentSymbol`) distinguishing Static (0 B JS) vs Interactive Islands, Endpoints, and Server RPCs
 - Completions and Markdown hover docs for `state`, `context`, `live`, `call`, `Page->*`, `navigate`, `live_notify`, `z_index*`, `validate`, `route`, `auth`, and `rate_limit`
 
-The Perl check compiles the file in a short-lived child `perl`, so `use` statements and `BEGIN` blocks run, as with `perl -c`. Top-level statements are not executed. The child sees the server's `@INC` plus the app's `lib/` and `local/lib/perl5/`, found by walking up to the folder that holds `lyn.json` or `ui/`. A module it can't find is reported as a warning, because the editor's `@INC` may differ from production. A check that takes longer than 5 seconds is abandoned. `Lyn::Lsp::Server->new(perl_check => 0)` turns the Perl check off, and `perl_timeout => $seconds` changes the limit.
+The Perl check compiles the file in a short-lived child `perl`, so `use` statements and `BEGIN` blocks run, as with `perl -c`. Top-level statements are not executed. The child sees the server's `@INC` plus the app's `app/`, `lib/` and `local/lib/perl5/`, found by walking up to the folder that holds `lyn.json` or `ui/`. A module it can't find is reported as a warning, because the editor's `@INC` may differ from production. A check that takes longer than 5 seconds is abandoned. `Lyn::Lsp::Server->new(perl_check => 0)` turns the Perl check off, and `perl_timeout => $seconds` changes the limit.
 
 ## Error Locations
 
@@ -118,7 +213,7 @@ $t->post_multipart('/api/upload', files => [
 ])->assert_ok->assert_json_path('filename', 'spec.txt');
 
 # Studio Queue API
-$t->get('/_lyn/studio/api/queue')->assert_ok->assert_json_path('failed', 0);
+$t->get('/_lyn/studio/api/queue')->assert_ok->assert_json_path('stats.failed', 0);
 
 done_testing;
 ```

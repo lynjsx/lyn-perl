@@ -136,7 +136,7 @@ sub prune_sessions($older_than_days = 30) {
 | **HTTP Endpoints** | `endpoint:METHOD:/path` | Direct HTTP `GET`/`POST`/`PUT`/`PATCH`/`DELETE` or `multipart/form-data` | Add `admin(...)` alongside `route('/api/...')` in a `.lynp` file | At its `route(...)` URL |
 | **Public RPC Functions** | `rpc:fn_name` | `POST /_lyn/rpc` | Add `admin(...)` to a server function called from a browser event handler | Via `/_lyn/rpc` |
 | **Admin-Only `.lynp` Functions** | `admin_rpc:fn_name` | `POST /_lyn/admin/api/invoke` | Add `admin(...)` to a plain `.lynp` `sub` with no `route(...)` and no UI callers | **Admin only** (never on `/_lyn/rpc`) |
-| **Programmatic Callables** | `registered:id` | `POST /_lyn/admin/api/invoke` | Call `Lyn::Admin->register('id', sub (...) { ... }, ...)` in `bootstrap.pl` | **Admin only** |
+| **Programmatic Callables** | `registered:id` | `POST /_lyn/admin/api/invoke` | Call `Lyn::Admin->register('id', sub (...) { ... }, ...)` in `app/boot.pl` | **Admin only** |
 
 ### Automatic Convention Discovery (`auto_discover => 1`)
 
@@ -193,7 +193,7 @@ When properties are omitted on convention-discovered items:
 
 ### `Lyn::Admin->group(...)` & `Lyn::Admin->register(...)`
 
-Configure group tab metadata and register plain Perl subroutines outside `.lynp` files in `bootstrap.pl`:
+Configure group tab metadata and register plain Perl subroutines outside `.lynp` files in `app/boot.pl`:
 
 ```perl
 use Lyn::Admin;
@@ -221,12 +221,12 @@ Lyn::Admin->register(
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `guard` | `coderef($req)` | `undef` | Explicit access predicate (must return truthy) |
+| `guard` | `coderef($req)` | `undef` | Explicit access predicate: only `1` (or a JSON `true`) lets the request in |
 | `ability` | `string?` | `undef` | `Lyn::Auth->can($ability)` gate required to access `/_lyn/admin` |
 | `authenticate` | `coderef($email, $pw, $req)` | `undef` | Custom login verifier returning user hashref, `1`, or `undef`/`0` |
-| `title` | `string` | `'Lyn Admin'` | Console brand title |
+| `title` | `string` | `'<name> Admin'` | Console title; `<name>` is the `name` in lyn.json. Without one, `Lyn Admin` |
 | `built_in_login` | `bool` | `1` | Serve built-in login page (`0` redirects guests via `Lyn::Auth->login_redirect`) |
-| `require_login` | `bool?` | `undef` | Force login in dev (`1`) or allow loopback without login (`0`); `undef` auto-enables login when auth is configured |
+| `require_login` | `bool?` | `undef` | Force login in dev (`1`), or let the developer at this computer in without one (`0`); `undef`: a login as soon as there is something to sign in with |
 | `auto_discover` | `bool` | `1` | Enable convention discovery |
 | `include_all` | `bool` | `0` | Discover all endpoints and public RPCs |
 | `allowed_hosts` | `arrayref` | `[]` | Host allow-list (merged with comma-separated `LYN_ADMIN_HOSTS`) |
@@ -286,7 +286,7 @@ When a `table` panel and an `import` panel share the same `group`, the table too
 
 ## 7. Built-in Login, Localhost Picker & Production Security
 
-`/_lyn/admin` includes a zero-dependency, Studio-styled login page (`/_lyn/admin/login`, `POST /_lyn/admin/api/login`, `POST /_lyn/admin/api/logout`) with per-IP brute-force rate limiting (`10` attempts / `60s`), signed `HttpOnly` `SameSite=Lax` session cookies (`lyn_admin_session`), and a Sign Out button in the topbar.
+`/_lyn/admin` includes a zero-dependency, Studio-styled login page (`/_lyn/admin/login`, `POST /_lyn/admin/api/login`, `POST /_lyn/admin/api/logout`) with brute-force rate limiting (`10` attempts / `60s` per address, `30` failed ones / `15` minutes per account), signed `HttpOnly` `SameSite=Lax` session cookies (`lyn_admin_session`), and a Sign Out button in the topbar.
 
 Credentials are verified automatically in this priority order:
 1. **Custom verifier**: `$app->admin(authenticate => sub ($email, $password, $req) { ... })`
@@ -295,7 +295,22 @@ Credentials are verified automatically in this priority order:
 
 ### Localhost Quick Admin Sign-In (Development Only)
 
-When running on localhost (`127.0.0.1` / `::1`) in development (`LYN_ENV` / `APP_ENV` not `'production'`), the login screen automatically displays a **Localhost Dev — Quick Admin Sign-In** selector listing accounts whose `role` is in `['admin', 'super', 'superadmin', 'super_admin', 'owner']` for one-click sign-in via `POST /_lyn/admin/api/dev-login`. Non-admin accounts are excluded and refused, the page must be opened under a local name (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`), and the endpoint is **strictly disabled in production**.
+While you develop on your own machine, the login screen shows a **Localhost Dev — Quick Admin Sign-In** selector listing accounts whose `role` is in `['admin', 'super', 'superadmin', 'super_admin', 'owner']` for one-click sign-in via `POST /_lyn/admin/api/dev-login`. Other accounts are left out and refused. It signs in without a password, so it is there only while **all** of this holds (otherwise the list is empty and the endpoint answers `403`):
+
+- the app runs in development, not production (`LYN_ENV`, `APP_ENV`, `PLACK_ENV`, `MOJO_MODE`);
+- nothing says who may come in: no `guard`, `ability` or `authenticate`, and no `LYN_ADMIN_PASSWORD` / `LYN_ADMIN_PASSWORD_HASH`;
+- the address in the browser is `localhost`, `*.localhost`, `127.0.0.1` or `[::1]`; a name in `LYN_ADMIN_HOSTS` or `allowed_hosts` doesn't count, since it may be a tunnel's;
+- the request comes from this computer, and no header says that a proxy or a tunnel passed it on (`X-Forwarded-*`, `Forwarded`, `Via`, `X-Real-IP`, `CF-Connecting-IP`, ...), whatever address that header gives.
+
+The session it makes works only at this computer, and ends when the account changes or a password is configured. In an app without a users table, `LYN_ADMIN_PASSWORD` or another access rule, the whole console is only for you in the same way.
+
+### Which Names the Console Answers To
+
+In development the console answers only to `localhost`, `*.localhost`, IP addresses and the names in `LYN_ADMIN_HOSTS` (comma-separated) or `allowed_hosts`, so another website can't reach it through a name that points at your machine. A configured password doesn't change that: with `lynp serve --host my-mac.local`, put `LYN_ADMIN_HOSTS=my-mac.local` in `.env`. In production, or with a `guard`, `ability` or `authenticate`, any name works unless you list some; then only those do.
+
+To show the console to someone through a tunnel, set `LYN_ADMIN_PASSWORD`, and the tunnel's name in `LYN_ADMIN_HOSTS`.
+
+**What passes on no header opens the console to everyone it lets in**, because nothing tells its visitors from you. Never put a raw TCP forward (`ssh -R`, `ngrok tcp`, a port forwarded in a router), or a proxy that isn't set to pass the visitor's address on (nginx with only `proxy_pass`), in front of a development server that others can reach.
 
 ### Production Configuration (Fail-Closed)
 
@@ -318,7 +333,7 @@ $app->admin(
 
 # Option 3: Explicit request guard callback
 $app->admin(
-    guard         => sub ($req) { Lyn::Auth->can('admin', $req->user) },
+    guard         => sub ($req) { Lyn::Auth->can('admin', $req->user) },    # 1 lets the request in
     allowed_hosts => ['admin.acme.test'],
 );
 ```

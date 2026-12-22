@@ -29,39 +29,39 @@ lynp version
 ```bash
 lynp new my-app
 cd my-app
-lynp serve --port 8083
+lynp serve
 ```
 
 Open:
-- **App**: `http://127.0.0.1:8083/` (live **state-preserving HMR**, CSS hot-swap, and compile-error overlay enabled automatically in dev — see [Hot Module Replacement](studio-lsp-testing.md#hot-module-replacement-hmr))
-- **Lyn Studio**: `http://127.0.0.1:8083/_lyn/studio`
-- **Lyn Admin**: `http://127.0.0.1:8083/_lyn/admin`
+- **App**: `http://127.0.0.1:8080/` (live **state-preserving HMR**, CSS hot-swap, and compile-error overlay enabled automatically in dev — see [Hot Module Replacement](studio-lsp-testing.md#hot-module-replacement-hmr))
+- **Lyn Studio**: `http://127.0.0.1:8080/_lyn/studio`
+- **Lyn Admin**: `http://127.0.0.1:8080/_lyn/admin`
 
 Edit any `.lynp` page or component under `ui/` to hot-swap markup and handlers while keeping island `state()` and scroll position intact, or edit `public/style.css` to reload styles without touching DOM state. In production (`LYN_ENV=production` or `dev => 0`), HMR is disabled completely (`/_lyn/hmr` returns `404`, no `<meta name="lyn-hmr">` or `hmr.js` is emitted, and static MPA pages ship 0 bytes of JS).
 
 ## Environment Variables & `.env`
 
-Load `.env` files in `bootstrap.pl` with `Lyn::Env` — zero CPAN `Dotenv` module needed:
+The `app/boot.pl` that `lynp new` writes loads `.env` with `Lyn::Env` — zero CPAN `Dotenv` module needed:
 
 ```perl
-# bootstrap.pl
+# app/boot.pl
 use File::Basename qw(dirname);
 use Lyn::Env;
-Lyn::Env->load(dirname(__FILE__) . '/.env');   # the .env next to bootstrap.pl
+Lyn::Env->load(dirname(dirname(__FILE__)) . '/.env');   # the .env next to lyn.json
 
-my $port    = Lyn::Env->int('PORT', 8083);
+my $port    = Lyn::Env->int('PORT', 8080);
 my $debug   = Lyn::Env->bool('LYN_DEBUG', 0);
 my $secret  = Lyn::Env->require_key('LYN_APP_SECRET');
-my $db_path = Lyn::Env->get('DB_PATH', 'storage/app.sqlite3');
+my $db_path = Lyn::Env->get('DB_PATH', 'database/app.sqlite');
 ```
 
 Example `.env`:
 
 ```dotenv
 # LYN_ENV=production          # on the server: no dev errors, HMR or Studio
-PORT=8083
+PORT=8080
 LYN_APP_SECRET=change-me-to-48-random-bytes-from-openssl-rand   # required in production (>= 32 bytes): openssl rand -hex 48
-DB_PATH=storage/app.sqlite3
+DB_PATH=database/app.sqlite
 REDIS_HOST=127.0.0.1
 REDIS_PORT=6379
 S3_BUCKET=my-assets
@@ -75,29 +75,35 @@ S3_SECRET_KEY=your-secret-key
 
 ## Project Layout
 
+`lynp new` writes the layout every Lyn port uses:
+
 ```text
 my-app/
-├── .env                  # Local environment variables (gitignored)
-├── lyn.json              # App config (title, navigation, dev, studio)
-├── app.psgi              # PSGI 1.1 entrypoint (Starman / Gazelle / plackup)
-├── bootstrap.pl          # Startup hook (Env, Db, Cache, Queue, Schedule)
+├── lyn.json              # The project's settings: name, folders, database, port
+├── .env                  # APP_ENV, APP_KEY (random), DB settings (gitignored)
+├── app.psgi              # PSGI 1.1 entrypoint (lynp serve / Starman / Gazelle / plackup)
+├── app/
+│   └── boot.pl           # Runs once at startup (Env, Db, Cache, Queue, Schedule); your modules live here too
+├── ui/
+│   ├── pages/
+│   │   ├── layout.lynp   # Persistent SPA layout (<lyn-slot>)
+│   │   └── index.lynp    # GET /   (about.lynp is /about, users/[id].lynp is /users/:id)
+│   └── components/
+│       └── Counter.lynp
 ├── public/
 │   └── style.css
-└── ui/
-    ├── api/
-    │   └── endpoints.lynp
-    └── pages/
-        ├── layout.lynp   # Persistent SPA layout (<lyn-slot>)
-        ├── index.lynp    # GET /
-        ├── about.lynp    # GET /about
-        └── users/[id].lynp
+└── database/
+    └── migrations/       # `lynp make:migration`, `lynp migrate`; app.sqlite is created on first use
 ```
 
-`lynp new` doesn't create `bootstrap.pl`. Add it yourself when you need a database, `.env` loading or queues: Lyn runs it once at startup (and `lynp check` runs it too, so a `.lynp` file that needs what it sets up compiles there). The app's `lib/` directory is on `@INC`, so `use MyApp::Pricing;` in a `.lynp` file or in `bootstrap.pl` loads `lib/MyApp/Pricing.pm`.
+[Project structure and lyn.json](project-structure.md) describes each folder and every key, and how a project made
+before this layout keeps working.
+
+Lyn runs `app/boot.pl` once at startup (and `lynp check` runs it too, so a `.lynp` file that needs what it sets up compiles there). The `app/` directory is on `@INC`, so `use MyApp::Pricing;` in a `.lynp` file or in `app/boot.pl` loads `app/MyApp/Pricing.pm`. So is `lib/`, where projects made before v0.13 have their modules.
 
 `lynp serve` runs the app's `app.psgi` (the file production servers run), so the middleware you add there works in
-development too. In development, edits to `.lynp` files, `lyn.json`, `bootstrap.pl` and `lib/**/*.pm` are picked up
-on the next request: a changed module is loaded again, a changed `bootstrap.pl` runs again, and every `.lynp` file is
+development too. In development, edits to `.lynp` files, `lyn.json`, `app/boot.pl` and the modules in `app/` and `lib/` are picked up
+on the next request (restart after a change in `.env`): a changed module is loaded again, a changed `app/boot.pl` runs again, and every `.lynp` file is
 compiled again against them.
 
 ## What to Read Next
@@ -106,6 +112,7 @@ compiled again against them.
 | --- | --- |
 | A working database admin page in five minutes | [Generate a CRUD Page (`lynp make:crud`)](crud-generator.md) |
 | Ready-made tables, paging and lists | [Shareable UI Kit](ui-kit.md) |
+| Know what each folder and each key of `lyn.json` is for | [Project structure and lyn.json](project-structure.md) |
 | Understand components, `state()` and click handlers | [Components, State & `call()`](components.md) |
 | Add routes, layouts and URL parameters | [Pages, Layouts & SPA Navigation](pages.md) |
 | Store data | [Database, Query Builder & Migrations](database.md) |

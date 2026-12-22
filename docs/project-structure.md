@@ -1,0 +1,147 @@
+# Project structure and lyn.json
+
+Every Lyn port (PHP, Go, Python, Ruby, and the rest) uses the same project layout and the same `lyn.json` keys, so a
+Lyn app looks the same whatever language runs it. This page is the same in every port; only the code-entry file and what
+the language needs besides it change. In lyn-perl the code entry is `app/boot.pl`, and a web server starts `app.psgi`.
+
+## The layout
+
+`lynp new my-app` creates:
+
+```
+my-app/
+├── lyn.json              the project's settings (below)
+├── .env                  APP_ENV, APP_KEY (random), APP_NAME, DB settings; never committed
+├── .gitignore            .env, the cache, database/*.sqlite
+├── app.psgi              what Starman, plackup and `lynp serve` run
+├── ui/
+│   ├── pages/            pages: ui/pages/index.lynp is /, ui/pages/layout.lynp wraps them
+│   └── components/       components the pages use
+├── public/               static files (images, CSS, favicon), served as they are
+├── database/
+│   ├── app.sqlite        the default SQLite database (created on first use, gitignored)
+│   └── migrations/       migrations, run in file-name order
+├── app/                  server code: app/boot.pl runs first, app/Shop/Cart.pm is `use Shop::Cart;`
+└── t/                    optional: tests, run with `prove -l`
+```
+
+Other folders under `ui/` are yours: `ui/api/` for JSON endpoints, `ui/billing/` for a team's feature. Every `.lynp`
+file under a source folder belongs to the project.
+
+A file that is there already is never overwritten: `lynp new .` in a project adds only what is missing, and names what it
+kept.
+
+## lyn.json
+
+```json
+{
+    "name": "My app",
+    "pages": "ui/pages",
+    "components": "ui/components",
+    "public": "public",
+    "cache": ".lyn-cache",
+    "navigation": "spa",
+    "bootstrap": "app/boot.pl",
+    "database": "database/app.sqlite",
+    "migrations": "database/migrations",
+    "port": 8080
+}
+```
+
+Every key may be left out; the default is used then. `lynp new` writes the ones above so they are easy to find and
+change. Paths are relative to the folder lyn.json is in (absolute paths work too).
+
+A key with a wrong value is named once on the command line (or in the web server's log) and its default is used: the
+other keys still count. `lynp check` and `lynp cache` fail until it is right. A wrong `sources` or `bootstrap` stops the
+app: without its bootstrap it would run without its sign-in and access rules. So do a wrong `service_secret` or
+`trusted_proxies`, and a lyn.json that isn't JSON. A wrong `security_headers` or `require_service_signature` leaves the
+protection on. Keys Lyn doesn't know are ignored.
+
+| Key | Meaning | Default |
+| --- | --- | --- |
+| `name` | The app's name: the Admin Console's title (`<name> Admin`) and the title of pages that set none | none (`Lyn Admin`, and pages say `Lyn Perl App`) |
+| `sources` | The source folders, a list: `["ui", "modules/billing"]`. (Ports whose folders have a namespace write `{"ui": "App\\Ui"}`: lyn-perl reads the folders of that too) | `["ui"]` |
+| `pages` | The pages folder; `false` for none (`route(...)` endpoints still work) | `pages` in the first source folder |
+| `components` | The components folder: where `lynp ui:add`, Studio's UI kit and the generators put components | `components` in the first source folder |
+| `public` | Static files, served as they are (never dotfiles) | `public` |
+| `cache` | Compiled files, Studio's request history and the cache's data | `.lyn-cache` |
+| `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"spa"` |
+| `bootstrap` | The code every entry point runs first: `.env`, the database, auth, context | `app/boot.pl` if it exists |
+| `database` | The default SQLite database: used when the bootstrap connects no database. Opened on the first query | none |
+| `migrations` | The migrations folder: `lynp migrate`, `lynp make:migration`, Studio's Migrations tab | `database/migrations` |
+| `port` | The port `lynp serve` listens on unless `--port` is given | `8080` |
+
+`"ssr"` is accepted as another name for `"mpa"`. `.env`'s `DB_DSN` (read by the `app/boot.pl` `lynp new` writes) can
+point at another database, such as MySQL or PostgreSQL, through DBI; `database` is the SQLite fallback, and it works with
+the `sqlite3` command-line tool alone.
+
+lyn-perl reads some more keys, for security and for servers: `host`, `dev`, `studio`, `studio_remote`, `admin`,
+`login_path`, `rpc_path`, `live_path`, `max_body_size`, `max_json_body`, `max_rpc_batch`, `max_live_channels`,
+`security_headers`, `hsts`, `trusted_origins`, `trusted_proxies`, `service_secret`, `require_service_signature`. See
+[Security](security.md) and [Microservices](microservices.md).
+
+## Folder names and case
+
+The standard folders are lowercase: `ui/pages`, `ui/components`. A port may keep another case only where its language has
+a hard rule that requires it.
+
+**lyn-perl has no such rule** for `.lynp` files, which Lyn loads itself: pages are lowercase because their names are
+addresses (`ui/pages/about.lynp` is `/about`), and a component's file has its component's name
+(`ui/components/Card.lynp`). Perl's own rule does apply to the modules in `app/`: `app/Shop/Cart.pm` is `Shop::Cart`.
+
+## Compatibility
+
+Projects made before this layout keep working unchanged. Each old name still in use is named once, in one line:
+
+| Old | Now | The line |
+| --- | --- | --- |
+| `"title"` in lyn.json | `"name"` | `lyn.json: "title" is now "name"` |
+| `"ui"` or `"ui_dir"` in lyn.json | `"sources"` | `lyn.json: "ui" is now "sources"` |
+| `"public_dir"`, `"cache_dir"` | `"public"`, `"cache"` | `lyn.json: "public_dir" is now "public"` |
+| `bootstrap.pl` | `app/boot.pl` | `bootstrap.pl is now app/boot.pl (the old place still works; "bootstrap": "bootstrap.pl" in lyn.json keeps it)` |
+
+- When both an old and its new key are there, the new one counts, and the line says so. When both files are there,
+  `app/boot.pl` runs and `bootstrap.pl` doesn't.
+- Modules in `lib/` are still found, after those in `app/`. `lynp make:model` writes to `lib/` in a project that has
+  modules there and no `app/`.
+
+`lynp new` only writes the standard layout.
+
+## What `lynp new` writes
+
+`lyn.json` with the keys above, `.env` with a random `APP_KEY`, `.gitignore`, `app.psgi`, `app/boot.pl`,
+`ui/pages/layout.lynp` and `ui/pages/index.lynp`, `ui/components/Counter.lynp`, `public/style.css`, and
+`database/migrations/` (with a `.gitkeep`). There is one kind of app; add to it with `lynp make:model`, `lynp make:crud`
+and `lynp ui:add`.
+
+The app's name comes from its folder: `lynp new my-shop` names it "My Shop" in `lyn.json` and `.env`.
+
+## Upgrading an existing project
+
+The layout needs no change. To use the standard one:
+
+1. `mkdir app && git mv bootstrap.pl app/boot.pl`. A path in it that starts from `dirname(__FILE__)` is one folder up now:
+   `dirname(dirname(__FILE__))`.
+2. In lyn.json, rename `title` to `name`, `ui_dir` to `sources` (a list), `public_dir` to `public`, `cache_dir` to
+   `cache`. Add the keys you want: `database`, `migrations`, `components`, `port`.
+3. Move the modules of `lib/` to `app/` when you like; both folders work.
+
+Some rules of the development tools became stricter in v0.13. They matter only if you use what they name:
+
+- **Guards say yes with `1`.** The sub you pass as `guard` to `$app->admin(...)` or `$app->studio(...)` lets a request in
+  only by returning `1` (or a JSON `true`). A text, a user's hash or an empty list doesn't, so a guard that forgets to
+  compare something lets nobody in. Write `sub ($req) { return $req->user && $req->user->{role} eq 'admin' ? 1 : 0 }`.
+- **Who is at this computer.** Studio, the Admin Console without a login and its quick sign-in are for requests that
+  come from this computer, are addressed to it (`localhost`, `127.0.0.1`) and passed through no proxy or tunnel: a
+  request with `Forwarded`, `X-Forwarded-*`, `Via`, `CF-Ray` or a similar header isn't. See
+  [Lyn Studio](studio-lsp-testing.md#who-gets-in).
+- **The console's own names.** With a password from `.env` the Admin Console answers to `localhost`, to IP addresses and
+  to the names in `LYN_ADMIN_HOSTS` (or `allowed_hosts`). In production one of them must name your site, as before; in
+  development too, once you open the console at a name such as `myapp.test`.
+- **Console sessions end once.** Who was signed in to the Admin Console before the upgrade signs in again: a session
+  now ends when its account changes role, loses it or gets another password.
+- **`.env` can make an app a production app, not the other way round.** `APP_ENV=production` in `.env` counts wherever
+  the process itself doesn't say otherwise. `APP_ENV=development` there doesn't switch production off on a server whose
+  own environment says `production` or `deployment`.
+- **Letters in `.env`.** A value with `é` or `я` is UTF-8 bytes in `%ENV` (what programs you start expect) and text from
+  `Lyn::Env->get`.

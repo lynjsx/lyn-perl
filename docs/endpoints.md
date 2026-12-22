@@ -172,7 +172,7 @@ $app->to_psgi;
 ### Named middleware, per page, folder, endpoint or server function
 
 ```perl
-# app.psgi (or Lyn::Http::App->define_middleware(...) in bootstrap.pl)
+# app.psgi (or Lyn::Http::App->define_middleware(...) in app/boot.pl)
 $app->middleware(
     audit   => sub ($req, $next) { warn 'hit ' . $req->path; return $next->($req) },
     members => sub ($req, $next) { $req->user ? $next->($req) : Lyn::Http::Response->json({ error => 'Members only' }, status => 403) },

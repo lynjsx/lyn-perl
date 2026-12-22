@@ -5,7 +5,7 @@ Offload long-running work (CSV imports, report generation, emails, webhooks) to 
 ## Defining & Dispatching Durable Jobs
 
 ```perl
-# bootstrap.pl
+# app/boot.pl
 Lyn::Queue->use_directory('storage/queue');
 
 Lyn::Queue->define('import_csv', sub ($payload, $job) {
@@ -49,7 +49,7 @@ sub JobBanner($job_id = '') {
 `job_progress($id)` reads the job's file, and the page takes the progress from the job's events: no RPC. With a worker in another process, share the events:
 
 ```perl
-# bootstrap.pl
+# app/boot.pl
 Lyn::Queue->use_directory('storage/queue');
 Lyn::Runtime::LiveHub->global->use_directory('storage/live');
 ```
@@ -89,7 +89,7 @@ Monitor queued, running, completed, and failed jobs live inside **Lyn Studio →
 Register recurring tasks with fluent helpers or standard 5-field cron expressions (`min hour day month weekday`):
 
 ```perl
-# bootstrap.pl
+# app/boot.pl
 Lyn::Schedule->every_minute('heartbeat', sub { Lyn::Cache->put('heartbeat', time()) });
 Lyn::Schedule->hourly('prune_cache', sub { Lyn::Cache->flush }, minute => 15);
 Lyn::Schedule->daily_at('nightly_digest', '02:30', sub { dispatch_job('send_digest') });

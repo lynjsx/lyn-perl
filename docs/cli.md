@@ -6,8 +6,8 @@ The `lynp` executable ships with `lyn-perl` and runs on stock Perl 5.34+ with ze
 
 | Command | Description |
 | --- | --- |
-| `lynp new <dir>` | Scaffold a ready-to-run zero-dep `.lynp` app (`lyn.json`, `app.psgi`, `ui/pages/`) |
-| `lynp serve [dir] [--port 8083] [--host 127.0.0.1]` | Start the pure-Perl `DevServer` with state-preserving HMR, CSS hot-swap, compile-error overlay, Lyn Studio (`/_lyn/studio`), and Lyn Admin (`/_lyn/admin`) |
+| `lynp new <dir>` | Create a ready-to-run app in the [standard layout](project-structure.md) (`lyn.json`, `.env`, `app.psgi`, `app/boot.pl`, `ui/`, `public/`, `database/`). Files that are there already stay |
+| `lynp serve [dir] [--port 8080] [--host 127.0.0.1]` | Start the pure-Perl `DevServer` with state-preserving HMR, CSS hot-swap, compile-error overlay, Lyn Studio (`/_lyn/studio`), and Lyn Admin (`/_lyn/admin`) |
 | `lynp serve [dir] --split=api` | Start a microservice role (`api`, `ui`, `worker`) setting `LYN_SPLIT_ROLE` |
 | `lynp check [dir] [--format text\|json\|github]` | Compile and check every `.lynp` file (exit 1 on any error) |
 | `lynp list [dir] [--json]` | List all discovered pages, JSON endpoints, and server RPCs |
@@ -22,7 +22,7 @@ The `lynp` executable ships with `lyn-perl` and runs on stock Perl 5.34+ with ze
 | `lynp migrate [dir]` / `lynp migrate:status [dir]` | Run the files of `database/migrations` not run yet / list them |
 | `lynp migrate:rollback [dir] [--steps=N]` | Undo the last batch of migrations (or the last N) |
 | `lynp make:migration <name> [dir]` | Create `database/migrations/<time>_<name>.pl` (`create_notes`, `add_color_to_notes`) |
-| `lynp make:model <Model> [dir] [--migration] [--force]` | Create `lib/<Model>.pm`, and the migration of its table |
+| `lynp make:model <Model> [dir] [--migration] [--force]` | Create `app/<Model>.pm`, and the migration of its table |
 | `lynp lsp` | Start the built-in stdio LSP 3.17 language server |
 | `lynp make:crud <Model> [dir] [--fields=...] [--virtual] [--auth] [--force]` | Generate a database-backed CRUD page (`ui/pages/<models>.lynp`) with search, sort and paging in SQL, a validated create/edit form, and delete. See [Generate a CRUD Page](crud-generator.md) |
 | `lynp ui:list` | List the built-in UI components (DataTable, Pagination, VirtualList, CrudPanel) |
@@ -36,7 +36,7 @@ See [Shareable UI Kit](ui-kit.md) for the components' props and the bundle forma
 ## Generating a CRUD Page (`make:crud`)
 
 ```bash
-lynp make:crud Task                                    # fields read from the `tasks` table (run bootstrap.pl first)
+lynp make:crud Task                                    # fields read from the `tasks` table (app/boot.pl runs first)
 lynp make:crud Product --fields=name:string,price:float,contact:email:nullable,description:text:nullable
 lynp make:crud Ticket "--fields=title,status:enum(open|in progress|closed)" --auth
 lynp make:crud LogEntry --virtual                      # scrolling list of up to 500 rows instead of pages

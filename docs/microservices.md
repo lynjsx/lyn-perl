@@ -17,7 +17,7 @@ lynp serve . --port 8091 --split=billing
 Register remote services and call their Perl server functions over core `HTTP::Tiny` with automatic **HMAC-SHA256 (`X-Lyn-Service-Sig`)** signing:
 
 ```perl
-# bootstrap.pl
+# app/boot.pl
 Lyn::Service->register(
     'billing',
     Lyn::Env->get('BILLING_URL', 'http://127.0.0.1:8091'),

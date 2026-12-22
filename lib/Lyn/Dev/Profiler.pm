@@ -381,7 +381,7 @@ sub _redact_headers ($self, $headers) {
     return { map {
         my $name = _chars($_);
         my $secret = $REDACT_HEADERS{ lc $name } || _is_sensitive($name);
-        $name => $secret ? MASK : $self->_redact_text(_chars($headers->{$_} // ''));    # (Referer and Location hold URLs)
+        $name => $secret ? MASK : $self->_redact_text(_chars($headers->{$_} // '')) . '';    # (text, also a length; Referer and Location hold URLs)
     } keys %$headers };
 }
 

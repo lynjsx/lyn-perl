@@ -146,8 +146,9 @@ sub _host_error ($self, $req) {
 }
 
 sub _cross_site_error ($self, $req) {
+    # (what a browser says about its own pages; "cross-site", or anything no browser sends, is refused)
     return _error('Lyn dev tools do not answer requests from other sites. Open the URL directly.', 403)
-        if lc(($req->header('sec-fetch-site') // '') =~ s/\A\s+|\s+\z//gr) eq 'cross-site';
+        unless lc($req->header('sec-fetch-site') // '') =~ /\A[ \t]*(?:same-origin|same-site|none)?[ \t]*\z/;
     return $self->_origin_error($req);
 }
 
@@ -320,7 +321,7 @@ sub _env_reveal ($self, $req) {
 }
 
 sub _services ($self, $req) {
-    my $self_name = Lyn::Env->get('LYN_SERVICE_NAME') // $self->{project}->config->name;
+    my $self_name = Lyn::Env->get('LYN_SERVICE_NAME') // $self->{project}->config->name // 'app';
     return _json({
         self     => _chars("$self_name"),
         services => [ map { { %$_, name => _chars($_->{name}), url => _chars($_->{url}), urls => [ _chars($_->{url}) ], replicas => 1, prefixes => [] } } @{ Lyn::Service->services } ],
@@ -602,7 +603,7 @@ sub _queue ($self, $req) {
             createdAt   => _time($_->{created_at}),
         } } @{ Lyn::Queue->jobs(50) } ],
         failed => [ map {
-            my ($class, $text) = _error_parts(_chars($_->{error} // ''));
+            my ($class, $text) = _error_parts(_chars($_->{error} // '') =~ s/\s+\z//r);
             {
                 id              => $_->{id},
                 queue           => 'default',

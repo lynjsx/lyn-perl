@@ -523,7 +523,7 @@ sub _db_query ($self, $req) {
     my $write = $body->flag('allowWrite');
     return _error('SQL query is required', 400) unless length $sql;
     utf8::encode(my $bytes = $sql);
-    my $problem = Lyn::Dev::SqlGuard->problem($bytes, Lyn::Db->connection->dialect);
+    my $problem = Lyn::Dev::SqlGuard->problem($bytes, $db->connection->dialect);
     return _error("Not run, because $problem. To run it anyway, enable \"Allow write queries\"", 403) if defined($problem) && !$write;
     my $start = Time::HiRes::time();
     my $ms    = sub { 0 + sprintf('%.2f', (Time::HiRes::time() - $start) * 1000) };
@@ -537,6 +537,8 @@ sub _db_query ($self, $req) {
 
 sub _migrations_dir ($self) { return $self->{project}->config->migrations_dir }
 
+sub _migrator () { return Lyn::Db::Migrator->new((Lyn::Dev::Database->open // _not_connected())->connection) }
+
 sub _migration_rows ($self) {
     my $dir = $self->_migrations_dir;
     return [ map { {
@@ -544,23 +546,21 @@ sub _migration_rows ($self) {
         status    => $_->{ran} ? 'ran' : 'pending',
         batch     => defined($_->{batch}) ? 0 + $_->{batch} : undef,
         ran_at    => defined($_->{ran_at}) ? "$_->{ran_at}" : undef,
-    } } @{ Lyn::Db::Migrator->new->status($dir) } ];
+    } } @{ _migrator()->status($dir) } ];
 }
 
 sub _migrations ($self, $req) {
-    return _json({ connected => JSON::PP::false, migrations => [] }) unless Lyn::Db->has_connection;
+    return _json({ connected => JSON::PP::false, migrations => [] }) unless defined Lyn::Dev::Database->connection_name;
     return _json({ connected => JSON::PP::true, directory => $self->_rel_path($self->_migrations_dir), migrations => $self->_migration_rows });
 }
 
 sub _migrations_run ($self, $req) {
-    _not_connected() unless Lyn::Db->has_connection;
-    my $applied = Lyn::Db::Migrator->new->migrate($self->_migrations_dir);
+    my $applied = _migrator()->migrate($self->_migrations_dir);
     return _json({ ok => JSON::PP::true, applied => [ map { _chars($_) } @$applied ], migrations => $self->_migration_rows });
 }
 
 sub _migrations_rollback ($self, $req) {
-    _not_connected() unless Lyn::Db->has_connection;
-    my $undone = Lyn::Db::Migrator->new->rollback($self->_migrations_dir);
+    my $undone = _migrator()->rollback($self->_migrations_dir);
     return _json({ ok => JSON::PP::true, rolledBack => [ map { _chars($_) } @$undone ], migrations => $self->_migration_rows });
 }
 

@@ -150,7 +150,7 @@ subtest 'Studio: the Components tab, the shared view and the endpoint' => sub {
     is($t->status, 200, 'Studio page 200');
     like($t->body, qr/data-tab="graph">Components</, 'Studio has the Components tab');
     my $js = do {
-        open my $fh, '<:raw', 'lib/Lyn/studio-graph.js' or die $!;
+        open my $fh, '<:raw', 'lib/Lyn/Dev/ui/studio-graph.js' or die $!;
         local $/;
         <$fh>;
     };

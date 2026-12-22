@@ -92,12 +92,11 @@ sub _use_app_lib ($self) {
     return @dirs;
 }
 
-# Runs app/boot.pl once per process (again with $again: hot reload after it changed), then opens lyn.json's database
-# when it connected none
+# Runs app/boot.pl once per process (again with $again: hot reload after it changed). lyn.json's database is there for
+# it to use, unless it connects one itself.
 sub _run_bootstrap ($self, $again = 0) {
-    my $ran = $self->_run_boot_file($again);
     Lyn::Db->use_project_database($self->{config}->database);
-    return $ran;
+    return $self->_run_boot_file($again);
 }
 
 sub _run_boot_file ($self, $again) {

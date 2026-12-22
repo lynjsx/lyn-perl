@@ -41,9 +41,8 @@ sub _tbl ($class, $name) {
 }
 
 sub init_db ($class = __PACKAGE__) {
-    my $root = dirname(File::Spec->rel2abs(__FILE__));
     my $data_dir = $ENV{ROSTER_DATA_DIR};
-    $data_dir = File::Spec->catdir($root, 'data') unless defined($data_dir) && length($data_dir);
+    $data_dir = File::Spec->catdir(dirname(__FILE__), File::Spec->updir, File::Spec->updir, 'database') unless defined($data_dir) && length($data_dir);
     make_path($data_dir) unless -d $data_dir;
     my $db_path = File::Spec->catfile($data_dir, 'roster.sqlite');
 
@@ -482,11 +481,6 @@ sub add_staff ($class, $name, $email, $dept_code, $role, $title, $skills = '') {
         skills    => $skills // '',
     });
     return $class->staff_snapshot;
-}
-
-our $_BOOTSTRAPPED;
-if (!$_BOOTSTRAPPED++) {
-    __PACKAGE__->init_db;
 }
 
 1;

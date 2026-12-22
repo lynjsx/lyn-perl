@@ -24,9 +24,8 @@ sub _tbl ($class, $name) {
 }
 
 sub init_db ($class = __PACKAGE__) {
-    my $root = dirname(File::Spec->rel2abs(__FILE__));
     my $data_dir = $ENV{COOP_DATA_DIR};
-    $data_dir = File::Spec->catdir($root, 'data') unless defined($data_dir) && length($data_dir);
+    $data_dir = File::Spec->catdir(dirname(__FILE__), File::Spec->updir, File::Spec->updir, 'database') unless defined($data_dir) && length($data_dir);
     make_path($data_dir) unless -d $data_dir;
     my $db_path = File::Spec->catfile($data_dir, 'coop.sqlite');
 
@@ -492,11 +491,6 @@ sub decide_loan ($class, $loan_id, $decision) {
     }
 
     return $class->approvals_data;
-}
-
-our $_BOOTSTRAPPED;
-if (!$_BOOTSTRAPPED++) {
-    __PACKAGE__->init_db;
 }
 
 1;

@@ -1,7 +1,6 @@
 {
-  "title": "TaskBoard — Lyn Perl (.lynp) Showcase",
+  "name": "TaskBoard",
   "navigation": "spa",
-  "dev": true,
-  "studio": true,
+  "database": "database/app.sqlite",
   "port": 8083
 }

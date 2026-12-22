@@ -312,7 +312,8 @@ LYNP
 
     # Runtime JS assets and Studio Diagnostics remain reachable during a compile error
     $t->get('/_lyn/assets/hmr.js')->assert_ok;
-    $t->get('/_lyn/studio/api/diagnostics')->assert_ok->assert_json_path('ok', 0);
+    $t->get('/_lyn/studio/api/diagnostics')->assert_ok;
+    like($t->json_body->{problems}[0]{file}, qr/index\.lynp\z/, 'Diagnostics names the broken file');
 
     # A second GET / while STILL broken must STILL return 500 (never stale 200 or wiped 404)
     $t->get('/')->assert_status(500);

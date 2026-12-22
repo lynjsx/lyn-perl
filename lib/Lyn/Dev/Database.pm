@@ -21,11 +21,19 @@ use constant {
     QUERY_SECONDS    => 30,
 };
 
-# The default connection's Lyn::Dev::Database, or undef when the app has none
+# The app's Lyn::Dev::Database: its default connection, or the only one it has under another name. undef without one.
 sub open ($class) {
-    return undef unless Lyn::Db->has_connection;
-    return bless { conn => Lyn::Db->connection }, $class;
+    my $name = $class->connection_name // return undef;
+    return bless { conn => Lyn::Db->connection($name) }, $class;
 }
+
+sub connection_name ($class) {
+    return 'default' if Lyn::Db->has_connection;
+    my %names = map { $_ => 1 } keys %Lyn::Db::CONNECTIONS, keys %Lyn::Db::FACTORIES;
+    return keys(%names) == 1 ? (keys %names)[0] : undef;
+}
+
+sub connection ($self) { return $self->{conn} }
 
 sub driver ($self) { return { pg => 'pgsql' }->{ $self->{conn}->dialect } // $self->{conn}->dialect }
 

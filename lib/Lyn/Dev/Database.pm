@@ -18,8 +18,8 @@ use Lyn::Json;
 
 use constant {
     MAX_SAFE_INTEGER => 9_007_199_254_740_991,    # what a browser's numbers hold exactly
-    QUERY_SECONDS    => 30,
 };
+our $QUERY_SECONDS = 30;    # (tests shorten it)
 
 # The app's Lyn::Dev::Database: its default connection, or the only one it has under another name. undef without one.
 sub open ($class) {
@@ -116,7 +116,7 @@ sub read ($self, $sql, $keep = 200) {
             $dbh->do('PRAGMA query_only = ' . ($before ? 'ON' : 'OFF'));
         });
         $dbh->do('PRAGMA query_only = ON');
-        my $end = Time::HiRes::time() + QUERY_SECONDS;
+        my $end = Time::HiRes::time() + $QUERY_SECONDS;
         $dbh->sqlite_progress_handler(10_000, sub { return Time::HiRes::time() > $end ? 1 : 0 }) if $dbh->can('sqlite_progress_handler');
         return _fetch($dbh, $sql, $keep);
     }
@@ -126,7 +126,7 @@ sub read ($self, $sql, $keep = 200) {
     my $restore = Lyn::Dev::Database::Finally->new(sub { $dbh->rollback });
     if ($dialect eq 'pg') {
         $dbh->do('SET TRANSACTION READ ONLY');
-        $dbh->do('SET LOCAL statement_timeout = ' . QUERY_SECONDS * 1000);
+        $dbh->do('SET LOCAL statement_timeout = ' . $QUERY_SECONDS * 1000);
     }
     return _fetch($dbh, $sql, $keep);
 }
@@ -216,17 +216,25 @@ sub _fetch ($dbh, $sql, $keep) {
 
 # SQL as the tool may have it: on one line outside quotes, since it runs a line that starts with "." (.shell, .open) as
 # a command of its own, and without comments
+my %QUOTED = ("'" => qr/\G'[^']*+'/, '"' => qr/\G"[^"]*+"/, '`' => qr/\G`[^`]*+`/, '[' => qr/\G\[[^\]]*+\]/);
 sub _one_line ($sql) {
     die "The SQL contains a NUL byte\n" if $sql =~ /\0/;
     my $out = '';
-    while ($sql =~ m{\G(?:
-            ('(?:[^']++|'')*+' | "(?:[^"]++|"")*+" | `(?:[^`]++|``)*+` | \[[^\]]*+\])
-          | (--[^\n]*+ | /\*.*?(?:\*/|\z) | \s++)
-          | (['"`\[])
-          | ([^'"`\[\s/-]++ | [/-])
-        )}gcsx) {
-        die "A quote is not closed\n" if defined $3;
-        $out .= $1 // $4 // ' ';
+    pos($sql) = 0;
+    while (pos($sql) < length $sql) {
+        if (my $quoted = $QUOTED{ substr $sql, pos($sql), 1 }) {
+            my $start = pos $sql;
+            1 while $sql =~ /$quoted/gc;    # ('it''s' is read as 'it' and 's')
+            die "A quote is not closed\n" if pos($sql) == $start || (pos($sql) < length $sql && $QUOTED{ substr $sql, pos($sql), 1 } // '') eq $quoted;
+            my $text = substr $sql, $start, pos($sql) - $start;
+            # (the tool reads a line's end in a text as \n alone)
+            $text = "($text)" if $text =~ /\A'/ && $text =~ s/\r(?=\n)/'||char(13)||'/g;
+            $out .= $text;
+        } elsif ($sql =~ m{\G(?:--[^\n]*+|/\*.*?(?:\*/|\z)|\s++)}gcs) {
+            $out .= ' ';
+        } elsif ($sql =~ m{\G(?:[^'"`\[\s/-]++|[/-])}gc) {
+            $out .= $&;
+        }
     }
     return " $out";    # (a line that starts with a space is never one of the tool's commands)
 }
@@ -245,7 +253,7 @@ sub _cli ($self, $sql, $keep) {
     $in->blocking(0);
     # (EXPLAIN as rows, like any other statement)
     my $send = ".explain off\n" . _bytes($sql) . "\n;\n";
-    my ($said, $buffer, $end) = ('', '', Time::HiRes::time() + QUERY_SECONDS);
+    my ($said, $buffer, $end) = ('', '', Time::HiRes::time() + $QUERY_SECONDS);
     my $parse = _rows_reader($keep);
     my %open  = (fileno($out) => $out, fileno($err) => $err);
     my $stop;
@@ -254,7 +262,7 @@ sub _cli ($self, $sql, $keep) {
         vec($want_r, $_, 1) = 1 for keys %open;
         vec($want_w, fileno $in, 1) = 1 if $in;
         my $left = $end - Time::HiRes::time();
-        $stop = 'The query took longer than ' . QUERY_SECONDS . " seconds, so it was stopped\n" if $left <= 0;
+        $stop = 'The query took longer than ' . $QUERY_SECONDS . " seconds, so it was stopped\n" if $left <= 0;
         last if $stop;
         my $n = select(my $can_r = $want_r, my $can_w = $want_w, undef, $left);
         next if $n <= 0;

@@ -42,8 +42,10 @@ sub load ($class, $path = '.env', %opts) {
 
         $loaded{$k} = $v;
         $LOADED{$k} = $v;
-        next unless $overwrite || !exists $ENV{$k};
-        $ENV{$k} = $FROM_FILE{$k} = $v;
+        # (the process environment holds bytes: UTF-8 here, as a shell writes them; get() gives text)
+        my ($name, $bytes) = map { my $s = $_; utf8::encode($s); $s } $k, $v;
+        next unless $overwrite || !exists $ENV{$name};
+        $ENV{$name} = $FROM_FILE{$name} = $bytes;
     }
     close $fh;
     return \%loaded;
@@ -70,9 +72,13 @@ sub mask_middle ($class, $value) {
     return substr($s, 0, $keep) . ("\x{2022}" x 8) . substr($s, -$keep);
 }
 
+# A variable of the process environment (also one that load() put there), as text
 sub get ($class, $key, $default = undef) {
-    my $val = $ENV{$key};
-    return (defined($val) && $val ne '') ? $val : $default;
+    utf8::encode(my $name = $key);
+    my $val = $ENV{$name};
+    return $default unless defined($val) && $val ne '';
+    utf8::decode($val);    # (bytes that aren't UTF-8 stay as they are)
+    return $val;
 }
 
 sub int ($class, $key, $default = 0) {

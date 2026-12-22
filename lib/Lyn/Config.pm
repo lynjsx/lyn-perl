@@ -191,7 +191,7 @@ sub _read_file ($path) {
     for my $key (sort keys %KEYS) {
         next unless exists $cfg->{$key};
         my $value = $cfg->{$key};
-        next if !defined($value) || (!ref($value) && $value eq '');    # not set
+        next if !defined($value) || (_is_text($value) && $value eq '');    # not set
         my ($read, $instead) = @{ $KEYS{$key} };
         my $got = eval { [ $read->($value) ] };
         if ($got) {

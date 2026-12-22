@@ -28,7 +28,7 @@ sub create ($class, $dir) {
     my (@created, @kept);
     for my $path (map { $in->($_) } @FOLDERS) {
         File::Path::make_path($path, { error => \my $errors });
-        die "Can't make the folder $path: " . join(', ', map { values %$_ } @$errors) . "\n" if @$errors;
+        die "Can't make the folder $path: " . (values %{ $errors->[0] })[0] . "\n" if @$errors;
     }
     for my $path (sort keys %files) {
         my $file = $in->($path);

@@ -663,7 +663,8 @@ sub _build_item ($self, %opts) {
         order        => $adm->order,
         ability      => defined($ability) ? "$ability" : undef,
         method       => $opts{method} // 'POST',
-        path         => $opts{path},
+        # (the page fills in {name}, as every port writes a value in a path)
+        path         => defined $opts{path} ? $opts{path} =~ s{(?<=/)[:*]([A-Za-z_]\w*)(?=/|\z)}{{$1}}gr : undef,
         fn           => $fn,
         placeholders => $opts{placeholders} // [],
         hasUpload    => $has_upload ? JSON::PP::true : JSON::PP::false,

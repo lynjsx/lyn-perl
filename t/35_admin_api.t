@@ -171,6 +171,7 @@ subtest 'schema' => sub {
     is($item{kpis}{description}, 'How the shop is doing.', 'described by its comment');
     is($item{kpis}{autoLoad}, $T, 'loads at once');
     is($item{kpis}{source}, 'ui/api/admin.lynp:4', 'where it is written') or diag $item{kpis}{source};
+    is($item{list_users}{path}, '/api/users/{team}', 'a value in the path, as the page fills it in');
     my %p = map { $_->{name} => $_ } @{ $item{list_users}{params} };
     is_deeply([ map { $p{$_}{source} } qw(team role limit) ], [qw(path query query)], 'where each value goes');
     is_deeply($p{role}{options}, [ { value => 'admin', label => 'Administrator' }, { value => 'member', label => 'Member' } ], 'options with labels');

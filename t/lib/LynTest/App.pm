@@ -11,6 +11,7 @@ use Encode ();
 use File::Basename qw(dirname);
 use File::Path qw(make_path);
 use File::Temp qw(tempdir);
+use IO::Handle;
 use JSON::PP ();
 use Lyn::Http::App;
 
@@ -76,16 +77,21 @@ sub admin ($app, $action, $body = undef, %o) {
 
 sub have_sqlite () { return system('sqlite3 -version >/dev/null 2>&1') == 0 ? 1 : 0 }
 
-# Runs $cb and gives (what it returned, what it printed, what it warned)
+# Runs $cb and gives (what it returned, what it printed, what it warned). STDOUT is a file meanwhile, for programs it
+# starts too.
 sub quietly ($cb) {
-    my ($out, $err) = ('', '');
-    CORE::open my $fh, '>', \$out;
-    my $old = select $fh;
-    my @got = eval { local $SIG{__WARN__} = sub { $err .= join '', @_ }; local *STDOUT = $fh; $cb->() };
+    my $err  = '';
+    my $file = File::Temp->new;
+    my $old  = select STDOUT;
+    STDOUT->flush;
+    CORE::open my $saved, '>&', \*STDOUT or die $!;
+    CORE::open STDOUT, '>', "$file" or die $!;
+    my @got  = eval { local $SIG{__WARN__} = sub { $err .= join '', @_ }; $cb->() };
     my $died = $@;
+    CORE::open STDOUT, '>&', $saved or die $!;
     select $old;
     die $died if $died;
-    return ($got[0], $out, $err);
+    return ($got[0], slurp("$file"), $err);
 }
 
 1;

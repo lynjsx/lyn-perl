@@ -160,13 +160,14 @@ sub _serve_app ($dir) {
         my $app = Lyn::Http::App->from_dir($dir);
         return ($app, $app->config);
     }
+    open(my $file, '<', $psgi) or die "lynp serve: can't read $psgi: $!\n";
+    close $file;
     print "Lyn Perl: running $psgi\n";
     my $app = do {
         package main;
         local $0 = $psgi;
         my $res = do $psgi;
         die "lynp serve: $psgi failed: $@" if $@;
-        die "lynp serve: can't read $psgi: $!" if !defined($res) && $!;
         $res;
     };
     if (ref($app) eq 'CODE') {

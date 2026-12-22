@@ -406,7 +406,7 @@ sub _dispatch ($self, $req) {
 
     # 2b. Built-in Application Admin Console (`/_lyn/admin*` or custom prefix)
     if ($self->{admin} && $self->{admin}->handles($path)) {
-        return $self->{admin}->handle($req);
+        return $self->{admin}->handle($req, $self->_rpc_middleware($req));
     }
 
     # 3. Runtime JS assets (`/_lyn/assets/*.js`)
@@ -606,7 +606,7 @@ sub _throttle_page ($self, $route, $req) {
 sub _console_allows ($self, $ability, $req) {
     my $admin = $self->{admin} or return 0;
     return eval {
-        !defined($admin->_access_error($req, 1, $req->peer_addr))
+        !defined($admin->_access_error($req, 1))
             && $admin->_can_user_access_item({ ability => $ability }, $admin->_active_admin_user($req));
     } ? 1 : 0;
 }

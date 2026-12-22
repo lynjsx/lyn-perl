@@ -168,8 +168,7 @@ sub _visitor_error ($self, $req) {
         # Exactly 1 (or a JSON true): a guard that returns a user, or a list, must not open Studio, which can run SQL
         # and impersonate users. It sees who is signed in, not the account Studio switched to.
         local $req->{impersonated} = undef;
-        my $ok = $self->{guard}->($req);
-        return undef if defined($ok) && ((!ref($ok) && $ok eq '1') || (Scalar::Util::blessed($ok) && $ok->isa('JSON::PP::Boolean') && $ok));
+        return undef if Lyn::Dev::Body->is_true($self->{guard}->($req));
         return _error('Forbidden', 403);
     }
     return undef if Lyn::Http::LocalVisitor->is_local($req);

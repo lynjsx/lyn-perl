@@ -18,6 +18,9 @@ sub of ($class, $req) {
     return bless { fields => $data }, $class;
 }
 
+# Whether a guard said yes: exactly 1 or a JSON true, never what merely counts as true in Perl (a user, a list, "0E0")
+sub is_true ($class, $value) { return defined($value) && ((!ref($value) && $value eq '1') || (_is_bool($value) && $value)) ? 1 : 0 }
+
 sub value ($self, $key) { return $self->{fields}{$key} }
 
 sub _wrong ($key, $must) { die Lyn::HttpError->new("\"$key\" must $must", status => 422) }

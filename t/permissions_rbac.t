@@ -7,7 +7,8 @@ no warnings 'experimental::signatures';
 use Test::More;
 use File::Path qw(make_path);
 use File::Temp qw(tempdir);
-use JSON::PP qw(decode_json encode_json);
+use JSON::PP qw(encode_json);
+sub decode_json ($text) { return JSON::PP->new->decode($text) }    # (a response's body is text, not yet bytes)
 
 use Lyn::Admin;
 use Lyn::AdminPanel;

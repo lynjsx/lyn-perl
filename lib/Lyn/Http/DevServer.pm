@@ -5,6 +5,7 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 
+use IO::Handle ();
 use IO::Socket::INET;
 use Errno ();
 use Socket ();
@@ -77,7 +78,8 @@ sub _in_use ($self) {
 # would get to the wrong one.)
 sub _answers ($host, $port) {
     my $at = $host eq '0.0.0.0' ? '127.0.0.1' : $host;
-    return IO::Socket::INET->new(PeerHost => $at, PeerPort => $port, Proto => 'tcp', Timeout => 1) ? 1 : 0;
+    my $sock = IO::Socket::INET->new(PeerHost => $at, PeerPort => $port, Proto => 'tcp', Timeout => 1);
+    return $sock && $sock->connected ? 1 : 0;    # (with a Timeout, macOS gives a socket for a refused connection too)
 }
 
 sub port ($self) { $self->{port} }
@@ -95,6 +97,7 @@ sub run ($self, %opts) {
         my %tool = map { $_ => 1 } @{ $self->{tools} };
         print "Lyn Studio available at        http://$here:$self->{port}/_lyn/studio\n" if $tool{studio};
         print "Lyn Admin UI:                  http://$here:$self->{port}/_lyn/admin\n"  if $tool{admin};
+        STDOUT->flush;    # (into a file or a pipe it would wait there until the server stops)
     }
 
     my $max_reqs = $opts{max_requests} // 0;

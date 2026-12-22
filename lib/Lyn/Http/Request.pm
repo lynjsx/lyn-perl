@@ -31,6 +31,7 @@ sub new ($class, %opts) {
         other_headers => $opts{other_headers} // [],
         raw_body     => $opts{body} // '',
         remote_addr  => $opts{remote_addr} // '127.0.0.1',
+        peer_addr    => $opts{peer_addr},
         user         => $opts{user},
         route_params => $opts{route_params} // {},
         body_too_large => $opts{body_too_large} ? 1 : 0,
@@ -112,7 +113,8 @@ sub path ($self)         { $self->{path} }
 sub query_string ($self) { $self->{query_string} }
 sub raw_body ($self)     { $self->{raw_body} }
 sub remote_addr ($self)  { $self->{remote_addr} }
-# The address that opened the connection: remote_addr() unless a trusted proxy named the client
+# The address that opened the connection: remote_addr() unless a trusted proxy named the client (here, or in the
+# framework around Lyn, which then says who connected with `peer_addr`)
 sub peer_addr ($self)    { $self->{peer_addr} // $self->{remote_addr} }
 sub headers ($self)      { $self->{headers} }
 sub other_headers ($self) { $self->{other_headers} }
@@ -127,7 +129,7 @@ sub is_proxied ($self) { defined(Lyn::Http::LocalVisitor->proxy_header($self)) ?
 # left of it were sent by the client and prove nothing.
 sub trust_proxies ($self, $ranges) {
     return $self unless ref($ranges) eq 'ARRAY' && @$ranges && _in_ranges($self->{remote_addr}, $ranges);
-    $self->{peer_addr} = $self->{remote_addr};
+    $self->{peer_addr} //= $self->{remote_addr};
     for my $hop (reverse split /,/, $self->{headers}{'x-forwarded-for'} // '') {
         $hop =~ s/\A\s+//;
         $hop =~ s/\s+\z//;

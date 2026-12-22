@@ -412,7 +412,7 @@ LYNP
     $t->assert_json_path('doc', 'test.txt');
     $t->assert_json_path('note', 'hello');
 
-    # Mojolicious render_lyn helper & _peer_address with tx
+    # Mojolicious render_lyn helper & the address of tx
     {
         package CovMojoTx;
         sub remote_address { '10.0.0.5' }
@@ -458,7 +458,7 @@ LYNP
     $c->{helpers} = $mapp->{helpers};
     my $r = $c->render_lyn('Badge', { label => 'Mojo' });
     like($r->{text}, qr/Mojo/, 'Mojolicious render_lyn helper works');
-    is(Lyn::Integration::Mojolicious::_peer_address($c), '10.0.0.5', 'Mojolicious _peer_address with tx');
+    is(Lyn::Integration::Mojolicious::_address($c, 'original_remote_address', 'remote_address'), '10.0.0.5', 'Mojolicious: who connected');
     $mapp->routes->{cb}->($c);
     is($c->{rendered}{status}, 200, 'Mojolicious mounted /_lyn/* route works');
 };

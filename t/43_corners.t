@@ -223,6 +223,30 @@ LYNP
     Lyn::Db->reset;
 };
 
+subtest 'a redirect stays on this site' => sub {
+    # What browsers make of an address decides: they drop tabs and newlines in it, and read a backslash as a slash. A
+    # header can't hold a NUL or a newline, so what is left without them counts.
+    for my $url ("/\t/evil.example", "/\n/evil.example", "/\r\n/evil.example", "/\0/evil.example", "/\0\t/evil.example", '//evil.example', '/\\evil.example', '\\\\evil.example', "/\t\\evil.example", '\\/evil.example', " //evil.example", "\x01//evil.example",
+        "\0/\0/evil.example", 'https://evil.example', "ht\ttps://evil.example", "https:evil.example", "java\nscript:alert(1)", undef) {
+        my $shown = defined $url ? $url =~ s/([^\x21-\x7e])/sprintf '\\x%02x', ord $1/ger : 'undef';
+        ok(!eval { Lyn::Http::Response->redirect($url); 1 }, "refused: $shown") and like($@, qr/refusing external URL/, 'as an address elsewhere');
+        ok(!eval { Lyn::Runtime::Page->redirect($url); 1 }, "by a page too: $shown");
+    }
+    is(Lyn::Http::Response->redirect($_)->header('Location'), $_, "fine: $_") for '/', '/a//b', '/a?next=//b', 'next', '?q=1', '#top', '/a:b', './x';
+    is(Lyn::Http::Response->redirect('https://a.example/', allow_external => 1)->header('Location'), 'https://a.example/', 'elsewhere when the app says so');
+
+    # From the address of a request to the answer, as a server sends it
+    my $app = Lyn::Http::App->from_dir(app_dir('ui/pages/index.lynp' => "sub Home() { Page->redirect(Page->query('next')); return <p>Hi</p>; }\n",
+        'ui/api/go.lynp' => "route('/go');\nsub go(\$req) { return Lyn::Http::Response->redirect(\$req->query('next')); }\n"), dev => 1);
+    for my $path ('/', '/go') {
+        for my $next ('/%09/evil.example', '/%0a/evil.example', '/%00/evil.example', '/%5Cevil.example', '%2F%2Fevil.example') {
+            my $res = ask($app, 'GET', "$path?next=$next");
+            is($res->{headers}{location}, undef, "$path?next=$next goes nowhere") and is($res->{status}, 500, 'it is an error');
+        }
+        is(ask($app, 'GET', "$path?next=/home%3Fa=1")->{headers}{location}, '/home?a=1', "$path: a page of this site");
+    }
+};
+
 subtest "the graph: what a component writes for the server's context" => sub {
     my $dir = app_dir('ui/pages/index.lynp' => <<'LYNP', 'ui/components/Total.lynp' => "sub Total() { my \$t = context('total'); return <b>{\$t}</b>; }\n");
 sub Home() { Lyn::Context->set('total', 5); return <><h1>Hi</h1><Total /></>; }

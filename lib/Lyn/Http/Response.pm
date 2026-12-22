@@ -65,11 +65,12 @@ sub text ($class, $text, %opts) {
 }
 
 # True for a same-site target: a path (`/x`, `x`, `?q`, `#h`), never `scheme:`, `//host` or `/\\host`. Browsers drop
-# tabs and newlines anywhere in a URL and leading control characters and spaces, so the check does too.
+# tabs and newlines anywhere in a URL and leading control characters and spaces, and a header loses a NUL (see
+# _clean_headers), so the check does too.
 sub is_local_url ($class, $url) {
     return 0 unless defined $url;
     my $probe = "$url";
-    $probe =~ tr/\t\r\n//d;
+    $probe =~ tr/\t\r\n\0//d;
     $probe =~ s/\A[\x00-\x20]+//;
     return 0 if $probe =~ m{\A[A-Za-z][A-Za-z0-9+.-]*:};
     return 0 if $probe =~ m{\A[/\\][/\\]};

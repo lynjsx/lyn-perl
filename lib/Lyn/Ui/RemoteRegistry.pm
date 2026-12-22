@@ -21,8 +21,7 @@ use POSIX ();
 
 use Lyn::Ui::UiKit;
 
-# Components from a GitHub repository, lynjsx/perl-components unless another one is given: Studio's UI Kit tab and
-# `lynp ui:remote`.
+# Components from a GitHub repository, lynjsx/perl-components unless another one is given: Studio's UI Kit tab.
 #
 # A repository lists them in a registry.json at its root (lyn-registry/v1), or by folder:
 #

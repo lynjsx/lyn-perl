@@ -543,7 +543,7 @@ sub _cmd_make_model ($class, @argv) {
     my $config = Lyn::Config->load($pos->[1] // '.');
     my @parts  = split /::/, $model;
     my $table  = Lyn::Ui::Scaffold::_snake(Lyn::Ui::Scaffold::_pluralize($parts[-1]));
-    # In app/, or in lib/ where an app from before v0.13 has its modules
+    # In app/, or in lib/ where an older app has its modules
     my ($app, $lib, $boot) = map { File::Spec->catfile($config->root, $_) } qw(app lib bootstrap.pl);
     my $file   = File::Spec->catfile(!-d $app && (-d $lib || -f $boot) ? $lib : $app, @parts) . '.pm';
     die "$file exists already (--force overwrites it)\n" if -e $file && !$flags->{force};

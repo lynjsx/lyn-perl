@@ -121,7 +121,7 @@ sub new ($class, %opts) {
     return $self;
 }
 
-# The file every entry point runs first: the one asked for, or app/boot.pl, or bootstrap.pl (its place before v0.13)
+# The file every entry point runs first: the one asked for, or app/boot.pl, or bootstrap.pl (its old place)
 sub _find_bootstrap ($self, $asked, $at) {
     if (defined $asked) {
         my $path = $at->($asked);

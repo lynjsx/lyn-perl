@@ -268,7 +268,7 @@ sub _record ($self, $file) {
     return defined($rec->{exp}) && time() > $rec->{exp} ? undef : $rec;
 }
 
-# (a file written before Lyn 0.13 doesn't say its key, and isn't listed)
+# (a file that an older Lyn wrote doesn't say its key, and isn't listed)
 sub entries ($self, $limit = 200) {
     opendir my $dh, $self->{dir} or die "Cannot read the cache directory: $!\n";
     my @out;
@@ -335,7 +335,7 @@ sub _keep ($self, $key, $ttl) {
     return;
 }
 
-# (the names a version before 0.13 kept without noting it)
+# (the names an older version kept without noting it)
 my $KEPT_NAMES = qr/\Alyn:(?:revoked|revoked-user|svc-nonce):/;
 
 sub is_kept ($self, $key) {

@@ -99,7 +99,7 @@ my-app/
 [Project structure and lyn.json](project-structure.md) describes each folder and every key, and how a project made
 before this layout keeps working.
 
-Lyn runs `app/boot.pl` once at startup (and `lynp check` runs it too, so a `.lynp` file that needs what it sets up compiles there). The `app/` directory is on `@INC`, so `use MyApp::Pricing;` in a `.lynp` file or in `app/boot.pl` loads `app/MyApp/Pricing.pm`. So is `lib/`, where projects made before v0.13 have their modules.
+Lyn runs `app/boot.pl` once at startup (and `lynp check` runs it too, so a `.lynp` file that needs what it sets up compiles there). The `app/` directory is on `@INC`, so `use MyApp::Pricing;` in a `.lynp` file or in `app/boot.pl` loads `app/MyApp/Pricing.pm`. So is `lib/`, where projects made before this layout have their modules.
 
 `lynp serve` runs the app's `app.psgi` (the file production servers run), so the middleware you add there works in
 development too. In development, edits to `.lynp` files, `lyn.json`, `app/boot.pl` and the modules in `app/` and `lib/` are picked up

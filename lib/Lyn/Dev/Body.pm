@@ -60,6 +60,13 @@ sub flag ($self, $key) {
     return $v ? 1 : 0;
 }
 
+# True for the JSON true alone, for what must never be switched on by a value that only looks like it
+sub exactly_true ($self, $key) {
+    my $v = $self->{fields}{$key} // return 0;
+    _wrong($key, 'be true or false') unless _is_bool($v);
+    return $v ? 1 : 0;
+}
+
 # A list of texts or whole numbers; [] when it is missing or null
 sub texts ($self, $key) {
     my $list = $self->{fields}{$key} // return [];

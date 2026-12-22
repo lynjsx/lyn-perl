@@ -355,24 +355,36 @@ sub _query ($self, $query) {
 
 # The column each `?` of $sql is compared with or inserted into, in order (undef when unknown)
 sub _placeholder_columns ($sql) {
-    # (without quoted strings, so that a ? inside one isn't counted)
-    my $plain = $sql =~ s/'(?:[^']|'')*+'/''/gr;
-    my (@insert, $values_at);
-    if ($plain =~ /\A\s*INSERT\s+INTO\s+\S+\s*\(([^)]*)\)\s*VALUES/i) {
+    # (a ?, a comma or a bracket in a text, a comment or a quoted name is none of the statement's)
+    my $plain = $sql =~ s{'(?:[^']|'')*+'|--[^\n]*|/\*.*?(?:\*/|\z)|"(?:[^"]|"")*+"|`[^`]*+`}{
+        my $part = $&;
+        $part =~ /\A'/ ? "''" : $part =~ /\A["`]/ ? $part =~ tr/?(),/_/r : ' '
+    }gser;
+    my (@insert, $values_at, $list_at);
+    # (a name in quotes may hold spaces)
+    if ($plain =~ /\A\s*(?:INSERT|REPLACE)\b(?:\s+\w+)*?\s+INTO\s+(?:"[^"]*"|`[^`]*`|[^\s("`])+(?:\s+AS\s+\w+)?\s*\(([^)]*)\)\s*(?:OVERRIDING\s+\w+\s+VALUE\s*)?(VALUES|SELECT)\b/i) {
         $values_at = $+[0];
+        $list_at   = uc $2 eq 'SELECT' ? 0 : 1;    # how many brackets deep the values are
         @insert = map { s/\A[\s"`\[]+|[\s"`\]]+\z//gr } split /,/, $1;
     }
     my @columns;
-    while ($plain =~ /\?/g) {
-        my $before = substr($plain, 0, $-[0]);
-        if (defined $values_at && length($before) >= $values_at
-            && substr($before, $values_at) !~ /\b(?:ON\s+(?:DUPLICATE|CONFLICT)|RETURNING)\b/i) {
-            # In VALUES (?, ?), (?, ?): the n-th ? of each row goes to the n-th column
-            my $row = substr($before, rindex($before, '('));
-            push @columns, $insert[ $row =~ tr/?// ];
-        } else {
-            push @columns, substr($before, -80) =~ /([A-Za-z_]\w*)["`\]]?\s*(?:=|<>|!=|<=|>=|<|>|\bLIKE|\bIN\s*\((?:\s*\?\s*,)*)\s*\z/i ? $1 : undef;
+    my ($depth, $n) = (0, 0);    # brackets open, and the value of the row, where the walk through the values is
+    while ($plain =~ /(\?)|([(])|([)])|(,)|\b(?:ON|RETURNING|FROM|WHERE|UNION|LIMIT)\b/gi) {
+        my ($mark, $open, $close, $comma) = ($1, $2, $3, $4);
+        my ($from, $to) = ($-[0], $+[0]);
+        if (defined $values_at && $from >= $values_at) {
+            # In VALUES (1, ?, LOWER(?)), (?, ?, ?): each goes to the column of the value it is in
+            if    (defined $open)  { $depth++; $n = 0 if $depth == $list_at }
+            elsif (defined $close) { $depth-- }
+            elsif (defined $comma) { $n++ if $depth == $list_at }
+            elsif (defined $mark)  { push @columns, $insert[$n]; next }
+            else                   { undef $values_at if !$depth }    # ON CONFLICT ... DO UPDATE SET, RETURNING, FROM
         }
+        next unless defined $mark;
+        # name = ?, name IN (?, ?), name = LOWER(?)
+        my $before = substr($plain, $from > 200 ? $from - 200 : 0, $from > 200 ? 200 : $from);
+        push @columns, $before =~ /([A-Za-z_]\w*)["`\]]?\s*(?:=|<>|!=|<=|>=|<|>|\bLIKE|\bIN\s*\((?:\s*\?\s*,)*)\s*(?:\w+\s*\((?:[^()]*,)?\s*)*\z/i ? $1 : undef;
+        pos($plain) = $to;
     }
     return \@columns;
 }

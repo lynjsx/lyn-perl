@@ -520,7 +520,7 @@ sub _db_query ($self, $req) {
     my $db    = Lyn::Dev::Database->open // _not_connected();
     my $body  = Lyn::Dev::Body->of($req);
     my $sql   = $body->trimmed('sql');
-    my $write = $body->flag('allowWrite');
+    my $write = $body->exactly_true('allowWrite');
     return _error('SQL query is required', 400) unless length $sql;
     utf8::encode(my $bytes = $sql);
     my $problem = Lyn::Dev::SqlGuard->problem($bytes, $db->connection->dialect);

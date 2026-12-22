@@ -257,6 +257,20 @@ LYNP
     }
     unlike(slurp("$dir/studio-profiler.jsonl"), qr/hunter2/, 'none in the file');
     is((stat "$dir/studio-profiler.jsonl")[2] & 0777, 0600, 'which is for this user');
+    # Which column a value of a statement goes to, whatever stands between
+    for my $case (
+        [ 'INSERT INTO users (id, name, password) VALUES (1, ?, ?)', 'ada', $S ],
+        [ q{INSERT INTO users (id, name, password) VALUES (NULL, 'a, (b?', ?), (2, ?, lower(trim(?)))}, $S, 'bob', $S ],
+        [ 'INSERT OR REPLACE INTO "my (odd?) table" ("a,b", password, note) VALUES (coalesce(?, ?), ?, ?) ON CONFLICT (note) DO UPDATE SET password = ?, note = ? RETURNING id', 'ada', 'x', $S, 'n', $S, 'n' ],
+        [ 'REPLACE INTO `users` (password, name) VALUES (?, ?)', $S, 'ada' ],
+        [ "INSERT INTO users (name, password) -- who? (and what?)\nSELECT ?, ? FROM t WHERE token = ? AND name = ?", 'ada', $S, $S, 'bob' ],
+        [ 'UPDATE users SET name = /* ? */ ?, password = crypt(?, gen_salt(?)), n = ? WHERE id IN (?, ?)', 'ada', $S, $S, 1, 2, 3 ],
+        [ 'SELECT ? AS a FROM users WHERE token IN (?, ?) OR "api_key" LIKE ?', 'ada', $S, $S, $S ],
+    ) {
+        my ($sql, @values) = @$case;
+        my $kept = $entry->('GET', '/sql', queries => [ { sql => $sql, bindings => \@values, ms => 1 } ])->{queries}[0]{bindings};
+        is_deeply($kept, [ map { $_ eq $S ? "\x{2022}" x 8 : $_ } @values ], $sql) or diag explain $kept;
+    }
     my $long = $entry->('POST', '/a', body => 'é' x 40_000, type => 'text/plain', response => Lyn::Http::Response->text('ж' x 90_000));
     ok(length($long->{params}{body}) < 5000 && length($long->{response}{preview}) < 600, 'long texts are cut') and is($long->{response}{size}, 180_000, 'and their size is kept');
     is($entry->('GET', '/a', response => Lyn::Http::Response->new(status => 200, body => "\0\1\2", headers => { 'Content-Type' => 'image/png' }))->{response}{preview}, '(binary)', 'a picture');

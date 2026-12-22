@@ -237,7 +237,9 @@ two', NULL, NULL, 12345678901234567890)});
     }
     is(Lyn::Db->table('things')->count, 2, 'nothing was deleted');
     is((studio($app, 'db/query', { sql => '  ' }))[0], 400, 'no SQL');
-    is((studio($app, 'db/query', { sql => 'SELECT 1', allowWrite => 'yes' }))[0], 422, 'a switch is true or false');
+    is((studio($app, 'db/query', { sql => 'DELETE FROM things', allowWrite => $_ }))[0], 422, 'only true switches writing on, not ' . JSON::PP->new->allow_nonref->encode($_)) for 'yes', 'true', 1, '1', 0, 2, [1], { a => 1 };
+    is((studio($app, 'db/query', { sql => 'DELETE FROM things', allowWrite => $_ }))[0], 403, 'false and null leave it off') for JSON::PP::false, undef;
+    is(Lyn::Db->table('things')->count, 2, 'still nothing was deleted');
     is((studio($app, 'db/query', { sql => ['SELECT 1'] }))[0], 422, 'a list is no SQL');
     my ($status, $d) = studio($app, 'db/query', { sql => 'SELECT nope FROM things' });
     is($status, 500, 'an error of the database');

@@ -154,7 +154,7 @@ package main;
 
 subtest 'what other databases are asked' => sub {
     %FakeDbh::ANSWERS = (
-        'constraint_type'            => [ ['column_name'], [ ['id'] ] ],
+        'constraint_type|indisprimary' => [ ['column_name'], [ ['id'] ] ],
         'information_schema.columns' => [ [qw(column_name data_type is_nullable column_default)], [ [qw(id bigint NO), undef], [ 'naïve', 'text', 'YES', "'x'" ] ] ],
         'information_schema.tables'  => [ ['table_name'], [ ["it's"], ['users'] ] ],
         'COUNT'                      => [ ['count'], [ [3] ] ],
@@ -172,7 +172,9 @@ subtest 'what other databases are asked' => sub {
         is_deeply([ map { [ @$_{qw(name type)}, $_->{nullable} ? 1 : 0, $_->{default}, $_->{pk} ? 1 : 0 ] } @{ $rows->{columns} } ], [ [ 'id', 'bigint', 0, undef, 1 ], [ 'naïve', 'text', 1, "'x'", 0 ] ], 'columns');
         is(Lyn::Json->encoder->canonical->encode($rows->{items}), '[{"id":1,"naïve":"café"},{"id":2,"naïve":"x"},{"id":3,"naïve":"[\"a\",{\"b\":1}]"}]', 'rows');
         my $said = join "\n", @{ $dbh->{said} };
-        like($said, qr/k\.table_name = 'it''s'/, 'a name with a quote is a text');
+        like($said, $driver eq 'Pg' ? qr/t\.relname = 'it''s'/ : qr/k\.table_name = 'it''s'/, 'a name with a quote is a text');
+        # (information_schema.table_constraints has only the tables a user may change: no primary key for one who may read)
+        unlike($said, qr/table_constraints/, 'the primary key, for a user who may only read too') if $driver eq 'Pg';
         like($said, qr/FROM \Q$quoted{$driver}\E ORDER BY [`"]id[`"] LIMIT 25 OFFSET 0/, 'or a name');
         like($said, { Pg => qr/table_schema = current_schema\(\)/, mysql => qr/table_schema = DATABASE\(\)/, MariaDB => qr/table_schema = DATABASE\(\)/, Oracle => qr/ORDER BY table_name/ }->{$driver}, 'only of this database');
 

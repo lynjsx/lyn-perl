@@ -123,6 +123,7 @@ sub decode_admin_cookie ($class_or_self, $req) {
 #   _src env: LYN_ADMIN_PASSWORD(_HASH) must be unchanged
 #   _src dev: the quick sign-in, which asked for no password: only while it could be made again right now (at this
 #             computer, in development, with nothing else that says who may come in), by an account that is an administrator
+#             and has the role and the password it had then
 #   _src app, and tokens from before there were marks: accounts of the app's `authenticate` callback, while there is one
 #             (Lyn::Auth->revoke_user_sessions($id) ends them)
 sub _current_account ($panel, $data, $req) {
@@ -141,8 +142,15 @@ sub _current_account ($panel, $data, $req) {
     }
     return undef unless $src eq 'dev' && ref($panel) && $panel->_may_sign_in_quickly($req);
     my $acc = Lyn::Auth->find_account(id => $data->{id}) // return undef;
-    return undef unless $ADMIN_ROLES{ lc(_trim($acc->{role} // '')) };
+    return undef unless $ADMIN_ROLES{ lc(_trim($acc->{role} // '')) } && Lyn::Auth->secure_compare(_quick_fingerprint($acc), $data->{_fp} // '');
     return { %$data, %{ _normalize_user($acc) } };
+}
+
+# What a quick sign-in's session is worth nothing without: the account as it was
+sub _quick_fingerprint ($acc) {
+    my $id  = $acc->{ Lyn::Auth->id_column } // $acc->{id};
+    my $row = eval { Lyn::Db->table(Lyn::Auth->table_name)->where(Lyn::Auth->id_column, $id)->first };
+    return _fingerprint('dev', $id, $acc->{role}, ref($row) eq 'HASH' ? _stored_password($row) : undef);
 }
 
 sub _stored_password ($row) {
@@ -1315,7 +1323,7 @@ sub _can_user_access_item ($self, $item, $user) {
 sub _access_error ($self, $req, $is_api) {
     if (ref($self->{guard}) eq 'CODE') {
         # Exactly 1 (or a JSON true): a guard that returns a user, or a list, must not let everybody in
-        if (!Lyn::Dev::Body->is_true($self->{guard}->($req))) {
+        if (!Lyn::Dev::Body->is_true(scalar $self->{guard}->($req))) {
             return $is_api
                 ? Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Forbidden' }, status => 403)
                 : Lyn::Http::Response->html($self->_render_forbidden_html('Your request was rejected by the configured admin guard.'), status => 403);
@@ -1592,7 +1600,7 @@ sub _api_dev_login ($self, $req) {
     }
 
     my $user   = _normalize_user($picked);
-    my $tok    = Lyn::Auth->encode_session({ %$user, _src => 'dev', _lyn_admin => 1 }, purpose => 'lyn.admin');
+    my $tok    = Lyn::Auth->encode_session({ %$user, _src => 'dev', _fp => _quick_fingerprint($picked), _lyn_admin => 1 }, purpose => 'lyn.admin');
     my $cookie = Lyn::Auth->session_cookie($tok, cookie_name => COOKIE_NAME);
     Lyn::Auth->clear_cache;
 
@@ -1754,7 +1762,7 @@ sub _render_html ($self) {
 sub _render_login_html ($self, $req) {
     my %data = (
         studioUrl   => $self->_studio_url,
-        devAccounts => [ map { my $u = _normalize_user($_); { map { $_ => $u->{$_} } qw(id name email role) } } @{ $self->_dev_admin_accounts($req) } ],
+        devAccounts => [ map { _normalize_user($_) } @{ $self->_dev_admin_accounts($req) } ],
     );
     # At a name such as myapp.test the quick sign-in isn't there: the page says where it is
     $data{openAtLocalhost} = JSON::PP::true if $self->_is_developer($req) && !_asks_for_this_computer($req) && $self->_has_db_users_table;

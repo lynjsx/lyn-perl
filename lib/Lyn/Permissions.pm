@@ -1452,7 +1452,7 @@ sub humanize_key {
     my $key = shift(@args) // '';
     return 'Full Access (All Permissions)' if $key eq '*';
     my @parts = split /[.:]+/, $key;
-    return join(' — ', map { _humanize_word($_) } @parts);
+    return join(" \x{2014} ", map { _humanize_word($_) } @parts);
 }
 
 sub _humanize_word ($w) {
@@ -1473,10 +1473,8 @@ sub _slugify ($text) {
 sub _map_sub_line_ranges ($code) {
     my @out;
     while ($code =~ /\bsub\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*\{/g) {
-        push @out, {
-            name => $1,
-            line => 1 + (() = substr($code, 0, $-[1]) =~ /\n/g),
-        };
+        my ($name, $at) = ($1, $-[1]);
+        push @out, { name => $name, line => 1 + (() = substr($code, 0, $at) =~ /\n/g) };
     }
     return \@out;
 }

@@ -66,7 +66,7 @@ sub studio_text ($class) {
 
 sub admin_text ($class) {
     return {
-        emptyTitle => 'Quickstart — Annotate Endpoints &amp; RPCs with admin(...)',
+        emptyTitle => 'Quickstart &mdash; Annotate Endpoints &amp; RPCs with admin(...)',
         emptyIntro => 'No admin endpoints or RPCs were discovered yet. Add <code>admin(...);</code> above any <code>route(...)</code> endpoint, server function, or plain lowercase <code>.lynp</code> sub (or create routes under <code>/api/admin/*</code>):',
         emptyCode  => <<'PERL' =~ s/\n\z//r,
 admin(group => 'Users', type => 'table', title => 'All Users');

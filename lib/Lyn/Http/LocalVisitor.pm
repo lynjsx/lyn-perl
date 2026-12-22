@@ -84,7 +84,7 @@ sub host_name ($class, $host) {
 # Whether a Host header names this computer: localhost, *.localhost, 127.0.0.1 or [::1], with any port
 sub is_local_host ($class, $host) {
     my $name = $class->host_name($host) // return 0;
-    return $name eq 'localhost' || $name =~ /\.localhost\z/ || $class->is_loopback($name) ? 1 : 0;
+    return $name =~ /\A(?:[a-z0-9_-]+\.)*localhost\z/ || $class->is_loopback($name) ? 1 : 0;
 }
 
 # Whether a Host header is a plain IP address. No name, so no DNS rebinding.

@@ -98,6 +98,13 @@ subtest 'a cache in memory, in files, in Redis' => sub {
         is((studio($app, 'cache/forget', { key => $_ }))[0], 409, "$_ can't be forgotten") for 'lyn:revoked:abc', 'app-nonce';
         is(studio($app, 'cache/forget', { key => "ключ '1'" })->{ok}, $T, 'another can');
         is(Lyn::Cache->get("ключ '1'"), undef, 'gone');
+        { no utf8; Lyn::Cache->put('café (bytes)', 1) }
+        is(scalar(grep { $_->{key} eq 'café (bytes)' } @{ studio($app, 'cache')->{entries} }), 1, 'a key of a file without `use utf8`');
+        studio($app, 'cache/forget', { key => 'café (bytes)' });
+        Lyn::Cache->put("caf\xe9 (one byte)", 1);
+        is(scalar(grep { $_->{key} eq 'café (one byte)' } @{ studio($app, 'cache')->{entries} }), 1, 'a key that is characters, but none beyond one byte');
+        studio($app, 'cache/forget', { key => 'café (one byte)' });
+        is(scalar(grep { $_->{key} =~ /byte/ } @{ Lyn::Cache->entries }), 0, 'can be forgotten too');
         is(scalar @{ Lyn::Cache->entries(2) }, 2, 'a number of them');
         is(studio($app, 'cache/flush', {})->{ok}, $T, 'emptied');
         is_deeply(studio($app, 'cache')->{entries}, [], 'nothing left');

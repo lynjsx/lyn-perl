@@ -673,18 +673,31 @@ sub _cache ($self, $req) {
     return _json({
         store   => ref(Lyn::Cache->store) =~ s/.*:://r,
         listed  => _bool(Lyn::Cache->store->can('entries')),
-        entries => [ map { { key => _chars($_->{key}), bytes => 0 + $_->{bytes}, expiresAt => _time($_->{expires_at}) } } @{ $entries // [] } ],
+        entries => [ map { { key => _cache_key($_->{key}), bytes => 0 + $_->{bytes}, expiresAt => _time($_->{expires_at}) } } @{ $entries // [] } ],
         now     => time(),
         error   => $error,
     });
 }
 
+# A key as text: one from a file without `use utf8` is UTF-8 bytes
+sub _cache_key ($key) {
+    my $text = "$key";
+    return utf8::downgrade($text, 1) && utf8::decode($text) ? $text : $key;
+}
+
 sub _cache_forget ($self, $req) {
     my $key = Lyn::Dev::Body->of($req)->text('key');
     return _error('Missing key', 422) unless length $key;
+    my @keys = $key;
+    if ($key =~ /[^\x00-\x7f]/) {    # (put as characters or as bytes: the list shows both alike)
+        utf8::encode(my $bytes = $key);
+        push @keys, $bytes;
+        push @keys, my $latin = $key if utf8::downgrade($key, 1);    # (Lyn::Cache::RedisStore sends these as they are)
+    }
     return _error('This entry isn\'t a cached value: it keeps a signed-out session, or a used token, from being accepted again', 409)
-        if Lyn::Cache->is_kept($key);
-    return _json({ ok => _bool(Lyn::Cache->forget($key)) });
+        if grep { Lyn::Cache->is_kept($_) } @keys;
+    Lyn::Cache->forget($_) for @keys;
+    return _json({ ok => JSON::PP::true });
 }
 
 sub _cache_flush ($self, $req) { return _json({ ok => _bool(Lyn::Cache->flush) }) }

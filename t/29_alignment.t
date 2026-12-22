@@ -715,6 +715,85 @@ subtest 'mail: STARTTLS, AUTH, text and HTML, attachments, queue => 1' => sub {
     Lyn::Queue->reset;
 };
 
+# What the SMTP driver says to a server here that answers EHLO with $caps and a command with $answers{its first word}
+# (else 250), without TLS: (the error or '', everything the server read)
+sub smtp_talk ($caps, $answers, $message, %opts) {
+    require IO::Socket::INET;
+    require Lyn::Mail;
+    my $log = File::Temp->new;
+    my $srv = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Proto => 'tcp', Listen => 1) or die "listen: $!";
+    my $pid = fork() // die "fork: $!";
+    if (!$pid) {
+        alarm 20;
+        my $c = $srv->accept or POSIX::_exit(1);
+        print $c "220 mock\r\n";
+        while (my $line = <$c>) {
+            print $log $line;
+            my ($word) = $line =~ /\A(\w+)/;
+            if ($line =~ /\AEHLO/) { print $c join('', map { "250-$_\r\n" } 'mock', @$caps) . "250 HELP\r\n" }
+            elsif ($line =~ /\ADATA/) {
+                print $c "354 go\r\n";
+                while (my $d = <$c>) { print $log $d; last if $d eq ".\r\n" }
+                print $c "250 queued\r\n";
+            }
+            else { print $c shift(@{ $answers->{ $word // '' } // [] }) // '250 ok', "\r\n" }
+        }
+        close $log;
+        POSIX::_exit(0);
+    }
+    my $port = $srv->sockport;
+    close $srv;
+    my $ok = eval { Lyn::Mail::SmtpDriver->new(host => '127.0.0.1', port => $port, %opts)->deliver($message); 1 };
+    my $error = $ok ? '' : $@;
+    waitpid($pid, 0);
+    return ($error, do { open my $fh, '<:raw', "$log" or die $!; local $/; <$fh> // '' });
+}
+
+subtest 'mail: signing in, attachments and refusals, on a plain connection to this computer' => sub {
+    my $dir  = tempdir(CLEANUP => 1);
+    my @from = (from => 'a@example.com', to => [ 'b@example.com', 'c@example.com' ]);
+    my @user = (username => "Zo\x{eb}\x{416}", password => "p\x{e4}\x{416}");
+    my $b64  = sub ($text) { require MIME::Base64; utf8::encode($text); return MIME::Base64::encode_base64($text, '') };
+
+    my ($error, $got) = smtp_talk(['AUTH PLAIN LOGIN'], { AUTH => ['235 ok'] }, { @from, text => 'x' }, @user);
+    is($error, '', 'AUTH PLAIN');
+    like($got, qr/^AUTH PLAIN \Q${\ $b64->("\0$user[1]\0$user[3]")}\E\r$/m, 'name and password, as UTF-8');
+    like($got, qr/^RCPT TO:<b\@example\.com>\r\nRCPT TO:<c\@example\.com>\r$/m, 'every recipient');
+
+    ($error, $got) = smtp_talk(['AUTH LOGIN'], { AUTH => ['334 VXNlcm5hbWU6'], $b64->($user[1]) =~ /\A(\w+)/ => ['334 UGFzc3dvcmQ6'],
+        $b64->($user[3]) =~ /\A(\w+)/ => ['235 ok'] }, { @from, text => 'x' }, @user);
+    is($error, '', 'AUTH LOGIN, where the server has no PLAIN');
+    like($got, qr/^AUTH LOGIN\r\n\Q${\ $b64->($user[1])}\E\r\n\Q${\ $b64->($user[3])}\E\r\nMAIL FROM/m, 'one after the other');
+
+    for my $case ([ ['AUTH PLAIN'], { AUTH => ['535 no'] }, qr/SMTP error: 535 no/, 'a wrong password' ], [ [], {}, qr/offers no AUTH/, 'a server without AUTH' ],
+        [ ['AUTH CRAM-MD5'], {}, qr/no AUTH mechanism Lyn speaks .*CRAM-MD5/, 'only other ways to sign in' ]) {
+        ($error, $got) = smtp_talk($case->[0], $case->[1], { @from, text => 'x' }, @user);
+        like($error, $case->[2], $case->[3]);
+        unlike($got, qr/MAIL FROM/, '... sends nothing');
+    }
+    ($error) = smtp_talk([], { RCPT => [ '250 ok', '550 nobody here' ] }, { @from, text => 'x' });
+    like($error, qr/SMTP error: 550 nobody here/, 'a recipient the server refuses');
+
+    # Text and HTML, and files: bytes as they are, names and types that are safe in a header
+    open(my $fh, '>:raw', "$dir/pic.png") or die $!;
+    print $fh "\x89PNG\r\n\0\xff";
+    close $fh;
+    ($error, $got) = smtp_talk([], {}, { @from, subject => "Gr\x{fc}\x{416}", text => "Hi\n.\nbye", html => '<p>Hi</p>', headers => { 'Reply-To' => "h\@example.com\r\nBcc: x\@y.z", 'Bad Name' => 1, Bcc => 'x@y.z' },
+        attachments => [ { path => "$dir/pic.png", type => 'image/png' }, { filename => "a\"\r\nX: 1.txt", content => "\x{416}", type => "text/x\r\nX: 1" }, 'junk', {} ] });
+    is($error, '', 'text, HTML and attachments');
+    like($got, qr{Content-Type: image/png; name="pic\.png"\r\n.*?\r\n\r\n\Q${\ MIME::Base64::encode_base64("\x89PNG\r\n\0\xff", '')}\E\r\n}s, 'a file, by its own name');
+    like($got, qr{Content-Type: application/octet-stream; name="a_X_ 1\.txt"\r\n.*?\r\n\r\n0JY=\r\n}s, 'a name and a type that would add headers');
+    like($got, qr{name="attachment"}, 'one without a name');
+    like($got, qr{Content-Type: multipart/mixed; .*Content-Type: multipart/alternative; .*Hi\r\n\.\.\r\nbye.*<p>Hi</p>}s, 'both texts; a line with a dot alone doesn\'t end the mail');
+    unlike($got, qr/^(?:Bcc|X|Bad Name):/m, 'no other headers');
+
+    ($error) = smtp_talk([], {}, { @from, text => 'x', attachments => [ { path => "$dir/none.pdf" } ] });
+    like($error, qr/\AMail attachment \Q$dir\E\/none\.pdf: No such file/, 'a file that isn\'t there');
+    like(eval { Lyn::Mail::SmtpDriver->new(encryption => 'ssl'); 1 } ? '' : $@, qr/encryption must be starttls, tls or none/, 'an encryption there isn\'t');
+    ($error, $got) = smtp_talk([], {}, { @from, text => 'x' }, encryption => 'starttls') if eval { require IO::Socket::SSL; 1 };
+    like($error, qr/does not offer STARTTLS/, 'a server without STARTTLS gets no mail in clear') if $INC{'IO/Socket/SSL.pm'};
+};
+
 subtest 'mail: TLS is optional, loaded only when asked for' => sub {
     my $run = sub ($code) {
         open(my $fh, '-|', $^X, (map { "-I$_" } "$FindBin::Bin/../lib"), '-MLyn::Mail', '-e', $code) or die $!;

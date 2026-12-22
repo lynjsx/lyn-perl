@@ -59,6 +59,7 @@ sub within_limit ($class, $key, $max, $per) {
     my $s = $class->store;
     return undef if $s->isa('Lyn::Cache::MemoryStore') || !$s->can('increment');
     my $window = $per > 1 ? int($per) : 1;
+    utf8::encode($key) if $key =~ /[^\x00-\xff]/;
     my $n = eval { $s->increment('lyn:limit:' . sha1_hex($key) . ':' . int(time() / $window), 1, ttl => 2 * $window) };
     return defined($n) ? ($n <= $max ? 1 : 0) : undef;
 }
@@ -151,7 +152,9 @@ sub new ($class, $dir) {
 }
 
 sub _path ($self, $key) {
-    return File::Spec->catfile($self->{dir}, sha1_hex("$key") . '.cache');
+    my $k = "$key";
+    utf8::encode($k) if $k =~ /[^\x00-\xff]/;    # (sha1_hex takes bytes)
+    return File::Spec->catfile($self->{dir}, sha1_hex($k) . '.cache');
 }
 
 sub get ($self, $key) {
@@ -412,7 +415,10 @@ sub pipeline ($self, @commands) {
         PeerPort => $self->{port},
         Proto    => 'tcp',
         Timeout  => $self->{timeout},
-    ) or die "Redis connect failed ($self->{host}:$self->{port}): $!";
+    );
+    # (with a Timeout, macOS gives a socket for a refused connection too)
+    die "Redis connect failed ($self->{host}:$self->{port}): " . ($! || 'no answer') . "\n" unless $sock && $sock->connected;
+    local $SIG{PIPE} = 'IGNORE';    # (a server that goes away is an error here, not the end of the app)
     binmode($sock, ':raw');
     # Connect timeout alone is not enough: a stalled server would block reads forever
     my $tv = pack('l!l!', int($self->{timeout}) || 2, 0);

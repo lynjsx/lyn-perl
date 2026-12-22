@@ -403,6 +403,7 @@ sub stats ($self) {
 
 # The failed jobs, the last one first
 sub failed_jobs ($self) {
+    $self->_sync;
     return [ sort { ($b->{failed_at} // 0) <=> ($a->{failed_at} // 0) || $a->{id} cmp $b->{id} }
         grep { $_->{status} eq 'failed' } values %{ $self->{jobs} } ];
 }
@@ -449,13 +450,14 @@ sub _persist ($self, $rec) {
 
 sub _load_persisted ($self) {
     opendir my $dh, $self->{storage_dir} or return;
-    for my $f (sort grep { /\Ajob_[A-Za-z0-9]+\.json\z/ } readdir($dh)) {
-        next if exists $self->{jobs}{ substr($f, 0, -5) };
-        my $rec = $self->_read_job($f) or next;
+    my @new = map { $self->_read_job($_) // () } grep { /\Ajob_[A-Za-z0-9]+\.json\z/ && !exists $self->{jobs}{ substr($_, 0, -5) } } readdir($dh);
+    closedir $dh;
+    # (in the order they were dispatched: their ids are random)
+    my $at = sub ($rec) { $rec->{created_at} // 0 };
+    for my $rec (sort { $at->($a) <=> $at->($b) || $a->{id} cmp $b->{id} } @new) {
         $self->{jobs}{ $rec->{id} } = $rec;
         push @{ $self->{order} }, $rec->{id};
     }
-    closedir $dh;
 }
 
 # The job in a file, or undef. Its id must be the file's name: it becomes a file name again when it is saved.

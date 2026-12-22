@@ -44,7 +44,7 @@ my %UNSUPPORTED_FUNCS = map { $_ => 1 } qw(
 my %BROWSER_GLOBALS = map { $_ => 1 } qw(alert confirm prompt);
 
 # Assignable target: `$name` plus any `->{...}`, `->[...]`, `->prop` chain
-my $ASSIGN_LHS_RE = qr/\$[A-Za-z_][A-Za-z0-9_]*(?:->(?:(\{(?:[^{}]++|(?-1))*\})|\[[^\[\]]*\]|[A-Za-z_][A-Za-z0-9_]*))*/;
+my $ASSIGN_LHS_RE = qr/\$[A-Za-z_][A-Za-z0-9_]*(?:(?:->)?(?:(\{(?:[^{}]++|(?-1))*\})|(\[(?:[^\[\]]++|(?-1))*\]))|->[A-Za-z_][A-Za-z0-9_]*)*/;
 
 sub new ($class, %opts) {
     return bless {
@@ -219,7 +219,7 @@ sub emit_value ($self, $v, $name = undef) {
         local @$self{qw(ctx locals arrays hashes scope)} = ($v->{ctx}, {}, {}, {}, {});
         local $self->{line} = $v->{line} // $self->{line};
         my $kind = $v->{kind} // 'scalar';
-        my $js = $self->_note_line(sub { $kind eq 'scalar' ? $self->emit_expr($v->{code}) : $self->_emit_list($v->{code}) });
+        my $js = $self->_note_line(sub { $kind eq 'scalar' ? $self->_operand($v->{code}) : $self->_emit_list($v->{code}) });
         return "($js)" if $kind eq 'scalar' || $kind eq 'list';
         return "($js" . "[$v->{index}] ?? null)" if $kind eq 'pick';
         return "$js.slice($v->{index})" if $kind eq 'slice';
@@ -334,10 +334,10 @@ sub emit_block_body ($self, $raw, %opts) {
                 $catch = $self->emit_block_body($1);
             } elsif (length $after) {
                 $self->_fail("eval { ... } $after: write eval { ... }; if (\$@) { ... }, or eval { ... } or do { ... };");
-            } elsif ($i + 1 < $n && $stmts->[$i + 1] =~ /\A\s*(?:if|unless)\s*\(\s*(?:my\s+\$\w+\s*=\s*)?\$\@\s*\)/) {
+            } elsif ($i + 1 < $n && _only_on_error($stmts->[$i + 1]) && !grep { /\$\@/ } @$stmts[ $i + 2 .. $n - 1 ]) {
                 my $if = $stmts->[$i + 1] =~ s/^\s+|\s+$//gr;
                 my $err_var;
-                if ($if =~ s/\A((?:if|unless)\s*\(\s*)my\s+\$(\w+)\s*=\s*/$1/) {
+                if ($if =~ s/\A(if\s*\(\s*)my\s+\$(\w+)\s*=\s*/$1/) {
                     $err_var = $2;
                     $self->{locals}{$err_var} = 1;
                 }
@@ -349,6 +349,11 @@ sub emit_block_body ($self, $raw, %opts) {
                 my $var = '__eval_err' . ++$self->{eval_seq};
                 $self->{eval_err} = $var;
                 push @out, "let $var = null; try { $try_body } catch (__err) { $var = __err; }";
+                # (`if (my $err = $@) { ... } else { ... }`: the variable, then the condition on it)
+                if ($stmts->[$i + 1] =~ /\A\s*((?:if|unless)\s*\(\s*)my\s+(\$\w+)\s*=\s*\$\@(\s*\).*)\z/s) {
+                    splice @$stmts, $i + 1, 1, "my $2 = \$\@", "$1$2$3";
+                    $n++;
+                }
                 next;
             }
             push @out, "try { $try_body } catch (__err) { $catch }";
@@ -358,6 +363,13 @@ sub emit_block_body ($self, $raw, %opts) {
         push @out, $self->emit_stmt($st, as_return => ($return_last && $is_last));
     }
     return join(' ', @out);
+}
+
+# Whether a statement is `if ($@) { ... }` (or `if (my $err = $@)`) with nothing for when there was no error
+sub _only_on_error ($st) {
+    return 0 unless $st =~ /\A\s*if\s*\(\s*(?:my\s+\$\w+\s*=\s*)?\$\@\s*\)\s*\{/;
+    my $end = Lyn::Compiler::Analyzer::_find_matching_brace($st, $+[0] - 1);
+    return $end > 0 && substr($st, $end + 1) !~ /\S/ ? 1 : 0;
 }
 
 # The first statement modifier (`STMT if COND`, `unless`, `for`, `foreach`, `while`, `until`) outside strings,
@@ -383,6 +395,35 @@ sub _split_modifier ($st) {
         }
     }
     return ();
+}
+
+# Whether the right side of an `or` or `and` does something that isn't an expression in JS
+sub _is_statement ($code) {
+    my ($left, undef, $right) = _split_low_op($code);
+    return _is_statement($left) || _is_statement($right) if defined $right;
+    return $code =~ /\A\s*(?:return|next|last|push|unshift)\b/
+        || $code =~ /\A\s*$ASSIGN_LHS_RE\s*(?:(?:[-+*\/.%x]|\*\*|\/\/|\|\||&&)?=(?![=~>])|=~\s*s\W|\+\+|--)/ ? 1 : 0;
+}
+
+# `LEFT or RIGHT`, `LEFT and RIGHT` outside brackets and strings: the first `or`, else the first `and` (which binds
+# tighter); an empty list without one
+sub _split_low_op ($st) {
+    my ($depth, $len, $and) = (0, length $st, undef);
+    for (my $i = 0; $i < $len; $i++) {
+        my $c = substr($st, $i, 1);
+        if ($c eq "'" || $c eq '"') {
+            (undef, my $ni) = _read_str($st, $i, $c);
+            $i = $ni - 1;
+            next;
+        }
+        if ($c =~ /[\(\[\{]/) { $depth++; next; }
+        if ($c =~ /[\)\]\}]/) { $depth-- if $depth > 0; next; }
+        next if $depth || $c !~ /\s/ || substr($st, $i + 1) !~ /\A(or|and)\s/;
+        my @found = (substr($st, 0, $i + 1), $1, substr($st, $i + 1 + length $1));
+        return @found if $1 eq 'or';
+        $and //= \@found;
+    }
+    return $and ? @$and : ();
 }
 
 sub emit_stmt ($self, $st, %opts) {
@@ -426,6 +467,22 @@ sub emit_stmt ($self, $st, %opts) {
         return "for (const \$_ of __pe.pl.list($list_js)) { $body }";
     }
 
+    # `COND or return ...;`, `COND and $x = 1;`: the right side runs only when it should. `my $x = f() or return;`
+    # assigns first: `=` binds tighter than `or`.
+    if (my ($left, $word, $right) = $st =~ /\Areturn\b/ ? () : _split_low_op($st)) {
+        if ($left =~ /\A\s*(?:my\s+)?(\$[A-Za-z_]\w*)\s*=(?![=~])/) {
+            my $name = $1;
+            my $set  = $self->emit_stmt($left);
+            my $c_js = $self->emit_cond($name);
+            return "$set if (" . ($word eq 'or' ? "!($c_js)" : $c_js) . ') { ' . $self->emit_stmt($right) . ' }';
+        }
+        if (_is_statement($right)) {
+            my $c_js = $self->emit_cond($left);
+            $c_js = "!($c_js)" if $word eq 'or';
+            return "if ($c_js) { " . $self->emit_stmt($right, as_return => $as_return) . ' }';
+        }
+    }
+
     # `next` / `last` in a loop
     if ($st =~ /\A(next|last)\z/) {
         $self->_fail("$1 outside a loop (in map, grep and sort blocks too)") unless $self->{loop_depth};
@@ -440,7 +497,7 @@ sub emit_stmt ($self, $st, %opts) {
         return 'return;' unless defined $1;
         my $v = $1;
         $self->_fail('return with a list: return an array reference ([ ... ]) or a hash reference ({ ... })')
-            if _has_top_comma($v);
+            if _is_list($v);
         return 'return ' . $self->emit_expr($v) . ';';
     }
 
@@ -491,7 +548,7 @@ sub emit_stmt ($self, $st, %opts) {
             $self->_fail("list assignment to $_: only scalars (\$name) can be assigned from a list here")
                 unless /\A(?:undef|\$[A-Za-z_]\w*(?:->(?:\{[^{}]*\}|\[[^\[\]]*\]))*)\z/;
         }
-        my $list = $self->_emit_list($val);
+        my $list = $self->_match_list($val, scalar @targets) // $self->_emit_list($val);
         $self->{used_pl}{list} = 1;
         if ($is_my) {
             $self->{locals}{ substr($_, 1) } = 1 for grep { $_ ne 'undef' } @targets;
@@ -507,8 +564,8 @@ sub emit_stmt ($self, $st, %opts) {
     if ($st =~ /\Amy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*=(?![=~])\s*(.+)\z/s) {
         my ($vn, $val) = ($1, $2);
         $self->_fail("my \$$vn = LIST: a list can't be assigned to a scalar (use [ ... ] for an array reference)")
-            if _has_top_comma($val);
-        my $js_v = $self->emit_expr($val);
+            if _is_list($val);
+        my $js_v = $self->_operand($val);
         $self->{locals}{$vn} = 1;
         my $let = $self->_let("\$$vn");
         return $as_return ? "$let\$$vn = $js_v; return \$$vn;" : "$let\$$vn = $js_v;";
@@ -562,12 +619,12 @@ sub emit_stmt ($self, $st, %opts) {
     if ($st =~ /\A(?<lhs>$ASSIGN_LHS_RE)\s*(?<op>=|\.=|\+=|-=|\*\*=|\*=|\/=|%=|x=|\/\/=|\|\|=|&&=)(?![=~>])\s*(?<rhs>.+)\z/s) {
         my ($lhs, $op, $rhs) = @+{qw(lhs op rhs)};
         $self->_fail("$lhs $op LIST: a list can't be assigned to a scalar (use [ ... ] for an array reference)")
-            if _has_top_comma($rhs);
+            if _is_list($rhs);
         my ($expr, $once);
-        if ($op eq '=' || $op eq '//=') {
+        if ($op eq '=') {
             my $lhs_js = $self->_transpile_tokens("$lhs $op");
             $lhs_js =~ s/\s+\z//;
-            $expr = $lhs_js . ' ' . $self->emit_expr($rhs);
+            $expr = $lhs_js . ' ' . $self->_operand($rhs);
         } else {
             # `$x .= $y` is `$x = $x . ($y)`: the operator with Perl's coercions (JS's += would add "1" and 2 as "12")
             ($once, $lhs) = $self->_subscripts_once($lhs);
@@ -586,7 +643,7 @@ sub emit_stmt ($self, $st, %opts) {
         $self->_fail("this statement is not supported: $st");
     }
 
-    my $expr = $self->emit_expr($st);
+    my $expr = $as_return && $self->{return_list} ? $self->_emit_list($st) : $self->emit_expr($st);
     return $as_return ? "return $expr;" : "$expr;";
 }
 
@@ -610,7 +667,13 @@ sub _hoist_awaits ($self, $expr_ref, $rhs_perl) {
     return $pre;
 }
 
-# Whether a Perl expression is a list (a comma outside brackets and strings)
+# Whether a Perl expression is a list (a comma outside brackets and strings, also `(1, 2)`)
+sub _is_list ($code) {
+    $code = $1 while $code =~ /\A\s*\((.*)\)\s*\z/s && _balanced_parens($1);
+    return _has_top_comma($code);
+}
+
+# ... with the comma outside any parentheses
 sub _has_top_comma ($code) {
     my @parts = Lyn::Compiler::Analyzer::_split_args($code);
     return @parts > 1 ? 1 : 0;
@@ -630,10 +693,19 @@ sub _hash_name ($self, $name) {
     return "h\$$name";
 }
 
+# `@$list[0, 1]`, `@{$h}{qw(a b)}`, `(LIST)[0]`: several elements at once
+sub _no_slice ($self, $after) {
+    $self->_fail('a slice (several elements of a list or a hash at once): write map { $list->[$_] } 0, 1, or slice($list, $from, $count)') if $after =~ /\A\s*[\[\{]/;
+    return;
+}
+
 # A Perl list (in list context) as a JS array: `@{$a}`, `@$a`, `@name`, `(1, @x, 3)`, `1 .. $n`, `map {...} ...`,
 # `sort keys %$h`, `split(...)`; a single scalar is a one-item list
 sub _emit_list ($self, $code) {
     $code =~ s/^\s+|\s+$//g;
+    # `COND ? (1, 2) : ()`: one of two lists
+    my ($cond, $yes, $no) = _split_ternary($code);
+    return '(' . $self->emit_cond($cond) . ' ? ' . $self->_emit_list($yes) . ' : ' . $self->_emit_list($no) . ')' if defined $cond && !_has_top_comma($code);
     while ($code =~ /\A\((.*)\)\z/s && _balanced_parens($1)) {
         $code = $1 =~ s/^\s+|\s+$//gr;
     }
@@ -665,7 +737,9 @@ sub _list_item ($self, $it, $alone) {
         $spread = '__pe.pl.pairs(' . $self->emit_expr($1 // $2) . ')';
     } elsif (defined _split_range($it)) {
         $spread = $self->emit_expr($it);
-    } elsif ($it =~ /\A(?:map|grep|sort)\s*\{|\A(?:sort|reverse|keys|values|split|qw)\b|\A\(/ && !_scan_ops_any($it)) {
+    } elsif ($it =~ /\A\(/ && !_scan_ops_any($it)) {
+        $spread = $self->_emit_list($it);
+    } elsif ($it =~ /\A(?:map|grep|sort)\s*\{|\A(?:sort|reverse|keys|values|split|qw)\b/ && !_scan_ops_any($it)) {
         $spread = $self->emit_expr($it);
     }
     if (defined $spread) {
@@ -687,7 +761,7 @@ sub _split_fat_comma ($item) {
         }
         if ($c =~ /[\(\[\{]/) { $depth++; next; }
         if ($c =~ /[\)\]\}]/) { $depth-- if $depth > 0; next; }
-        if (!$depth && substr($item, $i, 2) eq '=>') {
+        if (!$depth && substr($item, $i, 2) eq '=>' && ($i == 0 || substr($item, $i - 1, 1) ne '<')) {    # (not `<=>`)
             push @out, substr($item, $start, $i - $start);
             $start = $i + 2;
             $i++;
@@ -804,8 +878,8 @@ sub _split_semicolons ($code) {
 # something or change a variable go in a constant first. Returns the constants' JS ("" when none) and the element.
 sub _subscripts_once ($self, $lhs) {
     my ($once, $n) = ('', 0);
-    $lhs =~ s{->(?<sub>(?<b>\{(?:[^{}]++|(?&b))*\})|\[[^\[\]]*\])}{
-        my $sub = $+{sub};
+    $lhs =~ s{(?<arrow>->)?(?<sub>(?<b>\{(?:[^{}]++|(?&b))*\})|(?<l>\[(?:[^\[\]]++|(?&l))*\]))}{
+        my ($sub, $arrow) = ($+{sub}, $+{arrow} // '');
         my $inner = substr($sub, 1, -1);
         if ($inner =~ /\(|\+\+|--/) {
             my $name = '__lyn_k' . $n++;
@@ -813,7 +887,7 @@ sub _subscripts_once ($self, $lhs) {
             $self->{locals}{$name} = 1;
             $sub = substr($sub, 0, 1) . "\$$name" . substr($sub, -1);
         }
-        "->$sub";
+        "$arrow$sub";
     }gex;
     return ($once, $lhs);
 }
@@ -828,6 +902,7 @@ sub emit_expr ($self, $raw) {
         my $f = $2 \/\/ $3;
         $f eq 'message' ? '$@' : "\$__lyn_err_$f" . (defined($4) || defined($5) ? '->' : '')/ge if index($code, '$@') >= 0;
 
+    $code =~ s/\A\+\s*(?=[\{\(\[])//;    # (`+{ ... }`: a hash, not a block)
     # Unwrap outer parens if balanced
     while ($code =~ /\A\((.*)\)\z/s && _balanced_parens($1)) {
         $code = $1;
@@ -909,11 +984,8 @@ sub _emit_list_op ($self, $op, $block_body, $list_expr) {
     } elsif ($arr_expr =~ /\A\@(\$[A-Za-z_][A-Za-z0-9_]*)\z/) {
         $arr_expr = $1;
     } elsif ($arr_expr =~ /\A\((.*)\)\z/s && _balanced_parens($1)) {
-        # Perl list literal `('todo', 'doing', 'done')` -> JS array `["todo", "doing", "done"]`
-        my @elems = map { $self->emit_expr($_) } Lyn::Compiler::Analyzer::_split_args($1);
-        $arr_expr = undef;
-        my $arr_js = '[' . join(', ', @elems) . ']';
-        return $self->_finish_list_op($op, $block_body, $arr_js);
+        # Perl list literal `('todo', 'doing', @more)` -> JS array `["todo", "doing", ...]`
+        return $self->_finish_list_op($op, $block_body, $self->_emit_list($1));
     }
     my $arr_js = $self->emit_expr($arr_expr);
     return $self->_finish_list_op($op, $block_body, $arr_js);
@@ -937,19 +1009,34 @@ sub _finish_list_op ($self, $op, $block_body, $arr_js) {
     if (@$stmts == 1 && $stmts->[0] !~ /\A(?:my|if|unless|return|eval|for|foreach|while|until)\b/) {
         my $expr = $stmts->[0];
         $expr =~ s/;\s*\z//;
-        if ($op eq 'map' && _has_top_comma($expr =~ s/=>/,/gr)) {
-            # `map { $_ => 1 } ...`, `map { ($_, $_ * 2) } ...`: each item gives a list, flattened into the result
+        if ($op eq 'map' && _gives_list($expr)) {
+            # `map { $_ => 1 } ...`, `map { ($_, $_ * 2) } ...`, `map { @$_ } ...`, `map { COND ? ($_) : () } ...`: each
+            # item gives a list, flattened into the result
             $fn = 'mapl';
-            $fn_js = "$params => (" . $self->_emit_list($expr =~ s/=>/,/gr) . ')';
+            $fn_js = "$params => (" . $self->_emit_list($expr) . ')';
         } else {
             $fn_js = "$params => (" . $self->emit_expr($expr) . ')';
         }
     } else {
+        # (`map { my $x = $_; map { ... } @$x } ...`: what its last statement gives, when that is a list)
+        local $self->{return_list} = $op eq 'map' && _gives_list($stmts->[-1]) ? 1 : 0;
+        $fn = 'mapl' if $self->{return_list};
         $fn_js = "$params => { " . $self->emit_block_body($block_body, return_last => 1) . ' }';
     }
     $self->{locals} = \%saved;
     $self->{used_pl}{$fn} = 1;
     return "__pe.pl.$fn($arr_js, $fn_js)";
+}
+
+# Whether an expression gives a list where one is wanted (several values, or none), not one value
+sub _gives_list ($code) {
+    $code =~ s/\A\s+|\s*;?\s*\z//g;
+    my ($cond, $yes, $no) = _split_ternary($code);
+    return _gives_list($yes) || _gives_list($no) if defined $cond && !_has_top_comma($code);
+    return 1 if _split_fat_comma($code) > 1 || _has_top_comma($code) || defined _split_range($code);
+    return 0 if _scan_ops_any($code);
+    return _gives_list($1) if $code =~ /\A\((.+)\)\z/s && _balanced_parens($1);
+    return $code =~ /\A(?:\(\s*\)\z|\@|%|(?:map|grep|sort|reverse|keys|values|split|qw)\b)/ ? 1 : 0;
 }
 
 sub _transpile_tokens ($self, $code) {
@@ -986,7 +1073,9 @@ sub _transpile_tokens ($self, $code) {
         # A regex where an operand goes (`split(/,/, $s)`, `qr/../`); s/// and tr/// only as `$x =~ s/a/b/;`
         if ($rest =~ /\A(?:m|qr)\s*[^\w\s=,;\)]/ || ($rest =~ /\A\// && $out !~ /[\w\)\]\$"']\s*\z/)) {
             if (my $q = _read_quotelike($code, $i)) {
-                $out .= $self->_regex_js($q->{pattern}, $q->{flags});
+                # (`grep { /^a/ } ...`: alone, it is matched with $_. qr/../ and split's first argument are the regex.)
+                $out .= $rest =~ /\Aqr/ || $self->{as_regex} ? $self->_regex_js($q->{pattern}, $q->{flags})
+                    : $self->_emit_binding('$_', '=~', substr($code, $i, $q->{end} - $i));
                 $i = $q->{end};
                 next;
             }
@@ -1023,6 +1112,7 @@ sub _transpile_tokens ($self, $code) {
         }
         # `@name` / `%name` (declared with my in this browser code)
         if ($rest =~ /\A\@([A-Za-z_]\w*)(?![\w:])/) {
+            $self->_no_slice(substr($code, $i + length $&));
             $out .= $self->_array_name($1);
             $i += length($&);
             next;
@@ -1069,8 +1159,11 @@ sub _transpile_tokens ($self, $code) {
             if (defined $paren) {
                 if (substr($rest, $mlen) =~ /\A(\s*)\)/) { $end += length($1) + 1; } else { $ok = 0; }
             }
-            if ($ok && $target =~ /\A(.+)->(\{(?:[^{}]++|(?-1))*\}|\[[^\[\]]*\])\z/s) {
+            if ($ok && $target =~ /\A(.+?)(?:->)?(\{(?:[^{}]++|(?-1))*\}|\[[^\[\]]*\])\z/s) {
                 my ($container, $sub) = ($1, $2);
+                # (`$h{k}` is an element of %h, `$list[0]` of @list)
+                $container = (substr($sub, 0, 1) eq '{' ? '%' : '@') . substr($container, 1)
+                    if $container =~ /\A\$\w+\z/ && substr($target, length $container, 2) ne '->';
                 my $inner = substr($sub, 1, -1);
                 $inner =~ s/^\s+|\s+$//g;
                 my $k_js = substr($sub, 0, 1) eq '{' && $inner =~ /\A[A-Za-z_][A-Za-z0-9_-]*\z/ ? _j($inner) : $self->emit_expr($inner);
@@ -1086,6 +1179,7 @@ sub _transpile_tokens ($self, $code) {
             my $bend = Lyn::Compiler::Analyzer::_find_matching_brace($code, $i + 1);
             if ($bend > $i + 1) {
                 my $inner = substr($code, $i + 2, $bend - $i - 2);
+                $self->_no_slice(substr($code, $bend + 1));
                 $out .= $self->emit_expr($inner);
                 $i = $bend + 1;
                 next;
@@ -1093,6 +1187,7 @@ sub _transpile_tokens ($self, $code) {
         }
         if ($rest =~ /\A[\@%](\$[A-Za-z_][A-Za-z0-9_]*)/) {
             my ($var, $mlen) = ($1, length($&));
+            $self->_no_slice(substr($code, $i + $mlen));
             $out .= $self->emit_expr($var);
             $i += $mlen;
             next;
@@ -1347,6 +1442,8 @@ sub _transpile_tokens ($self, $code) {
                         ? '...(' . $self->emit_expr($1 // $2) . ' ?? [])'
                         : !$is_op->($_) && /\A\s*(?:(?:map|grep|sort)\s*\{|(?:sort|reverse|keys|values)\b)/
                         ? '...(' . $self->emit_expr($_) . ')'
+                        : _gives_list($_)    # (`@name`, `%$h`, `1 .. 4`, `qw(a b)`, `split(...)`, `COND ? (1) : ()`)
+                        ? '...' . $self->_emit_list($_)
                         : $self->emit_expr($_)
                 } @raw_elems;
                 $out .= '[' . join(', ', @elems) . ']';
@@ -1358,6 +1455,7 @@ sub _transpile_tokens ($self, $code) {
         # Parenthesized sub-expression `( ... )`
         if (substr($code, $i, 1) eq '(') {
             my ($inner, $end_p) = _read_parens($code, $i);
+            $self->_no_slice(substr($code, $end_p));
             $out .= '(' . $self->emit_expr($inner) . ')';
             $i = $end_p;
             next;
@@ -1376,11 +1474,14 @@ sub _transpile_tokens ($self, $code) {
         }
 
         # Special case `exists($h->{k})`
-        if ($rest =~ /\Aexists\s*\(/) {
-            my ($args_str, $end_p) = _read_parens($code, $i + length($&) - 1);
+        if ($rest =~ /\Aexists\s*(?:\(|(?=\$))/) {
+            my ($args_str, $end_p) = substr($&, -1) eq '(' ? _read_parens($code, $i + length($&) - 1)
+                : $rest =~ /\Aexists\s*($ASSIGN_LHS_RE)/ ? ($1, $i + length $&) : ('', 0);
             $args_str =~ s/^\s+|\s+$//g;
-            if ($args_str =~ /\A(.+?)->\{([^{}]+)\}\z/s) {
+            if ($args_str =~ /\A(.+?)(?:->)?\{([^{}]+)\}\z/s) {
                 my ($obj_raw, $k_raw) = ($1, $2);
+                # (`$h{k}` is an element of %h)
+                $obj_raw = "%$1" if $args_str =~ /\A\$([A-Za-z_]\w*)\{[^{}]+\}\z/;
                 $k_raw =~ s/^\s+|\s+$//g;
                 my $k_js = ($k_raw =~ /\A[A-Za-z_][A-Za-z0-9_-]*\z/) ? _j($k_raw) : $self->emit_expr($k_raw);
                 $self->{used_pl}{exists} = 1;
@@ -1388,6 +1489,7 @@ sub _transpile_tokens ($self, $code) {
                 $i = $end_p;
                 next;
             }
+            $self->_fail("exists $args_str is not supported: exists(\$h->{key}) tells whether a hash has a key");
         }
 
         # `Lyn::Permissions->allowed(...)` / `Lyn::Permissions::allowed(...)` / `Permissions->allowed(...)`
@@ -1419,7 +1521,10 @@ sub _transpile_tokens ($self, $code) {
                 && !$BROWSER_GLOBALS{$fn} && $fn =~ /\A[a-z][A-Za-z0-9_]*\z/ && !_perl_builtin($fn);
             # (a sub's arguments, join's, sprintf's...: a list, where an array or a hash gives its items)
             my $flat = $self->{server_fns}{$fn} || $self->{browser_fns}{$fn} || $extern || $fn =~ /\A(?:join|sprintf|die|min|max)\z/;
+            my $first = 1;
             @a_js = map {
+                local $self->{as_regex} = $fn eq 'split' && $first;
+                $first = 0;
                 $flat && /\A\s*[\@%]/ ? $self->_list_item($_, 0) : $self->emit_expr($_)
             } Lyn::Compiler::Analyzer::_split_args($args_str);
 
@@ -1633,7 +1738,7 @@ sub _var_ref ($self, $vn) {
     }
     return "s.$vn" if $self->{state_vars}{$vn};
     if (exists $self->{derived_vars}{$vn}) {
-        return '(' . $self->emit_expr($self->{derived_vars}{$vn}) . ')';
+        return '(' . $self->_operand($self->{derived_vars}{$vn}) . ')';
     }
     return "p.$vn" if $self->{prop_vars}{$vn} || $self->{plain_locals}{$vn};
     if (exists $self->{call_runners}{$vn}) {
@@ -2039,6 +2144,20 @@ sub _emit_binding ($self, $left, $op, $right) {
         return '__pe.pl.subst(' . $str . ', ' . $self->_regex_js($q->{pattern}, $q->{flags}) . ', ' . $self->_subst_repl($q) . ')[0]';
     }
     $self->_fail('tr/// and y/// are not supported in browser code');
+}
+
+# `$s =~ /(a)(b)/` where a list goes: its groups ($n of them are wanted), 1 when it has none, nothing without a match.
+# undef for anything else.
+sub _match_list ($self, $code, $n) {
+    my ($left, $op, $right) = _split_binding($code);
+    return undef unless defined $op && $op eq '=~' && !_scan_ops_any($left);
+    my $q = _read_quotelike($right =~ s/\A\s+|\s+\z//gr, 0);
+    return undef unless $q && $q->{kind} eq 'm' && ($right =~ s/\A\s+|\s+\z//gr) !~ /\Aqr/;
+    my $js = $self->emit_cond($code);
+    my @in = $q->{pattern} =~ /\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|(\((?!\?)|\(\?<[A-Za-z_])/gs;
+    my $groups = grep { defined } @in;    # (an escaped one and one in a class are none)
+    $self->{used_pl}{cap} = 1 if $groups;
+    return "($js ? [" . ($groups ? join(', ', map { "__pe.pl.cap($_)" } 1 .. ($groups < $n ? $groups : $n)) : 1) . '] : [])';
 }
 
 # s/// as (regex JS, replacement function JS, flags, end)

@@ -9,12 +9,12 @@ When interactive `.lynp` components call idiomatic Perl builtins inside reactive
 | Category | Supported Perl Functions & Idioms |
 | --- | --- |
 | **Strings** | `uc`, `lc`, `ucfirst`, `lcfirst`, `trim`, `chomp`, `length`, `substr`, `index`, `rindex`, `join`, `split`, `sprintf`, `.` concat, `.=` append, `"$var / $h->{k} / @{[ expr ]} / $#list / $1"` interpolation |
-| **Regexes** | `$s =~ /re/` and `!~` (1 or `""`, and `$1`, `$2`, `$&` after a match), `m{re}i`, `qr//`, `$s =~ s/re/repl/g` as a statement, `(my $t = $s) =~ s/.../.../`, `s///r`, `s///e`, flags `i m s x g`; `\A`, `\z`, `\Z` and `$` as in Perl |
-| **Statements** | `my $x`, `my @list`, `my %h`, `my ($a, $b) = ...`, `($a, $b) = ($b, $a)`, `for my $x (LIST) { }`, `foreach`, C-style `for (;;)`, `while`, `until`, `next`, `last`, statement modifiers (`... if`, `unless`, `for`, `while`, `until`), `return`, `die`, `$x++` (also on strings: `"az"++` is `"ba"`) |
-| **Lists & Arrays** | `1 .. $n` and `'a' .. 'e'`, `push`/`unshift`/`pop`/`shift`, `$#{$arr}`, `qw(...)`, `map { ($_ => 1) } ...`, `map { ... } @{$arr}`, `grep { ... } @{$arr}`, `[ grep { ... } @{$arr} ]`, `scalar(@{$arr})`, `reverse`, `sort`, `sort { $a <=> $b } @{$arr}`, `push @{$arr}, $val`, `$arr->[-1]`, `$arr->[$i]`, `min`, `max`, `sum`, `sort_by($rows, $key, $dir)`, `slice($arr, $offset, $len)` |
+| **Regexes** | `$s =~ /re/` and `!~` (1 or `""`, and `$1`, `$2`, `$&` after a match), `my ($a, $b) = $s =~ /(..)-(..)/`, a regex alone matches `$_` (`grep { /^a/ } @$l`), `m{re}i`, `qr//`, `$s =~ s/re/repl/g` as a statement, `(my $t = $s) =~ s/.../.../`, `s///r`, `s///e`, flags `i m s x g`; `\A`, `\z`, `\Z` and `$` as in Perl |
+| **Statements** | `my $x`, `my @list`, `my %h`, `my ($a, $b) = ...`, `($a, $b) = ($b, $a)`, `for my $x (LIST) { }`, `foreach`, C-style `for (;;)`, `while`, `until`, `next`, `last`, statement modifiers (`... if`, `unless`, `for`, `while`, `until`), `COND or return`, `$x and $y = 1`, `return`, `die`, `$x++` (also on strings: `"az"++` is `"ba"`) |
+| **Lists & Arrays** | `1 .. $n` and `'a' .. 'e'`, `push`/`unshift`/`pop`/`shift`, `$#{$arr}`, `qw(...)`, `map { ($_ => 1) } ...`, `map { @$_ } ...`, `map { COND ? ($_) : () } ...`, `map { ... } @{$arr}`, `grep { ... } @{$arr}`, `[ grep { ... } @{$arr} ]`, `scalar(@{$arr})` and `my $n = @{$arr}` (the count), `reverse`, `sort`, `sort { $a <=> $b } @{$arr}`, `push @{$arr}, $val`, `$arr->[-1]`, `$arr->[$i]`, `min`, `max`, `sum`, `sort_by($rows, $key, $dir)`, `slice($arr, $offset, $len)` |
 | **Copies** | `[ @{$arr}, $new ]` and `[ @{$arr} ]` (array copies), `{ %{$h}, key => $v }` and `{ %{$h} }` (hash copies); edit a copy so the original stays unchanged until you assign it |
 | **Hashes** | `$h->{key}`, `$h->{$dyn}`, `keys %$h`, `sort keys %$h`, `values %$h`, `exists($h->{key})`, `delete $h->{key}`, `{ k => $v }` literals, `"$k=$h->{$k}"` |
-| **Numbers & Checks** | `int`, `abs`, `defined`, `ref`, `+ - * / % ** x`, `== != < > <= >= <=>`, `eq`/`ne`/`lt`/`gt`/`le`/`ge`/`cmp`, `.`, `.=`/`+=`/`-=`/`*=`/`/=`/`x=`, `\|\|`/`&&`/`//`, `and`/`or`/`not`/`!`, `if`/`elsif`/`else`/`unless`, `eval { ... }; if ($@) { ... }` |
+| **Numbers & Checks** | `int`, `abs`, `defined`, `ref`, `+ - * / % ** x`, `== != < > <= >= <=>`, `eq`/`ne`/`lt`/`gt`/`le`/`ge`/`cmp`, `.`, `.=`/`+=`/`-=`/`*=`/`/=`/`x=`, `\|\|`/`&&`/`//`, `and`/`or`/`not`/`!`, `if`/`elsif`/`else`/`unless`, `eval { ... }; if ($@) { ... } else { ... }` |
 | **Truthiness** | Exact Perl truthiness (`undef`, `""`, `0`, `"0"`, `false` are falsy; all other values are truthy!) |
 | **Z-Index** | `z_index('modal', 0)`, `z_index_next('modal')`, `z_index_release('modal', $z)` |
 
@@ -31,7 +31,7 @@ ui/pages/report.lynp:21:1: error: in browser code, triple() is a server function
 ui/pages/report.lynp:30:1: error: in browser code, $acc can't be computed in the browser: it is changed after its my, on line 28, from state; ...
 ```
 
-Among them: `local`, `our`, `wantarray`, `each`, `splice`, `printf`, `open` and other I/O, `sleep`, `time`,
+Among them: `local`, `our`, `wantarray`, `each`, `splice`, slices (`@$l[0, 1]`, `@{$h}{qw(a b)}`), `my $ok = eval { ... }`, `printf`, `open` and other I/O, `sleep`, `time`,
 `localtime`, package functions (`Foo::bar()`), method calls on classes, bitwise operators, `<<`/`>>`, `tr///`,
 `m//g` in scalar context, a variable inside a regex, labels, `redo`, `goto`, and functions that are neither a sub of the
 app's `.lynp` files nor a builtin of the table above.

@@ -588,7 +588,7 @@ async function renderRoutes(sub) {
     return;
   }
 
-  const rows = d.pages.map(p => `<tr><td><span class="badge b-get">GET</span></td><td><a href="${esc(p.path)}" style="color:var(--link)">${esc(p.path)}</a></td><td><code>${esc(p.component)}</code></td><td>${attrs(p.attributes)}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No pages</td></tr>';
+  const rows = d.pages.map(p => `<tr><td><span class="badge b-get">GET</span></td><td>${/^\/(?![\/\\])/.test(p.path) ? `<a href="${esc(p.path)}" style="color:var(--link)">${esc(p.path)}</a>` : esc(p.path)}</td><td><code>${esc(p.component)}</code></td><td>${attrs(p.attributes)}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No pages</td></tr>';
   setMain(`<h1>Pages (${d.pages.length}) <button class="btn sec" onclick="renderRoutes('pages')">Refresh</button></h1>
     <div class="card"><table><thead><tr><th>Method</th><th>Path</th><th>Component</th><th>Attributes</th></tr></thead><tbody>${rows}</tbody></table></div>`);
 }

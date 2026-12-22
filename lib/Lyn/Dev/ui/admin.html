@@ -330,8 +330,9 @@ let activeTab = 'overview';
 let activeSub = null;
 let overviewQuery = '';
 let docsQuery = '';
-const groupDocsOpen = {};
-const itemState = {};
+// (without a prototype: a group may be called "constructor")
+const groupDocsOpen = Object.create(null);
+const itemState = Object.create(null);
 let rbacData = null;
 let rbacLoading = false;
 let rbacFlash = null;
@@ -1076,7 +1077,7 @@ function renderRbacView() {
     const filteredPerms = pq
       ? perms.filter(p => [p.key, p.label, p.category, p.description].join(' ').toLowerCase().includes(pq))
       : perms;
-    const byCat = {};
+    const byCat = Object.create(null);
     for (const p of filteredPerms) {
       const cat = p.category || 'General';
       if (!byCat[cat]) byCat[cat] = [];

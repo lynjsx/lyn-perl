@@ -126,15 +126,19 @@ The layout needs no change. To use the standard one:
    `cache`. Add the keys you want: `database`, `migrations`, `components`, `port`.
 3. Move the modules of `lib/` to `app/` when you like; both folders work.
 
-Some rules of the development tools became stricter in v0.13. They matter only if you use what they name:
+Some rules of the development tools became stricter in the version that brought this layout. They matter only if you use what they name:
 
 - **Guards say yes with `1`.** The sub you pass as `guard` to `$app->admin(...)` or `$app->studio(...)` lets a request in
   only by returning `1` (or a JSON `true`). A text, a user's hash or an empty list doesn't, so a guard that forgets to
   compare something lets nobody in. Write `sub ($req) { return $req->user && $req->user->{role} eq 'admin' ? 1 : 0 }`.
 - **Who is at this computer.** Studio, the Admin Console without a login and its quick sign-in are for requests that
-  come from this computer, are addressed to it (`localhost`, `127.0.0.1`) and passed through no proxy or tunnel: a
-  request with `Forwarded`, `X-Forwarded-*`, `Via`, `CF-Ray` or a similar header isn't. See
-  [Lyn Studio](studio-lsp-testing.md#who-gets-in).
+  come from this computer and are addressed to it (`localhost`, `127.0.0.1`). A header that names a visitor elsewhere
+  (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `Forwarded`, ...) says that they don't; a proxy on your own
+  computer that passes on only your own address is fine now. See [Lyn Studio](studio-lsp-testing.md#who-gets-in).
+- **An adapter of your own** that makes `Lyn::Http::Request->new(...)` for another web server must pass the address that
+  connected as `remote_addr`. Without one, nobody counts as the developer (it used to be `127.0.0.1`).
+- **Roles must exist.** `Lyn::Permissions->set_group_roles`, `set_user_roles`, `create_user_group` and
+  `update_user_group` die with `Role #7 not found.` for the id of a role that doesn't exist.
 - **The console's own names.** With a password from `.env` the Admin Console answers to `localhost`, to IP addresses and
   to the names in `LYN_ADMIN_HOSTS` (or `allowed_hosts`). In production one of them must name your site, as before; in
   development too, once you open the console at a name such as `myapp.test`.

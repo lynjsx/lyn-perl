@@ -19,8 +19,10 @@ our $MAX_FIELDS = 1000;
 
 sub new ($class, %opts) {
     my $headers = {};
-    for my $k (keys %{ $opts{headers} // {} }) {
-        $headers->{ lc($k) } = $opts{headers}{$k};
+    for my $k (sort keys %{ $opts{headers} // {} }) {
+        # (one sent twice, as a list or under two spellings, keeps every value)
+        my @values = grep { defined } ref($opts{headers}{$k}) eq 'ARRAY' ? @{ $opts{headers}{$k} } : $opts{headers}{$k};
+        $headers->{ lc($k) } = join(lc($k) eq 'cookie' ? '; ' : ', ', grep { defined } $headers->{ lc($k) }, @values) if @values;
     }
     return bless {
         method       => uc($opts{method} // 'GET'),
@@ -30,7 +32,8 @@ sub new ($class, %opts) {
         # [name, value] of headers a server keeps out of `headers`: names with _, the same as with - in an environment
         other_headers => $opts{other_headers} // [],
         raw_body     => $opts{body} // '',
-        remote_addr  => $opts{remote_addr} // '127.0.0.1',
+        # (who made no address known is nobody Lyn knows, least of all the developer)
+        remote_addr  => $opts{remote_addr} // '',
         peer_addr    => $opts{peer_addr},
         user         => $opts{user},
         route_params => $opts{route_params} // {},
@@ -120,9 +123,9 @@ sub headers ($self)      { $self->{headers} }
 sub other_headers ($self) { $self->{other_headers} }
 sub body_too_large ($self) { $self->{body_too_large} }
 
-# True when a header shows that a reverse proxy or tunnel relays the request for somebody else (see
+# True when a header says that a reverse proxy or tunnel relays the request for somebody elsewhere (see
 # Lyn::Http::LocalVisitor). Anyone can send such headers, so they may only ever take access away.
-sub is_proxied ($self) { defined(Lyn::Http::LocalVisitor->proxy_header($self)) ? 1 : 0 }
+sub is_proxied ($self) { defined(Lyn::Http::LocalVisitor->remote_header($self)) ? 1 : 0 }
 
 # `trusted_proxies` (addresses or CIDR ranges): when the peer is one of them, the client is the last
 # X-Forwarded-For address that is not a trusted proxy itself, and X-Forwarded-Proto gives the scheme. The entries
@@ -147,8 +150,7 @@ sub trust_proxies ($self, $ranges) {
 sub _ip_bits ($ip) {
     return undef unless defined $ip;
     $ip = $1 if $ip =~ /\A::ffff:(\d+\.\d+\.\d+\.\d+)\z/i;
-    my $raw = $ip =~ /:/ ? Socket::inet_pton(Socket::AF_INET6(), $ip)
-            : $ip =~ /\A\d{1,3}(?:\.\d{1,3}){3}\z/ ? Socket::inet_pton(Socket::AF_INET(), $ip) : undef;
+    my $raw = Lyn::Http::LocalVisitor->address($ip =~ s/:.*\K%[^%]*\z//sr);    # (fe80::1%en0: which network card doesn't matter here)
     return defined($raw) ? unpack('B*', $raw) : undef;
 }
 

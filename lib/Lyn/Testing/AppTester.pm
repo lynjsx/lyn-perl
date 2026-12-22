@@ -68,6 +68,7 @@ sub get ($self, $path, %opts) {
         path         => $clean_path,
         query_string => $qs // '',
         headers      => $opts{headers} // {},
+        remote_addr  => $opts{remote_addr} // '127.0.0.1',
         user         => exists($opts{user}) ? $opts{user} : $self->{user},
     );
     $self->{last_req} = [ 'GET', $path ];
@@ -83,6 +84,7 @@ sub post_json ($self, $path, $data = {}, %opts) {
         query_string => $qs // '',
         headers      => { 'Content-Type' => 'application/json', 'Accept' => 'application/json', %{ $opts{headers} // {} } },
         body         => encode_json($data),
+        remote_addr  => $opts{remote_addr} // '127.0.0.1',
         user         => exists($opts{user}) ? $opts{user} : $self->{user},
     );
     $self->{last_req} = [ 'POST', $path ];
@@ -126,6 +128,7 @@ sub post_multipart ($self, $path, %opts) {
         path    => $path,
         headers => { 'Content-Type' => "multipart/form-data; boundary=$boundary", %{ $opts{headers} // {} } },
         body    => $body,
+        remote_addr => $opts{remote_addr} // '127.0.0.1',
         user    => exists($opts{user}) ? $opts{user} : $self->{user},
     );
     $self->{last_req} = [ 'POST', $path ];

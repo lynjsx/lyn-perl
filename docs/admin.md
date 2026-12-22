@@ -300,7 +300,7 @@ While you develop on your own machine, the login screen shows a **Localhost Dev 
 - the app runs in development, not production (`LYN_ENV`, `APP_ENV`, `PLACK_ENV`, `MOJO_MODE`);
 - nothing says who may come in: no `guard`, `ability` or `authenticate`, and no `LYN_ADMIN_PASSWORD` / `LYN_ADMIN_PASSWORD_HASH`;
 - the address in the browser is `localhost`, `*.localhost`, `127.0.0.1` or `[::1]`; a name in `LYN_ADMIN_HOSTS` or `allowed_hosts` doesn't count, since it may be a tunnel's;
-- the request comes from this computer, and no header says that a proxy or a tunnel passed it on (`X-Forwarded-*`, `Forwarded`, `Via`, `X-Real-IP`, `CF-Connecting-IP`, ...), whatever address that header gives.
+- the request comes from this computer. A tunnel or proxy that says who it connects for (ngrok and cloudflared do) connects from `127.0.0.1` too, but the address it passes on (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `Forwarded`, ...) isn't this computer's, or `X-Forwarded-Host` or `Forwarded` names another host than the one asked for.
 
 The session it makes works only at this computer, and ends when the account changes or a password is configured. In an app without a users table, `LYN_ADMIN_PASSWORD` or another access rule, the whole console is only for you in the same way.
 
@@ -310,7 +310,7 @@ In development the console answers only to `localhost`, `*.localhost`, IP addres
 
 To show the console to someone through a tunnel, set `LYN_ADMIN_PASSWORD`, and the tunnel's name in `LYN_ADMIN_HOSTS`.
 
-**What passes on no header opens the console to everyone it lets in**, because nothing tells its visitors from you. Never put a raw TCP forward (`ssh -R`, `ngrok tcp`, a port forwarded in a router), or a proxy that isn't set to pass the visitor's address on (nginx with only `proxy_pass`), in front of a development server that others can reach.
+**What passes on no address opens the console to everyone it lets in**, because nothing tells its visitors from you. Never put a raw TCP forward (`ssh -R`, `ngrok tcp`, a port forwarded in a router), or a proxy that isn't set to pass the visitor's address on (nginx with only `proxy_pass`), in front of a development server that others can reach.
 
 ### Production Configuration (Fail-Closed)
 

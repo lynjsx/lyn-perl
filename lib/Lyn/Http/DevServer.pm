@@ -234,7 +234,7 @@ sub _parse_head ($self, $c) {
         SERVER_NAME       => $self->{host},
         SERVER_PORT       => $self->{port},
         SERVER_PROTOCOL   => "HTTP/$http_ver",
-        REMOTE_ADDR       => $c->{peer} // '127.0.0.1',
+        REMOTE_ADDR       => $c->{peer} // '',    # (a connection that is gone already has none)
         'psgi.version'    => [ 1, 1 ],
         'psgi.url_scheme' => 'http',
         'psgi.errors'     => \*STDERR,

@@ -678,11 +678,16 @@ subtest 'mail: STARTTLS, AUTH, text and HTML, attachments, queue => 1' => sub {
     require Lyn::Mail;
     my $dir = tempdir(CLEANUP => 1);
     my ($cert, $key) = ("$dir/cert.pem", "$dir/key.pem");
-    system("openssl req -x509 -newkey rsa:2048 -nodes -keyout '$key' -out '$cert' -days 1 -subj /CN=127.0.0.1 "
-        . "-addext subjectAltName=IP:127.0.0.1 >/dev/null 2>&1") == 0 or plan skip_all => 'no openssl';
-    eval { require IO::Socket::SSL; 1 } or plan skip_all => 'IO::Socket::SSL is not installed';
+    # (settings of its own: an openssl built for another folder doesn't find the system's)
+    open(my $conf, '>', "$dir/openssl.cnf") or die $!;
+    print $conf "[req]\ndistinguished_name = dn\nx509_extensions = ext\nprompt = no\n[dn]\nCN = 127.0.0.1\n[ext]\nsubjectAltName = IP:127.0.0.1\nbasicConstraints = critical, CA:TRUE\n";
+    close $conf;
+    my $skip = sub ($why) { diag "STARTTLS isn't tested: $why"; plan skip_all => $why };
+    my $said = `openssl req -x509 -newkey rsa:2048 -nodes -keyout '$key' -out '$cert' -days 1 -config '$dir/openssl.cnf' 2>&1`;
+    $skip->('openssl made no certificate: ' . substr($said // '', -600)) if $? != 0;
+    eval { require IO::Socket::SSL; 1 } or $skip->("IO::Socket::SSL doesn't load: $@");
     my $log = "$dir/smtp.log";
-    my $pid = smtp_server(4741, 2, $log, $cert, $key) or plan skip_all => 'port 4741 is taken';
+    my $pid = smtp_server(4741, 2, $log, $cert, $key) or $skip->('port 4741 is taken');
     my $smtp = Lyn::Mail::SmtpDriver->new(host => '127.0.0.1', port => 4741, encryption => 'starttls', ca_file => $cert,
         username => 'ada', password => 's3cret');
     Lyn::Mail->use_driver($smtp);
@@ -789,6 +794,18 @@ subtest 'mail: signing in, attachments and refusals, on a plain connection to th
 
     ($error) = smtp_talk([], {}, { @from, text => 'x', attachments => [ { path => "$dir/none.pdf" } ] });
     like($error, qr/\AMail attachment \Q$dir\E\/none\.pdf: No such file/, 'a file that isn\'t there');
+
+    # Queued: the file is read when the mail is written, not when it is sent
+    require Lyn::Queue;
+    Lyn::Queue->reset;
+    my $sent = Lyn::Mail->use_driver(Lyn::Mail::ArrayDriver->new)->sent;
+    Lyn::Mail->deliver(@from, text => 'x', queue => 1, attachments => [ { path => "$dir/pic.png", filename => 'p.png' } ]);
+    unlink "$dir/pic.png";
+    is(Lyn::Queue->work_next->{status}, 'completed', 'a queued mail with a file that is gone by then');
+    is_deeply($sent->[0]{attachments}, [ { filename => 'p.png', content => "\x89PNG\r\n\0\xff" } ], '... has its bytes');
+    Lyn::Mail->reset;
+    Lyn::Queue->reset;
+
     like(eval { Lyn::Mail::SmtpDriver->new(encryption => 'ssl'); 1 } ? '' : $@, qr/encryption must be starttls, tls or none/, 'an encryption there isn\'t');
     ($error, $got) = smtp_talk([], {}, { @from, text => 'x' }, encryption => 'starttls') if eval { require IO::Socket::SSL; 1 };
     like($error, qr/does not offer STARTTLS/, 'a server without STARTTLS gets no mail in clear') if $INC{'IO/Socket/SSL.pm'};

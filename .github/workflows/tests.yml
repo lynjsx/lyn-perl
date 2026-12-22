@@ -77,7 +77,7 @@ jobs:
       - name: Dependencies
         run: |
           cpanm --notest --installdeps .
-          cpanm --notest DBI DBD::SQLite IO::Socket::SSL Devel::Cover
+          cpanm --notest DBI DBD::SQLite Devel::Cover
       - name: Tests, with coverage
         run: prove -l -j3 t
         env:

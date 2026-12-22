@@ -174,4 +174,105 @@ subtest 'as many open files as there may be' => sub {
     ok(open(my $fh, '<', '/dev/null'), 'and they are given back');
 };
 
+subtest 'named middleware around an endpoint and a console item, and no errors for strangers' => sub {
+    Lyn::AdminPanel->reset_rate_limits;
+    my $dir = app_dir('ui/pages/index.lynp' => $PAGE, 'ui/api/a.lynp' => <<'LYNP');
+middleware('stamp');
+route('/api/stamped');
+sub stamped() { return { ok => 1 }; }
+
+admin(group => 'Things', type => 'action', title => 'Stamped');
+middleware('stamp', 'refuse');
+sub stamped_action() { return { ok => 1 }; }
+
+admin(group => 'Things', type => 'action', title => 'Unknown');
+middleware('nobody');
+sub unknown_action() { return 'ran'; }
+
+admin(group => 'Things', type => 'action', ability => 'things.edit');
+route('/api/edit', methods => ['POST']);
+sub edit_thing() { return 'edited'; }
+LYNP
+    my $app = Lyn::Http::App->from_dir($dir, dev => 1);
+    my @seen;
+    $app->middleware(stamp => sub ($req, $next) { push @seen, $req->path; return $next->($req) }, refuse => sub ($req, $next) { die Lyn::HttpError->new('Not on Mondays', status => 409) if @seen > 2; return $next->($req) });
+    is(json(ask($app, 'GET', '/api/stamped'))->{ok}, 1, 'an endpoint') and is_deeply(\@seen, ['/api/stamped'], 'inside its middleware');
+    my ($status, $r) = admin($app, 'invoke', { id => 'admin_rpc:stamped_action' });
+    is($status, 200, 'an item of the console') or diag explain $r;
+    is(scalar @seen, 2, 'too');
+    ($status, $r) = admin($app, 'invoke', { id => 'admin_rpc:stamped_action' });
+    is_deeply([ $status, $r->{error} ], [ 409, 'Not on Mondays' ], 'which can refuse it');
+    ($status, $r) = admin($app, 'invoke', { id => 'admin_rpc:unknown_action' });
+    is($status, 500, 'one that nobody defined') and isnt($r->{result}, 'ran', 'does not let it run');
+    # In development the console's item can be called at its own address from this computer, as in the console
+    is(ask($app, 'POST', '/api/edit')->{status}, 200, 'the developer');
+    is(ask($app, 'POST', '/api/edit', peer => '192.168.1.9')->{status} >= 401 ? 1 : 0, 1, 'nobody else');
+    ok(Lyn::Http::Request->from_psgi({ REQUEST_METHOD => 'GET', PATH_INFO => '/', HTTP_X_FORWARDED_FOR => '1.2.3.4', 'psgi.input' => undef })->is_proxied, 'a request that a proxy passes on');
+
+    # Outside development: what broke stays in the log
+    plan skip_all => 'sqlite3 CLI not available' unless have_sqlite();
+    Lyn::Db->reset;
+    spew("$dir/broken.sqlite", 'this is no database, but it is long enough to look like a file of one' x 20);
+    my $live = Lyn::Http::App->from_dir($dir, dev => 0);
+    $live->admin(guard => sub ($req) { return 1 });
+    Lyn::Db->connect("$dir/broken.sqlite");
+    my (undef, undef, $warned) = quietly(sub { ($status, $r) = admin($live, 'rbac/roles', { action => 'create', name => 'x', slug => 'x' }) });
+    is($status, 500, 'a database that is none') or diag explain $r;
+    is($r->{error}, 'Internal Server Error', 'is not described to the browser');
+    like($warned, qr/\[lyn\] admin console: .*(?:not a database|malformed)/, 'but in the log');
+    Lyn::Db->reset;
+};
+
+subtest "the graph: what a component writes for the server's context" => sub {
+    my $dir = app_dir('ui/pages/index.lynp' => <<'LYNP', 'ui/components/Total.lynp' => "sub Total() { my \$t = context('total'); return <b>{\$t}</b>; }\n");
+sub Home() { Lyn::Context->set('total', 5); return <><h1>Hi</h1><Total /></>; }
+LYNP
+    my $app = Lyn::Http::App->from_dir($dir, dev => 1);
+    my $g = studio($app, 'graph');
+    my ($home) = grep { $_->{name} eq 'Home' } @{ $g->{components} };
+    ok((grep { $_->{id} eq 'server:total' && $_->{access} eq 'write' } @{ $home->{contexts} }), 'is one of its contexts') or diag explain $home;
+    is_deeply([ map { $_->{component} } @{ $home->{renders} } ], ['Total'], 'and what stands in a fragment is found');
+};
+
+subtest 'models: relations, hidden columns' => sub {
+    plan skip_all => 'sqlite3 CLI not available' unless have_sqlite();
+    Lyn::Db->reset;
+    my $dir = app_dir('m/2026_01_01_000001_all.pl' => <<'PERLX', 'm/2026_01_01_000002_more.pl' => <<'PERLY');
+use strict; use warnings; use feature 'signatures'; no warnings 'experimental::signatures';
+return {
+    up => sub ($schema, $db) {
+        $schema->create('writers', sub ($t) { $t->id; $t->string('name'); $t->string('secret')->default(q{it's}); });
+        $schema->create('blog_posts', sub ($t) {
+            $t->id; $t->foreign_id('writer_id')->constrained->cascade_on_delete; $t->foreign_id('editor_id')->nullable->references('writers')->null_on_delete;
+            $t->string('title')->unique; $t->integer('n')->default(0)->index; $t->big_integer('views')->default(0); $t->float('score')->nullable; $t->decimal('price')->nullable;
+            $t->boolean('live')->default(1); $t->date('day')->nullable; $t->timestamp('seen')->nullable; $t->json('meta')->nullable; $t->soft_deletes; $t->index('day', 'n');
+        });
+        die "tables\n" unless $schema->has_table('writers') && $schema->has_column('blog_posts', 'views') && $schema->db == $db;
+    },
+    down => sub ($schema, $db) { $schema->drop('blog_posts'); $schema->drop_if_exists('writers'); },
+};
+PERLX
+use strict; use warnings; use feature 'signatures'; no warnings 'experimental::signatures';
+return { up => sub ($schema, $db) { $schema->rename('writers', 'people'); $schema->rename('people', 'writers'); }, down => sub { } };
+PERLY
+    my $db = Lyn::Db->connect("$dir/a.sqlite");
+    my $m  = Lyn::Db::Migrator->new;
+    is_deeply($m->migrate("$dir/m"), [ '2026_01_01_000001_all', '2026_01_01_000002_more' ], 'migrated');
+    { package Writer; our @ISA = 'Lyn::Db::Model'; sub table_name { 'writers' } sub fillable { 'name' } sub hidden { 'secret' } sub relations { { posts => [ has_many => 'BlogPost' ], latest => [ has_one => 'BlogPost' ], odd => ['many'] } } }
+    { package BlogPost; our @ISA = 'Lyn::Db::Model'; sub table_name { 'blog_posts' } sub fillable { qw(title writer_id) } sub relations { { writer => [ belongs_to => 'Writer' ], editor => [ belongs_to => 'Writer' ] } } }
+    $db->table('writers')->insert({ name => $_ }) for 'Ада', 'Bo';
+    $db->table('blog_posts')->insert({ title => "p$_", writer_id => $_ % 2 + 1 }) for 1 .. 3;
+    my $posts = BlogPost->with('writer', 'editor')->order_by('id')->get;
+    is_deeply([ map { $_->{writer}{name} } @$posts ], [ 'Bo', 'Ада', 'Bo' ], 'belongs to');
+    ok(!exists $posts->[0]{writer}{secret}, 'without what the model hides') and is($posts->[0]{editor}, undef, 'none');
+    my $writers = Writer->with('posts', 'latest')->order_by('id')->get;
+    is_deeply([ map { scalar @{ $_->{posts} } } @$writers ], [ 1, 2 ], 'has many') and is($writers->[0]{latest}{title}, 'p2', 'has one');
+    is(scalar @{ Writer->related($writers->[1], 'posts')->get }, 2, 'of one row');
+    is_deeply(Writer->visible({ name => 'x', secret => 'y' }), { name => 'x' }, 'visible') and is(Writer->visible('x'), undef, 'of nothing');
+    ok(!eval { Writer->with($_)->get; 1 }, "no relation: $_") for 'odd', 'none';
+    is(BlogPost->_snake, 'blog_post', 'names') and is(Lyn::Db::Model->_plural($_->[0]), $_->[1], "$_->[0]: $_->[1]") for [ 'city', 'cities' ], [ 'box', 'boxes' ], [ 'day', 'days' ];
+    is(scalar @{ $m->rollback("$dir/m") }, 2, 'and back');
+    Lyn::Db->reset;
+};
+
 done_testing;

@@ -33,6 +33,10 @@ sub work_all ($class, %opts)           { $class->manager->work_all(%opts) }
 sub stats ($class)                     { $class->manager->stats }
 sub failed_jobs ($class)               { $class->manager->failed_jobs }
 sub retry ($class, $id)                { $class->manager->retry($id) }
+sub forget ($class, $id)               { $class->manager->forget($id) }
+sub jobs ($class, $limit = 50)         { $class->manager->jobs($limit) }
+sub counts ($class)                    { $class->manager->counts }
+sub recent_progress ($class, $n = 25)  { $class->manager->recent_progress($n) }
 sub reset ($class)                     { $MANAGER = Lyn::Queue::Manager->new; return 1; }
 
 package Lyn::Queue::JobContext;
@@ -154,6 +158,7 @@ sub update_progress ($self, $id, %opts) {
     $rec->{message} = $opts{message} if defined $opts{message};
     $rec->{status}  = $opts{status}  if defined $opts{status};
     $rec->{extra}   = $opts{extra}   if defined $opts{extra};
+    $rec->{tracked} = 1;    # (its handler reports progress: Studio lists it)
     $rec->{reserved_until} = time() + $self->_lease_of($rec) if $rec->{status} eq 'running';    # (the worker is alive)
     $self->_persist($rec);
     $self->_publish($rec);
@@ -241,13 +246,15 @@ sub _reserve ($self, $now) {
             }
         }
         if ($rec->{status} eq 'running' && $rec->{attempts} >= $rec->{max_attempts}) {
-            @$rec{qw(status error message)} = ('failed', 'The worker stopped before the job ended (its lease expired)', 'Failed');
+            @$rec{qw(status error message failed_at)} = ('failed', 'The worker stopped before the job ended (its lease expired)', 'Failed', $now);
             $self->_persist($rec);
             $self->_publish($rec);
             next;
         }
         $rec->{status} = 'running';
         $rec->{attempts}++;
+        $rec->{reserved_at}    = $now;
+        $rec->{reserved_by}    = "pid $$";
         $rec->{reserved_until} = $now + $self->_lease_of($rec);
         $self->_persist($rec);
         return $rec;
@@ -285,20 +292,92 @@ sub _locked ($self, $cb) {
 
 # A failed job queued again, with its attempts from 0; `all` for every failed job. The ids queued again.
 sub retry ($self, $id) {
-    $self->_load_persisted if defined $self->{storage_dir};
-    my @ids = $id eq 'all' ? map { $_->{id} } @{ $self->failed_jobs } : ($id);
-    my @done;
-    for my $jid (@ids) {
-        my $rec = $self->{jobs}{$jid} or next;
-        $rec = $self->_read_job("$jid.json") // $rec if defined $self->{storage_dir};
-        next unless $rec->{status} eq 'failed';
-        @$rec{qw(status attempts available_at message error percent)} = ('queued', 0, time(), 'Queued', undef, 0);
-        $self->{jobs}{$jid} = $rec;
-        $self->_persist($rec);
-        $self->_publish($rec);
-        push @done, $jid;
+    return $self->_locked(sub {    # (of two retries of a job, one queues it)
+        $self->_load_persisted if defined $self->{storage_dir};
+        my @ids = $id eq 'all' ? map { $_->{id} } @{ $self->failed_jobs } : ($id);
+        my @done;
+        for my $jid (@ids) {
+            my $rec = $self->{jobs}{$jid} or next;
+            $rec = $self->_read_job("$jid.json") // $rec if defined $self->{storage_dir};
+            next unless $rec->{status} eq 'failed';
+            @$rec{qw(status attempts available_at message error percent)} = ('queued', 0, time(), 'Queued', undef, 0);
+            delete @$rec{qw(failed_at reserved_at reserved_by)};
+            $self->{jobs}{$jid} = $rec;
+            $self->_persist($rec);
+            $self->_publish($rec);
+            push @done, $jid;
+        }
+        return \@done;
+    });
+}
+
+# Removes a failed job for good; `all` for every failed job. The ids removed.
+sub forget ($self, $id) {
+    return $self->_locked(sub {
+        $self->_sync;
+        my @done;
+        for my $jid ($id eq 'all' ? map { $_->{id} } @{ $self->failed_jobs } : ($id)) {
+            my $rec = $self->{jobs}{$jid} or next;
+            next unless $rec->{status} eq 'failed';
+            unlink File::Spec->catfile($self->{storage_dir}, "$jid.json") if defined $self->{storage_dir};
+            delete $self->{jobs}{$jid};
+            push @done, $jid;
+        }
+        my %gone = map { $_ => 1 } @done;
+        $self->{order} = [ grep { !$gone{$_} } @{ $self->{order} } ] if @done;
+        return \@done;
+    });
+}
+
+# The jobs that wait or run, the next one first
+sub jobs ($self, $limit = 50) {
+    $self->_sync;
+    my @open = grep { $_ && $_->{status} =~ /\A(?:queued|running)\z/ } map { $self->{jobs}{$_} } @{ $self->{order} };
+    @open = sort { ($a->{status} eq 'queued') <=> ($b->{status} eq 'queued') || $a->{available_at} <=> $b->{available_at} } @open;
+    splice @open, $limit if @open > $limit;
+    return \@open;
+}
+
+# How many jobs wait (pending), wait for their time (delayed), run (reserved) or failed
+sub counts ($self) {
+    $self->_sync;
+    my %n = (pending => 0, delayed => 0, reserved => 0, failed => 0);
+    my $now = time();
+    for my $rec (grep { defined } map { $self->{jobs}{$_} } @{ $self->{order} }) {
+        my $as = $rec->{status} eq 'queued' ? ($rec->{available_at} > $now ? 'delayed' : 'pending')
+            : $rec->{status} eq 'running' ? 'reserved' : $rec->{status} eq 'failed' ? 'failed' : next;
+        $n{$as}++;
     }
-    return \@done;
+    return \%n;
+}
+
+# The jobs that reported progress, the last one first
+sub recent_progress ($self, $limit = 25) {
+    $self->_sync;
+    my @jobs = sort { ($b->{updated_at} // 0) <=> ($a->{updated_at} // 0) } grep { $_ && $_->{tracked} } map { $self->{jobs}{$_} } @{ $self->{order} };
+    splice @jobs, $limit if @jobs > $limit;
+    return \@jobs;
+}
+
+# What other processes did with the jobs of a shared directory. A completed job doesn't change again.
+sub _sync ($self) {
+    return unless defined $self->{storage_dir};
+    $self->_load_persisted;
+    my @order;
+    for my $jid (@{ $self->{order} }) {
+        my $rec = $self->{jobs}{$jid} or next;
+        if ($rec->{status} ne 'completed') {
+            my $disk = $self->_read_job("$jid.json");
+            if (!$disk) {    # removed meanwhile
+                delete $self->{jobs}{$jid};
+                next;
+            }
+            %$rec = %$disk;    # (in place: a running job holds its record)
+        }
+        push @order, $jid;
+    }
+    $self->{order} = \@order;
+    return;
 }
 
 sub work_all ($self, %opts) {
@@ -322,8 +401,10 @@ sub stats ($self) {
     };
 }
 
+# The failed jobs, the last one first
 sub failed_jobs ($self) {
-    return [ grep { $_->{status} eq 'failed' } values %{ $self->{jobs} } ];
+    return [ sort { ($b->{failed_at} // 0) <=> ($a->{failed_at} // 0) || $a->{id} cmp $b->{id} }
+        grep { $_->{status} eq 'failed' } values %{ $self->{jobs} } ];
 }
 
 sub _fail ($self, $rec, $msg) {
@@ -333,8 +414,9 @@ sub _fail ($self, $rec, $msg) {
         $rec->{available_at} = time() + (2 ** $rec->{attempts});
         $rec->{message}      = "Retry $rec->{attempts}/$rec->{max_attempts}: $msg";
     } else {
-        $rec->{status}  = 'failed';
-        $rec->{message} = "Failed: $msg";
+        $rec->{status}    = 'failed';
+        $rec->{message}   = "Failed: $msg";
+        $rec->{failed_at} = time();
     }
     $self->_persist($rec);
     $self->_publish($rec);
@@ -352,6 +434,7 @@ sub _publish ($self, $rec) {
 }
 
 sub _persist ($self, $rec) {
+    $rec->{updated_at} = time();
     return unless defined $self->{storage_dir};
     my $path = File::Spec->catfile($self->{storage_dir}, "$rec->{id}.json");
     # Payloads may hold PII or secrets: owner-only file, written atomically via rename

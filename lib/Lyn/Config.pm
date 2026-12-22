@@ -5,17 +5,54 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 
+use B ();
 use File::Spec;
-use JSON::PP qw(decode_json);
+use JSON::PP ();
+use Scalar::Util qw(blessed);
 use Lyn::Env;
 
-# Keys copied verbatim from lyn.json (directory keys are resolved separately below)
-my @SCALAR_KEYS = qw(
-    navigation dev studio studio_remote admin rpc_path live_path title port host
-    max_body_size max_rpc_batch max_live_channels security_headers login_path
-    service_secret require_service_signature
-    max_json_body trusted_origins hsts trusted_proxies
+# lyn.json's keys are the same in every Lyn port (docs/project-structure.md). Each has what reads it: the reader gives
+# the value to use, or dies with what the value must be. A key with a wrong value is named once, and its default (or
+# the value here) is used, so that the other keys still count.
+my %KEYS = (
+    name       => [ \&_text ],
+    sources    => [ \&_sources ],
+    pages      => [ \&_pages ],
+    components => [ \&_path ],
+    public     => [ \&_path ],
+    cache      => [ \&_path ],
+    navigation => [ \&_navigation ],
+    bootstrap  => [ \&_path ],
+    database   => [ \&_path ],
+    migrations => [ \&_path ],
+    port       => [ \&_port ],
+    # Lyn Perl's own
+    host       => [ \&_text ],
+    dev        => [ \&_flag ],
+    studio     => [ \&_flag ],
+    studio_remote => [ \&_flag, 0 ],
+    admin      => [ \&_flag ],
+    rpc_path   => [ \&_url_path ],
+    live_path  => [ \&_url_path ],
+    login_path => [ \&_text ],
+    max_body_size     => [ \&_count ],
+    max_json_body     => [ \&_count ],
+    max_rpc_batch     => [ \&_count ],
+    max_live_channels => [ \&_count ],
+    # (a wrong value must not switch a protection off)
+    security_headers          => [ \&_flag, 1 ],
+    require_service_signature => [ \&_flag, 1 ],
+    service_secret            => [ \&_text ],
+    trusted_origins           => [ \&_names ],
+    hsts                      => [ \&_hsts ],
+    trusted_proxies           => [ sub { $_[0] } ],    # (new() checks it, and stops the app: see _proxy_ranges)
 );
+
+# Keys of earlier versions, still read: [old, new]. One line names the new key.
+my @OLD_KEYS = ([ title => 'name' ], [ ui => 'sources' ], [ ui_dir => 'sources' ], [ public_dir => 'public' ], [ cache_dir => 'cache' ]);
+
+# What was said already in this process: a command, or a hot reload, may read lyn.json more than once
+my %SAID;
 
 sub new ($class, %opts) {
     my $root = File::Spec->rel2abs($opts{root} // '.');
@@ -29,12 +66,23 @@ sub new ($class, %opts) {
     }
     my $service_secret = $opts{service_secret} // $ENV{LYN_SERVICE_SECRET};
     $service_secret = undef if defined($service_secret) && !length($service_secret);
-    return bless {
+
+    my $at      = sub ($path) { File::Spec->canonpath(File::Spec->file_name_is_absolute($path) ? $path : File::Spec->catfile($root, $path)) };
+    my @sources = map { $at->($_) } ref($opts{sources}) eq 'ARRAY' && @{ $opts{sources} } ? @{ $opts{sources} } : $opts{ui_dir} // 'ui';
+    my $pages   = $opts{pages_dir} // $opts{pages};
+    my $self = bless {
         root       => $root,
-        ui_dir     => $opts{ui_dir}     // File::Spec->catdir($root, 'ui'),
-        public_dir => $opts{public_dir} // File::Spec->catdir($root, 'public'),
-        cache_dir  => $opts{cache_dir}  // File::Spec->catdir($root, '.lyn-cache'),
-        bootstrap  => $opts{bootstrap}  // ( -f File::Spec->catfile($root, 'bootstrap.pl') ? File::Spec->catfile($root, 'bootstrap.pl') : undef ),
+        name       => $opts{name} // $opts{title},
+        sources    => \@sources,
+        ui_dir     => $sources[0],
+        # (0 or '': an app without pages, only endpoints)
+        pages_dir      => !defined($pages) ? File::Spec->catdir($sources[0], 'pages') : $pages ? $at->($pages) : undef,
+        components_dir => $at->($opts{components_dir} // $opts{components} // File::Spec->catdir($sources[0], 'components')),
+        public_dir     => $at->($opts{public_dir} // $opts{public} // 'public'),
+        cache_dir      => $at->($opts{cache_dir}  // $opts{cache}  // '.lyn-cache'),
+        migrations_dir => $at->($opts{migrations_dir} // $opts{migrations} // File::Spec->catdir('database', 'migrations')),
+        database   => defined($opts{database}) && length($opts{database}) ? $at->($opts{database}) : undef,
+        bootstrap  => undef,
         navigation => $opts{navigation} // 'spa',
         dev        => $dev,
         # Studio exposes app internals: on by default only in dev, and only to loopback clients unless studio_remote
@@ -43,8 +91,8 @@ sub new ($class, %opts) {
         admin         => defined($opts{admin})  ? ($opts{admin}  ? 1 : 0) : $dev,
         rpc_path   => $opts{rpc_path}   // '/_lyn/rpc',
         live_path  => $opts{live_path}  // '/_lyn/live',
-        title      => $opts{title}      // 'Lyn Perl App',
-        port       => $opts{port}       // 8083,
+        title      => $opts{title}      // $opts{name} // 'Lyn Perl App',
+        port       => $opts{port}       // 8080,
         host       => $opts{host}       // '127.0.0.1',
         # Request hardening limits
         max_body_size     => int($opts{max_body_size}     // 10 * 1024 * 1024),
@@ -65,7 +113,29 @@ sub new ($class, %opts) {
         require_service_signature => defined($opts{require_service_signature})
             ? ($opts{require_service_signature} ? 1 : 0)
             : ((defined($service_secret) && ($ENV{LYN_SPLIT_ROLE} // '') eq 'api') ? 1 : 0),
+        problems => $opts{problems} // [],
+        notices  => $opts{notices}  // [],
+        fatal    => $opts{fatal},
     }, $class;
+    $self->_find_bootstrap($opts{bootstrap}, $at) unless defined $self->{fatal};
+    return $self;
+}
+
+# The file every entry point runs first: the one asked for, or app/boot.pl, or bootstrap.pl (its place before v0.13)
+sub _find_bootstrap ($self, $asked, $at) {
+    if (defined $asked) {
+        my $path = $at->($asked);
+        # (without its sign-in and access rules an app must not start)
+        $self->{fatal} = "the bootstrap file $path doesn't exist" unless -f $path;
+        return $self->{bootstrap} = $path;
+    }
+    my ($new, $old) = (File::Spec->catfile($self->{root}, 'app', 'boot.pl'), File::Spec->catfile($self->{root}, 'bootstrap.pl'));
+    if (-f $old) {
+        push @{ $self->{notices} }, -f $new
+            ? 'bootstrap.pl is not run: app/boot.pl is. Move what it does there, or name it in lyn.json ("bootstrap": "bootstrap.pl")'
+            : 'bootstrap.pl is now app/boot.pl (the old place still works; "bootstrap": "bootstrap.pl" in lyn.json keeps it)';
+    }
+    return $self->{bootstrap} = -f $new ? $new : -f $old ? $old : undef;
 }
 
 # A typo must not silently leave the proxy untrusted, or trust more than was meant
@@ -86,35 +156,152 @@ sub load ($class, $dir = '.', %overrides) {
     my $root = File::Spec->rel2abs($dir);
     my %opts = (root => $root);
     my $json_path = File::Spec->catfile($root, 'lyn.json');
-    if (-f $json_path) {
-        open my $fh, '<:raw', $json_path or die "Cannot read $json_path: $!";
-        local $/;
-        my $raw = <$fh>;
-        close $fh;
-        my $cfg = decode_json($raw);
-        if (ref($cfg) eq 'HASH') {
-            for my $k (@SCALAR_KEYS) {
-                $opts{$k} = $cfg->{$k} if exists $cfg->{$k};
-            }
-            for my $dir_key (qw(ui_dir public_dir cache_dir)) {
-                my $short = $dir_key =~ s/_dir\z//r;
-                my $val = $cfg->{$dir_key} // $cfg->{$short};
-                if (defined $val) {
-                    $opts{$dir_key} = File::Spec->file_name_is_absolute($val)
-                        ? $val : File::Spec->catdir($root, $val);
-                }
-            }
-            if (defined $cfg->{bootstrap}) {
-                $opts{bootstrap} = File::Spec->file_name_is_absolute($cfg->{bootstrap})
-                    ? $cfg->{bootstrap} : File::Spec->catfile($root, $cfg->{bootstrap});
-            }
-        }
-    }
+    %opts = (%opts, _read_file($json_path)) if -f $json_path;
     # Explicit overrides win over lyn.json and feed the derived defaults (e.g. `studio` follows `dev`)
     $opts{$_} = $overrides{$_} for keys %overrides;
     my $self = $class->new(%opts);
     $self->{_loaded_from} = [ $dir, {%overrides} ];
+    $self->_say_once;
     return $self;
+}
+
+# What lyn.json sets, as options of new(). A wrong key is left out and named in `problems` (docs/project-structure.md).
+sub _read_file ($path) {
+    open my $fh, '<:raw', $path or die "Cannot read $path: $!\n";
+    my $raw = do { local $/; <$fh> } // '';
+    close $fh;
+    $raw =~ s/\A\xEF\xBB\xBF//;
+    my $cfg = eval { JSON::PP->new->utf8(1)->decode($raw) };
+    if (my $err = $@) {
+        $err =~ s/ at \S+ line \d+\.?\s*\z//;
+        my $line = $err =~ /character offset (\d+)/ ? 1 + (substr($raw, 0, $1) =~ tr/\n//) : undef;
+        die "$path isn't valid JSON" . ($line ? " (line $line)" : '') . ": $err\n";
+    }
+    die "$path must hold a JSON object, such as {\"name\": \"My app\"}\n" unless ref($cfg) eq 'HASH';
+
+    my (%opts, @problems, @notices, $fatal);
+    for my $pair (@OLD_KEYS) {
+        my ($old, $new) = @$pair;
+        next unless exists $cfg->{$old};
+        my $value = delete $cfg->{$old};
+        push @notices, "lyn.json: \"$old\" is now \"$new\"" . (exists $cfg->{$new} ? ", which is there too: \"$old\" isn't used" : '');
+        $cfg->{$new} //= $new eq 'sources' && !ref($value) && defined($value) ? [$value] : $value;
+        $opts{_said_as}{$new} //= $old;
+    }
+    for my $key (sort keys %KEYS) {
+        next unless exists $cfg->{$key};
+        my $value = $cfg->{$key};
+        next if !defined($value) || (!ref($value) && $value eq '');    # not set
+        my ($read, $instead) = @{ $KEYS{$key} };
+        my $got = eval { [ $read->($value) ] };
+        if ($got) {
+            $opts{$key} = $got->[0];
+            next;
+        }
+        my $must = $@ =~ s/\s+\z//r;
+        my $said = ($opts{_said_as} // {})->{$key} // $key;
+        my $what = "\"$said\" must be $must, not " . _shown($value);
+        my $stop = $key eq 'bootstrap' || $key eq 'sources';
+        push @problems, {
+            message => "lyn.json: $what" . ($stop ? '' : defined($instead) ? ($instead ? '. It stays on.' : '. It stays off.') : '. The default is used.'),
+            line    => _line_of($raw, $said),
+        };
+        $fatal //= $problems[-1]{message} if $stop;
+        die "Lyn::Config: $what\n" if $key eq 'service_secret';    # (without it, calls between services aren't checked)
+        $opts{$key} = $instead if defined $instead;
+    }
+    delete $opts{_said_as};
+    return (%opts, problems => \@problems, notices => \@notices, fatal => $fatal);
+}
+
+# Problems and old names go to this terminal or the server's log, each once
+sub _say_once ($self) {
+    for my $line ((map { $_->{message} } @{ $self->{problems} }), @{ $self->{notices} }) {
+        next if $SAID{"$self->{root}\0$line"}++;
+        my $text = $line;
+        utf8::encode($text) if utf8::is_utf8($text);
+        warn "$text\n";
+    }
+    return;
+}
+
+sub _shown ($value) {
+    my $text = JSON::PP->new->allow_nonref(1)->canonical(1)->encode($value);
+    return length($text) > 60 ? substr($text, 0, 60) . '...' : $text;
+}
+
+# The line a key is on, for `lynp check` and Studio
+sub _line_of ($raw, $key) {
+    return $raw =~ /"\Q$key\E"\s*:/ ? 1 + (substr($raw, 0, $-[0]) =~ tr/\n//) : 1;
+}
+
+# ------------------------------------------------------------------------------------------------
+# Readers of values: the value to use, or die with what it must be
+
+sub _is_text ($v) { return !ref($v) && defined($v) && B::svref_2object(\$v)->FLAGS & B::SVf_POK }
+
+sub _text ($v) {
+    die "text\n" unless _is_text($v) && $v !~ /\0/;
+    return $v =~ /\S/ ? $v =~ s/\A\s+|\s+\z//gr : $v;
+}
+
+# A file or folder: bytes, as the file system has them
+sub _path ($v) {
+    my $path = eval { _text($v) } // die "the name of a file or folder\n";
+    utf8::encode($path);
+    return $path;
+}
+
+sub _url_path ($v) {
+    die "a path that starts with /\n" unless _is_text($v) && $v =~ m{\A/[^\s?#]*\z};
+    return $v;
+}
+
+sub _pages ($v) {
+    return 0 if _is_bool($v) && !$v;
+    die "a folder, or false for none\n" unless _is_text($v);
+    return _path($v);
+}
+
+# (an object's keys: ports whose folders have a namespace write {"ui": "App\\Ui"})
+sub _sources ($v) {
+    my @list = ref($v) eq 'ARRAY' ? @$v : ref($v) eq 'HASH' ? sort keys %$v : ();
+    die "a list of folders, such as [\"ui\"]\n" if !@list || grep { !_is_text($_) || !/\S/ || /\0/ } @list;
+    return [ map { _path($_) } @list ];
+}
+
+sub _navigation ($v) {
+    return $v if _is_text($v) && ($v eq 'spa' || $v eq 'mpa');
+    return 'mpa' if _is_text($v) && $v eq 'ssr';    # (its name in other ports before)
+    die "\"spa\" or \"mpa\"\n";
+}
+
+sub _is_bool ($v) { return blessed($v) && $v->isa('JSON::PP::Boolean') }
+
+sub _flag ($v) {
+    return $v ? 1 : 0 if _is_bool($v) || (!ref($v) && $v =~ /\A[01]\z/);
+    die "true or false\n";
+}
+
+sub _count ($v) {
+    die "a whole number, 0 or more\n" unless !ref($v) && $v =~ /\A[0-9]{1,15}\z/;
+    return int($v);
+}
+
+sub _port ($v) {
+    die "a port number (1 to 65535)\n" unless !ref($v) && $v =~ /\A[0-9]{1,5}\z/ && $v >= 1 && $v <= 65_535;
+    return int($v);
+}
+
+sub _names ($v) {
+    die "a list of texts\n" if ref($v) ne 'ARRAY' || grep { !_is_text($_) } @$v;
+    return [@$v];
+}
+
+sub _hsts ($v) {
+    return $v ? 1 : 0 if _is_bool($v) || (!ref($v) && $v =~ /\A[01]\z/);
+    die "true, false or the header's value\n" unless _is_text($v);
+    return $v;
 }
 
 # Reads lyn.json again into this config (dev hot reload). The mode it runs in (dev, studio, admin, host, port) stays.
@@ -126,8 +313,28 @@ sub reload ($self) {
     return $self;
 }
 
+# Why the app can't start with this configuration, or undef
+sub fatal ($self)    { $self->{fatal} }
+# What is wrong in lyn.json: [{ message, line }]. The command line names each once; `lynp check` and `cache` fail.
+sub problems ($self) { $self->{problems} }
+# Old names that still work, a line for each
+sub notices ($self)  { $self->{notices} }
+
 sub root ($self)       { $self->{root} }
+sub name ($self)       { $self->{name} }
+# The folders whose .lynp files are the app's: "sources", and the pages and components folders wherever they are
+sub source_dirs ($self) {
+    my @dirs;
+    for my $dir (@{ $self->{sources} }, grep { defined } @$self{qw(pages_dir components_dir)}) {
+        push @dirs, $dir unless grep { $dir eq $_ || index($dir, "$_/") == 0 } @dirs;
+    }
+    return @dirs;
+}
 sub ui_dir ($self)     { $self->{ui_dir} }
+sub pages_dir ($self)  { $self->{pages_dir} }
+sub components_dir ($self) { $self->{components_dir} }
+sub migrations_dir ($self) { $self->{migrations_dir} }
+sub database ($self)   { $self->{database} }
 sub public_dir ($self) { $self->{public_dir} }
 sub cache_dir ($self)  { $self->{cache_dir} }
 sub bootstrap ($self)  { $self->{bootstrap} }

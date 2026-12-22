@@ -16,6 +16,8 @@ use Lyn::Runtime::LiveHub;
 our %FACTORIES;
 our %CONNECTIONS;
 our @DEFERRED;    # [connection, callback]: after_commit() work held for a transaction begun on the handle directly
+our $ON_QUERY;    # called with every statement run: { sql, bindings, rows, ms, error } (Lyn Studio's profiler)
+my ($PROJECT_DATABASE, $PROJECT_CONNECTION);    # what use_project_database() registered, and the connection it made
 
 sub register ($class, $name = 'default', $factory = undef) {
     if (ref($name) eq 'CODE' && !defined $factory) {
@@ -28,11 +30,28 @@ sub register ($class, $name = 'default', $factory = undef) {
     return 1;
 }
 
+# lyn.json's "database": the SQLite file used when the app's bootstrap connects none. Opened (and created, with its
+# folder) on the first query. Without a path it is taken back (another project of this process had one).
+sub use_project_database ($class, $path = undef) {
+    my $ours = $PROJECT_DATABASE && ($FACTORIES{default} // 0) == $PROJECT_DATABASE
+        && (!$CONNECTIONS{default} || $CONNECTIONS{default} == ($PROJECT_CONNECTION // 0));
+    return 0 if !$ours && $class->has_connection;
+    if ($ours) {
+        delete $_->{default} for \%FACTORIES, \%CONNECTIONS;
+        undef $_ for $PROJECT_DATABASE, $PROJECT_CONNECTION;
+        _database_changed();
+    }
+    return 0 unless defined $path;
+    $PROJECT_DATABASE = sub { $PROJECT_CONNECTION = Lyn::Db::Connection->new(path => $path) };
+    return $class->register($PROJECT_DATABASE);
+}
+
 sub connect ($class, $path = ':memory:', %opts) {
     my $name   = $opts{name} // 'default';
     my $native = $opts{dbh}  // $opts{native};
     my $driver = defined($native) ? 'dbi' : 'sqlite_cli';
     $CONNECTIONS{$name} = Lyn::Db::Connection->new(
+        name   => $name,
         driver => $driver,
         path   => $path,
         wal    => $opts{wal} ? 1 : 0,
@@ -146,6 +165,7 @@ use File::Path qw(make_path);
 use File::Basename qw(dirname);
 use JSON::PP qw(decode_json);
 use Scalar::Util ();
+use Time::HiRes ();
 
 sub new ($class, %opts) {
     my $path = $opts{path} // ':memory:';
@@ -155,6 +175,7 @@ sub new ($class, %opts) {
         make_path($dir) unless -d $dir;
     }
     return bless {
+        name        => $opts{name},
         driver      => $driver,
         path        => $path,
         wal         => $opts{wal} ? 1 : 0,
@@ -261,6 +282,15 @@ sub quote_ident ($self, $name) {
     $clean =~ s/[^A-Za-z0-9_]//g;
     # (MySQL quotes names with backticks: "name" is a string there, unless ANSI_QUOTES is on)
     return $self->dialect eq 'mysql' ? "`$clean`" : qq{"$clean"};
+}
+
+# A table or column name of the database, quoted as it is: names Lyn didn't make can hold any character
+# (quote_ident() drops all but letters, digits and _, for names that come from code)
+sub quote_name ($self, $name) {
+    my $n = "$name";
+    die "Lyn::Db: a name can't hold a NUL byte\n" if $n =~ /\0/;
+    return '`' . $n =~ s/`/``/gr . '`' if $self->dialect eq 'mysql';
+    return '"' . $n =~ s/"/""/gr . '"';
 }
 
 # Values are inlined for the sqlite3 CLI driver, which reads SQL line by line as C strings. A quoted literal
@@ -377,7 +407,27 @@ sub _is_number ($v) {
     return ($flags & (B::SVp_IOK() | B::SVp_NOK())) && !($flags & B::SVp_POK()) ? 1 : 0;
 }
 
+# Runs $run, and tells $Lyn::Db::ON_QUERY about it when somebody listens
+sub _noted ($self, $sql, $params, $run) {
+    my $note = $Lyn::Db::ON_QUERY or return $run->();
+    my $start  = Time::HiRes::time();
+    my $result = eval { $run->() };
+    my $failed = $@;
+    $note->({ connection => $self->{name} // 'default', time => $start, sql => $sql, bindings => $params, rows => ref($result) eq 'ARRAY' ? scalar @$result : undef,
+        ms => (Time::HiRes::time() - $start) * 1000, error => $failed });
+    die $failed if $failed;
+    return $result;
+}
+
 sub execute ($self, $sql, $params = []) {
+    return $self->_noted($sql, $params, sub { $self->_execute($sql, $params) });
+}
+
+sub query ($self, $sql, $params = []) {
+    return $self->_noted($sql, $params, sub { $self->_query($sql, $params) });
+}
+
+sub _execute ($self, $sql, $params) {
     if ($self->{native}) {
         my $sth = $self->{native}->prepare($sql);
         $self->_bind($sth, $params);
@@ -388,7 +438,7 @@ sub execute ($self, $sql, $params = []) {
     return 1;
 }
 
-sub query ($self, $sql, $params = []) {
+sub _query ($self, $sql, $params) {
     if ($self->{native}) {
         my $sth = $self->{native}->prepare($sql);
         $self->_bind($sth, $params);
@@ -849,6 +899,8 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 use POSIX qw(strftime);
+use Fcntl ();
+use File::Basename ();
 use File::Spec;
 
 sub new ($class, $conn = undef) {
@@ -875,7 +927,7 @@ sub _next_batch ($self) {
     return (($row && $row->{b}) // 0) + 1;
 }
 
-# `[name, up]` or `[name, up, down]` pairs, as bootstrap.pl lists them: up and down are SQL or `sub ($schema) {...}`
+# `[name, up]` or `[name, up, down]` pairs, as app/boot.pl lists them: up and down are SQL or `sub ($schema) {...}`
 sub run ($self, $migrations) {
     return $self->_apply([ map { { name => $_->[0], up => $_->[1], down => $_->[2] } } @$migrations ]);
 }
@@ -905,7 +957,48 @@ sub migrate ($self, $dir) {
     return $self->_apply($self->load_dir($dir));
 }
 
+# One at a time: two `lynp migrate`, or Studio's button pressed twice, must not run a migration twice. The second
+# waits, and then looks at which are left.
+sub _alone ($self, $work) {
+    my $db      = $self->{conn};
+    my $dialect = $db->dialect;
+    my ($file, $lock) = $dialect eq 'sqlite' ? $self->_lock_file : ();
+    die "another migration is running\n"
+        if $dialect eq 'mysql' && !($db->query_one("SELECT GET_LOCK('lyn_migrations', 60) AS got") // {})->{got};
+    $db->query('SELECT pg_advisory_lock(7061001)') if $dialect eq 'pg';
+    my $result = eval { $work->() };
+    my $failed = $@;
+    $db->query("SELECT RELEASE_LOCK('lyn_migrations')") if $dialect eq 'mysql';
+    $db->query('SELECT pg_advisory_unlock(7061001)')    if $dialect eq 'pg';
+    unlink $file if $lock;    # (before the lock goes: see below)
+    close $lock  if $lock;
+    die $failed if $failed;
+    return $result;
+}
+
+# (path, handle) of a locked file beside the SQLite database, where every process that writes it meets; () for a
+# database in memory, or a folder that can't be written
+sub _lock_file ($self) {
+    my $db   = $self->{conn};
+    my $path = $db->{native} ? eval { $db->{native}{Name} } // '' : $db->path;
+    $path =~ s/\A.*?dbname=//;
+    return () if $path eq '' || $path =~ /:memory:/;
+    my $file = "$path.migrating";
+    for (1 .. 1000) {
+        sysopen(my $fh, $file, Fcntl::O_RDWR() | Fcntl::O_CREAT() | Fcntl::O_NOFOLLOW(), 0600) or return ();
+        flock($fh, Fcntl::LOCK_EX()) or return ();
+        # (the one before removed the file while this one waited: a third would lock a new one)
+        my ($held, $there) = ((stat $fh)[1], (stat $file)[1]);
+        return ($file, $fh) if defined $there && $held == $there;
+    }
+    return ();
+}
+
 sub _apply ($self, $list) {
+    return $self->_alone(sub { $self->_apply_alone($list) });
+}
+
+sub _apply_alone ($self, $list) {
     my $done = $self->_applied;
     my @todo = grep { !$done->{ $_->{name} } } @$list;
     return [] unless @todo;
@@ -960,15 +1053,19 @@ sub status ($self, $dir) {
     my %seen;
     my @out = map {
         $seen{ $_->{name} } = 1;
-        { name => $_->{name}, ran => $done->{ $_->{name} } ? 1 : 0, batch => ($done->{ $_->{name} } || {})->{batch} }
+        { name => $_->{name}, ran => $done->{ $_->{name} } ? 1 : 0, batch => ($done->{ $_->{name} } || {})->{batch},
+          ran_at => ($done->{ $_->{name} } || {})->{applied_at} }
     } @{ $self->load_dir($dir) };
-    push @out, map { { name => $_, ran => 1, batch => $done->{$_}{batch}, missing => 1 } } sort grep { !$seen{$_} } keys %$done;
+    push @out, map { { name => $_, ran => 1, batch => $done->{$_}{batch}, ran_at => $done->{$_}{applied_at}, missing => 1 } } sort grep { !$seen{$_} } keys %$done;
     return \@out;
 }
 
 # Undoes the last batch (or the last `steps` batches), newest first. Returns the names undone.
 sub rollback ($self, $dir, %opts) {
-    my $steps = $opts{steps} // 1;
+    return $self->_alone(sub { $self->_rollback_alone($dir, $opts{steps} // 1) });
+}
+
+sub _rollback_alone ($self, $dir, $steps) {
     my $done  = $self->_applied;
     my %files = map { $_->{name} => $_ } @{ $self->load_dir($dir) };
     my @batches = sort { $b <=> $a } keys %{ { map { $_->{batch} => 1 } values %$done } };

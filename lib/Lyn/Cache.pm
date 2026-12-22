@@ -40,6 +40,19 @@ sub add ($class, $key, $val, %opts) {
 }
 sub flush ($class)                         { $class->store->flush }
 
+# The keys in the store (never the values), for Lyn Studio: [{ key, bytes, expires_at }], or undef when the store can't
+# list them. Entries kept from flush() are left out: what they hold isn't cached.
+sub entries ($class, $limit = 200) {
+    my $s = $class->store;
+    return $s->can('entries') ? $s->entries($limit) : undef;
+}
+
+# Whether an entry was put with `keep => 1`: it says that a session was signed out, or that a nonce was used
+sub is_kept ($class, $key) {
+    my $s = $class->store;
+    return $s->can('is_kept') && $s->is_kept($key) ? 1 : 0;
+}
+
 # Counts a hit on $key in a store shared by several processes: 1 within $max per $per seconds, 0 above it, undef when
 # there is no such store or it can't be reached (the caller's own count still applies then).
 sub within_limit ($class, $key, $max, $per) {
@@ -110,6 +123,15 @@ sub flush ($self) {
     return 1;
 }
 
+sub entries ($self, $limit = 200) {
+    my ($d, $now) = ($self->{data}, time());
+    my @keys = sort grep { !$d->{$_}{keep} && (!defined($d->{$_}{exp}) || $now <= $d->{$_}{exp}) } keys %$d;
+    splice @keys, $limit if @keys > $limit;
+    return [ map { { key => $_, bytes => length(eval { $JSON->encode($d->{$_}{val}) } // ''), expires_at => $d->{$_}{exp} } } @keys ];
+}
+
+sub is_kept ($self, $key) { return defined($self->get($key)) && $self->{data}{$key}{keep} ? 1 : 0 }
+
 package Lyn::Cache::FileStore;
 use v5.34;
 use strict;
@@ -118,6 +140,7 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 use Time::HiRes qw(time);
 use Digest::SHA qw(sha1_hex);
+use File::Basename ();
 use File::Path qw(make_path);
 use File::Spec;
 use Fcntl ();
@@ -155,7 +178,7 @@ sub put ($self, $key, $val, %opts) {
     my $tmp  = "$path.tmp$$." . unpack('H*', Lyn::Auth->random_bytes(8));
     sysopen(my $fh, $tmp, Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_EXCL(), 0600) or die "Cache write error: $!";
     binmode($fh, ':raw');
-    print $fh $JSON->encode({ val => $val, exp => $exp, ($opts{keep} ? (keep => 1) : ()) });
+    print $fh $JSON->encode({ key => "$key", val => $val, exp => $exp, ($opts{keep} ? (keep => 1) : ()) });
     close $fh or die "Cache write error: $!";
     rename($tmp, $path) or die "Cache write error: $!";
     $self->{writes}++;
@@ -234,6 +257,30 @@ sub flush ($self) {
     return 1;
 }
 
+sub _record ($self, $file) {
+    open my $fh, '<:raw', File::Spec->catfile($self->{dir}, $file) or return undef;
+    local $/;
+    my $rec = eval { $JSON->decode(<$fh> // '') };
+    return undef unless ref($rec) eq 'HASH';
+    return defined($rec->{exp}) && time() > $rec->{exp} ? undef : $rec;
+}
+
+# (a file written before Lyn 0.13 doesn't say its key, and isn't listed)
+sub entries ($self, $limit = 200) {
+    opendir my $dh, $self->{dir} or die "Cannot read the cache directory: $!\n";
+    my @out;
+    while (@out < $limit && defined(my $f = readdir $dh)) {
+        next unless $f =~ /\.cache\z/;
+        my $rec = $self->_record($f) or next;
+        next if $rec->{keep} || !defined $rec->{key};
+        push @out, { key => $rec->{key}, bytes => (-s File::Spec->catfile($self->{dir}, $f)) // 0, expires_at => $rec->{exp} };
+    }
+    closedir $dh;
+    return [ sort { $a->{key} cmp $b->{key} } @out ];
+}
+
+sub is_kept ($self, $key) { return (($self->_record(File::Basename::basename($self->_path($key))) // {})->{keep}) ? 1 : 0 }
+
 # Pure-Perl TCP RESP2 Redis client — zero CPAN dependencies!
 package Lyn::Cache::RedisStore;
 use v5.34;
@@ -269,7 +316,61 @@ sub put ($self, $key, $val, %opts) {
     } else {
         $self->command('SET', $k, $enc);
     }
+    $self->_keep($key, $opts{ttl}) if $opts{keep};
     return $val;
+}
+
+# The keys put with `keep => 1`, by the time they expire: a sorted set, so that the expired ones can be taken out
+sub _kept_name ($self) { return "$self->{prefix}lyn:kept" }
+
+sub _keep ($self, $key, $ttl) {
+    my $now = int(time());
+    $self->pipeline(
+        [ 'ZREMRANGEBYSCORE', $self->_kept_name, '-inf', $now - 1 ],
+        [ 'ZADD', $self->_kept_name, defined($ttl) && $ttl > 0 ? $now + int($ttl) + 1 : '+inf', $key ],
+    );
+    return;
+}
+
+# (the names a version before 0.13 kept without noting it)
+my $KEPT_NAMES = qr/\Alyn:(?:revoked|revoked-user|svc-nonce):/;
+
+sub is_kept ($self, $key) {
+    return 1 if $key =~ $KEPT_NAMES || $key eq 'lyn:kept';
+    return defined $self->command('ZSCORE', $self->_kept_name, $key) ? 1 : 0;
+}
+
+# Each key below the prefix that isn't kept, in lists of some hundred
+sub _each_batch ($self, $cb) {
+    my $prefix = $self->{prefix};
+    my %kept = map { $_ => 1 } @{ $self->command('ZRANGE', $self->_kept_name, 0, -1) // [] };
+    my $cursor = 0;
+    my %seen;
+    do {
+        ($cursor, my $names) = @{ $self->command('SCAN', $cursor, 'MATCH', ($prefix =~ s/([*?\[\]\\])/\\$1/gr) . '*', 'COUNT', 500) };
+        my @names = grep {
+            my $key = substr($_, length $prefix);
+            !$seen{$_}++ && !$kept{$key} && $key !~ $KEPT_NAMES && $key ne 'lyn:kept';
+        } @$names;
+        return if @names && !$cb->(\@names);
+    } while ($cursor ne '0');
+    return;
+}
+
+sub entries ($self, $limit = 200) {
+    my @names;
+    $self->_each_batch(sub ($some) { push @names, @$some; return @names < $limit });
+    splice @names, $limit if @names > $limit;
+    return [] unless @names;
+    my @info = $self->pipeline(map { ([ 'STRLEN', $_ ], [ 'PTTL', $_ ]) } @names);
+    my $now  = time();
+    my @out;
+    for my $name (@names) {
+        my ($bytes, $ttl) = splice @info, 0, 2;
+        next if $ttl == -2;    # (expired meanwhile)
+        push @out, { key => substr($name, length $self->{prefix}), bytes => $bytes, expires_at => $ttl < 0 ? undef : $now + $ttl / 1000 };
+    }
+    return [ sort { $a->{key} cmp $b->{key} } @out ];
 }
 
 sub remember ($self, $key, $cb, %opts) {
@@ -281,7 +382,9 @@ sub remember ($self, $key, $cb, %opts) {
 sub add ($self, $key, $val, %opts) {
     my $ttl = int($opts{ttl} // 0);
     my $res = $self->command('SET', $self->{prefix} . $key, $JSON->encode($val), 'NX', ($ttl > 0 ? ('EX', $ttl) : ()));
-    return defined($res) ? 1 : 0;
+    return 0 unless defined $res;
+    $self->_keep($key, $opts{ttl}) if $opts{keep};
+    return 1;
 }
 
 sub increment ($self, $key, $by = 1, %opts) {
@@ -292,9 +395,18 @@ sub increment ($self, $key, $by = 1, %opts) {
 }
 
 sub forget ($self, $key) { $self->command('DEL', $self->{prefix} . $key); return 1; }
-sub flush ($self)        { return 1; }
 
-sub command ($self, @parts) {
+# Deletes every key below the prefix, except the kept ones (see MemoryStore)
+sub flush ($self) {
+    die "Lyn::Cache: a RedisStore without a prefix can't be flushed: it would empty the whole Redis database\n" unless length $self->{prefix};
+    $self->_each_batch(sub ($names) { $self->command('DEL', @$names); return 1 });
+    return 1;
+}
+
+sub command ($self, @parts) { return ($self->pipeline(\@parts))[0] }
+
+# Several commands over one connection; their replies in order
+sub pipeline ($self, @commands) {
     my $sock = IO::Socket::INET->new(
         PeerHost => $self->{host},
         PeerPort => $self->{port},
@@ -310,10 +422,13 @@ sub command ($self, @parts) {
         _send_resp($sock, 'AUTH', $self->{password});
         _read_resp($sock);
     }
-    _send_resp($sock, @parts);
-    my $res = _read_resp($sock);
+    my @replies;
+    while (my @some = splice @commands, 0, 200) {    # (all at once, both sides could wait for the other to read)
+        _send_resp($sock, @$_) for @some;
+        push @replies, _read_resp($sock) for @some;
+    }
     close $sock;
-    return $res;
+    return @replies;
 }
 
 sub _send_resp ($sock, @args) {

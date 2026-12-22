@@ -26,6 +26,21 @@ sub register ($class, $name, $base_url, %opts) {
     return $REGISTRY{$name};
 }
 
+# The registered services as Lyn Studio lists them. A user name and password in a URL are masked.
+sub services ($class) {
+    return [ map {
+        my $svc = $REGISTRY{$_};
+        my $url = $svc->{url} =~ s{\A([a-z][a-z0-9+.-]*://)[^/?#]*\@}{$1\x{2022}\x{2022}\x{2022}\x{2022}\@}ir;
+        {
+            name           => $_,
+            url            => $url . $svc->{rpc_path},
+            timeoutSeconds => 10,
+            retries        => 0,
+            signed         => defined($svc->{secret}) && length($svc->{secret}) ? JSON::PP::true : JSON::PP::false,
+        };
+    } sort keys %REGISTRY ];
+}
+
 sub sign ($class, $body, $secret) {
     return hmac_sha256_hex("$body", "$secret");
 }

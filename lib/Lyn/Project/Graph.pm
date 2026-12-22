@@ -22,7 +22,7 @@ sub build ($class, $project) {
     my $root = $config->root;
     $root =~ s{/*\z}{/};
     my $display = sub ($path) { index($path, $root) == 0 ? substr($path, length($root)) : $path };
-    my $pages_dir = File::Spec->canonpath(File::Spec->catdir($config->ui_dir, 'pages'));
+    my $pages_dir = $project->_pages_dir;
 
     my (%files, @problems);
     for my $path (@{ $project->_discover_files }) {
@@ -57,8 +57,9 @@ sub build ($class, $project) {
             $route_of{ $c->{name} } = $c->{route}{path};
             $explicit = 1;
         }
+        next if !@$comps || !defined $pages_dir;
         my $rel = File::Spec->abs2rel($path, $pages_dir);
-        next if !@$comps || $rel =~ /\A\.\./;
+        next if $rel =~ /\A\.\./;
         my $base = basename($path, '.lynp');
         if ($base eq 'layout') {
             $is_layout{ $comps->[-1]{name} } = 1;
@@ -138,7 +139,7 @@ sub build ($class, $project) {
         }
     }
 
-    # What bootstrap.pl gives every request (Lyn::Context->define / set)
+    # What app/boot.pl gives every request (Lyn::Context->define / set)
     my $boot = $config->bootstrap;
     if (defined $boot && -f $boot && open(my $fh, '<:encoding(UTF-8)', $boot)) {
         my $src = do { local $/; <$fh> };

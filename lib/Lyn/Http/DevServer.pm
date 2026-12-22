@@ -39,7 +39,7 @@ sub new ($class, %opts) {
     return bless {
         app   => $opts{app}  // die("DevServer requires app => \$psgi_or_lyn_app"),
         host  => $opts{host} // '127.0.0.1',
-        port  => defined($opts{port}) ? int($opts{port}) : 8083,
+        port  => defined($opts{port}) ? int($opts{port}) : 8080,
         quiet => $opts{quiet} ? 1 : 0,
         sock  => undef,
         # Request limits: one slow or huge client must not pin the single-threaded dev server. `timeout` is for a
@@ -223,7 +223,11 @@ sub _parse_head ($self, $c) {
         my ($k, $v) = (lc($1), $2);
         # Chunked bodies are not supported by this dev server: refuse rather than mis-frame
         return 501 if $k eq 'transfer-encoding';
-        next if $k =~ /_/;    # would look the same as the name with a "-" in the environment
+        # (a name with _ would look the same as the one with - in the environment: kept apart, for LocalVisitor)
+        if ($k =~ /_/) {
+            push @{ $env{'lyn.other_headers'} }, [ $k, $v ];
+            next;
+        }
         my $ek = $k eq 'content-type' || $k eq 'content-length' ? uc($k) : 'HTTP_' . uc($k);
         $ek =~ tr/-/_/;
         if ($k eq 'content-length') {

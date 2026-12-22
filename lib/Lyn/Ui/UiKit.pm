@@ -68,10 +68,8 @@ sub find ($class, $name) {
     return undef;
 }
 
-# Default install target for a project: `<ui_dir>/components`
-sub components_dir ($class, $config) {
-    return File::Spec->catdir($config->ui_dir, 'components');
-}
+# Default install target for a project: lyn.json's "components", ui/components unless set
+sub components_dir ($class, $config) { return $config->components_dir }
 
 # Copies a built-in component into $dest_dir; returns the written path
 sub add ($class, $component, $dest_dir, %opts) {

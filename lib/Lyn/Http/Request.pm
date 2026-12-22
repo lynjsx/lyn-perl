@@ -10,6 +10,7 @@ use Socket ();
 use Lyn::Errors;
 use Lyn::Json;
 use Lyn::Http::UploadedFile;
+use Lyn::Http::LocalVisitor;
 
 # Request JSON: nesting is bounded so a deeply nested body can't exhaust the stack or CPU
 our $MAX_JSON_DEPTH = 64;
@@ -26,6 +27,8 @@ sub new ($class, %opts) {
         path         => $opts{path} // '/',
         query_string => $opts{query_string} // '',
         headers      => $headers,
+        # [name, value] of headers a server keeps out of `headers`: names with _, the same as with - in an environment
+        other_headers => $opts{other_headers} // [],
         raw_body     => $opts{body} // '',
         remote_addr  => $opts{remote_addr} // '127.0.0.1',
         user         => $opts{user},
@@ -95,6 +98,7 @@ sub from_psgi ($class, $env, %opts) {
         path         => $env->{PATH_INFO}      // '/',
         query_string => $env->{QUERY_STRING}   // '',
         headers      => \%headers,
+        other_headers => $env->{'lyn.other_headers'},
         body         => $body,
         remote_addr  => $env->{REMOTE_ADDR}    // '',
         user         => $env->{'lyn.user'},
@@ -111,14 +115,12 @@ sub remote_addr ($self)  { $self->{remote_addr} }
 # The address that opened the connection: remote_addr() unless a trusted proxy named the client
 sub peer_addr ($self)    { $self->{peer_addr} // $self->{remote_addr} }
 sub headers ($self)      { $self->{headers} }
+sub other_headers ($self) { $self->{other_headers} }
 sub body_too_large ($self) { $self->{body_too_large} }
 
-# True when a forwarding header shows that a reverse proxy or tunnel relays the request for somebody else. Anyone
-# can send these headers, so they may only ever take access away.
-my @PROXY_HEADERS = qw(forwarded via x-forwarded-for x-forwarded-host x-forwarded-proto x-forwarded-port
-    x-forwarded-server x-real-ip x-client-ip x-cluster-client-ip true-client-ip cf-connecting-ip fastly-client-ip
-    x-original-forwarded-for x-original-host);
-sub is_proxied ($self) { (grep { defined $self->{headers}{$_} } @PROXY_HEADERS) ? 1 : 0 }
+# True when a header shows that a reverse proxy or tunnel relays the request for somebody else (see
+# Lyn::Http::LocalVisitor). Anyone can send such headers, so they may only ever take access away.
+sub is_proxied ($self) { defined(Lyn::Http::LocalVisitor->proxy_header($self)) ? 1 : 0 }
 
 # `trusted_proxies` (addresses or CIDR ranges): when the peer is one of them, the client is the last
 # X-Forwarded-For address that is not a trusted proxy itself, and X-Forwarded-Proto gives the scheme. The entries

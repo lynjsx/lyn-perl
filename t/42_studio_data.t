@@ -29,12 +29,18 @@ my $PAGE = "sub Home() { return <h1>Hi</h1>; }\n";
 
 sub app () { my $dir = app_dir('ui/pages/index.lynp' => $PAGE); return (Lyn::Http::App->from_dir($dir, dev => 1), $dir) }
 
+# (a test that dies leaves none of them behind)
+my (@STARTED, $SELF);
+BEGIN { $SELF = $$ }
+sub stop ($pid) { return unless grep { $_ == $pid } @STARTED; kill 'TERM', $pid; waitpid $pid, 0; @STARTED = grep { $_ != $pid } @STARTED }
+END { if ($$ == $SELF) { local $?; stop($_) for @STARTED } }
+
 # As much of Redis as Lyn::Cache::RedisStore uses. Returns (port, pid).
 sub redis () {
     my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 16) or die $!;
     my $port = $server->sockport;
     my $pid  = fork // die $!;
-    return ($port, $pid) if $pid;
+    if ($pid) { push @STARTED, $pid; return ($port, $pid) }
     alarm 60;    # (it ends, whatever becomes of the test)
     my (%kv, %exp, %kept, @scan);
     my $bulk = sub ($v) { defined $v ? '$' . length($v) . "\r\n$v\r\n" : "\$-1\r\n" };
@@ -113,8 +119,7 @@ subtest 'a cache in memory, in files, in Redis' => sub {
         is(Lyn::Cache->within_limit('ключ', 1, 60), $kind eq 'MemoryStore' ? undef : 1, 'counting for several processes') and Lyn::Cache->within_limit('ключ', 1, 60);
         is(Lyn::Cache->within_limit('ключ', 1, 60), $kind eq 'MemoryStore' ? undef : 0, 'where they share it');
     }
-    kill 'TERM', $pid;
-    waitpid $pid, 0;
+    stop($pid);
     my ($app) = app();
     Lyn::Cache->use_store($store{RedisStore});
     my ($status, $c) = studio($app, 'cache');

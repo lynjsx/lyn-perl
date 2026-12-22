@@ -8,6 +8,7 @@
 use strict;
 use warnings;
 use Devel::Cover::DB;
+use File::Find qw(find);
 
 my $dir = shift @ARGV // die "usage: coverage.pl <cover_db> [--min N] [--file path=N] [--missing path]\n";
 my ($min, %file_min, %missing);
@@ -23,7 +24,7 @@ my $db = Devel::Cover::DB->new(db => $dir);
 $db = $db->merge_runs->cover if $db->can('merge_runs');
 my %lines;
 for my $file ($db->items) {
-    my ($rel) = $file =~ m{((?:\A|(?<=/))lib/Lyn(?:/|\.).*\.pm)\z};
+    my ($rel) = $file =~ m{((?:\A|(?<=/))lib/Lyn(?:/.*)?\.pm)\z};
     next unless defined $rel;
     my $statements = $db->file($file)->statement or next;
     for my $line ($statements->items) {
@@ -34,6 +35,8 @@ for my $file ($db->items) {
 }
 
 my ($all, $all_hit, @below) = (0, 0);
+# (a module no test loads isn't in the database at all: without this it would count for nothing)
+find({ no_chdir => 1, wanted => sub { push @below, "$_ is loaded by no test" if /\.pm\z/ && !$lines{$_} } }, 'lib') if defined $min && -d 'lib';
 for my $file (sort keys %lines) {
     my @lines = keys %{ $lines{$file} };
     my $hit   = grep { $lines{$file}{$_} } @lines;

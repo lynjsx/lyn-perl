@@ -41,6 +41,15 @@ sub value_to_json {
     return defined($text) ? $text : $self->SUPER::value_to_json($value);
 }
 
+# The text as characters, marked as such: what sends it writes UTF-8 for text that is marked, and takes other text for
+# bytes. (A newer JSON::PP doesn't mark text whose characters all fit in a byte, such as "Zo\xeb".)
+sub encode {
+    my ($self, $data) = @_;
+    my $text = $self->SUPER::encode($data);
+    utf8::upgrade($text) unless $self->get_utf8;
+    return $text;
+}
+
 # A Lyn::Json::Pairs keeps the order it was made with; a hash has none
 sub object_to_json {
     my ($self, $obj) = @_;

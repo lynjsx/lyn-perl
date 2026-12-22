@@ -51,3 +51,36 @@ jobs:
         run: node t/js/live_tabs.mjs
       - name: Tests
         run: prove -l t
+
+  # The same suite once more, counting which lines of lib/ it runs. It fails when less of the library is tested than the
+  # number below, which is just under what was measured: raise it when more is.
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: shogo82148/actions-setup-perl@5ea674d4659deeadfc66a192e90a239404c012f2 # v1.44.6
+        with:
+          perl-version: '5.38'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: sqlite3 command-line tool
+        run: |
+          if ! command -v sqlite3 >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y sqlite3
+          fi
+          sqlite3 -version
+      - name: Dependencies
+        run: |
+          cpanm --notest --installdeps .
+          cpanm --notest DBI DBD::SQLite Devel::Cover
+      - name: Tests, with coverage
+        run: prove -l -j3 t
+        env:
+          HARNESS_PERL_SWITCHES: '-MDevel::Cover=-db,cover_db,-silent,1,-select,/lib/Lyn,-ignore,^t/,-coverage,statement'
+      - name: At least 97% of the lines of lib/
+        run: perl tools/coverage.pl cover_db --min 97 2>/dev/null

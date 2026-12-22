@@ -303,10 +303,10 @@ sub _parse_perl_messages ($text, $label) {
 sub _run_perl_check ($self, $code, $path) {
     my @inc = grep { !ref($_) && length($_) } @INC;
     if (defined $path) {
-        # Let the file's own app modules resolve: <app>/lib and <app>/local/lib/perl5 (Carton)
+        # Let the file's own app modules resolve: <app>/app, <app>/lib and <app>/local/lib/perl5 (Carton)
         my $root = _app_root(dirname($path));
         if (defined $root) {
-            for my $d (File::Spec->catdir($root, 'local', 'lib', 'perl5'), File::Spec->catdir($root, 'lib')) {
+            for my $d (File::Spec->catdir($root, 'local', 'lib', 'perl5'), File::Spec->catdir($root, 'lib'), File::Spec->catdir($root, 'app')) {
                 unshift @inc, $d if -d $d;
             }
         }

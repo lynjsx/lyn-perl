@@ -7,6 +7,8 @@ no warnings 'experimental::signatures';
 
 # The values read from .env files by load(), for Studio's .env view (the process environment is not in here)
 my %LOADED;
+# The ones of them that load() put into the process environment
+my %FROM_FILE;
 
 sub load ($class, $path = '.env', %opts) {
     my $overwrite = $opts{overwrite} ? 1 : 0;
@@ -40,7 +42,8 @@ sub load ($class, $path = '.env', %opts) {
 
         $loaded{$k} = $v;
         $LOADED{$k} = $v;
-        $ENV{$k} = $v if $overwrite || !exists $ENV{$k};
+        next unless $overwrite || !exists $ENV{$k};
+        $ENV{$k} = $FROM_FILE{$k} = $v;
     }
     close $fh;
     return \%loaded;
@@ -53,7 +56,7 @@ sub loaded ($class, $key) { defined($key) ? $LOADED{$key} : undef }
 sub loaded_keys ($class) { [ sort keys %LOADED ] }
 
 # Forgets what load() read (for tests); %ENV is left as it is.
-sub reset_loaded ($class) { %LOADED = (); return; }
+sub reset_loaded ($class) { %LOADED = %FROM_FILE = (); return; }
 
 # Hides the middle of a value, keeping a few characters at each end so two values can be told apart:
 # under 8 characters it is hidden whole, 8-15 keep 2 at each end, 16 or more keep 4. By character, so a
@@ -86,10 +89,14 @@ sub bool ($class, $key, $default = 0) {
 # Production detection shared by Config, Auth and Studio. An explicit LYN_ENV always wins; otherwise the
 # conventional PSGI / Mojolicious signals (PLACK_ENV=deployment|production, MOJO_MODE=production) count.
 # `prod` counts as production too: read as development it would turn on detailed errors and the dev tools.
+# A .env file can say "production", but not that a server which says so isn't: a .env copied from a developer's
+# computer (APP_ENV=development) must not open the dev tools under Starman, which sets PLACK_ENV=deployment.
 sub is_production ($class = __PACKAGE__) {
-    for my $val (@ENV{qw(LYN_ENV APP_ENV)}) {
+    for my $key (qw(LYN_ENV APP_ENV)) {
+        my $val = $ENV{$key};
         next unless defined($val) && length($val);
-        return $val =~ /\A\s*prod(?:uction)?\s*\z/i ? 1 : 0;
+        return 1 if $val =~ /\A\s*prod(?:uction)?\s*\z/i;
+        return 0 unless defined $FROM_FILE{$key} && $FROM_FILE{$key} eq $val;
     }
     my $plack = lc($ENV{PLACK_ENV} // '');
     return 1 if $plack eq 'deployment' || $plack eq 'production';

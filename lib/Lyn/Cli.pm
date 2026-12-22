@@ -22,12 +22,22 @@ use Lyn::Ui::UiKit;
 use Lyn::Ui::Scaffold;
 use POSIX ();
 
+# What bin/lynp runs: a command's exit code. A problem is one line on STDERR, and 1.
+sub main ($class, @argv) { return $class->_or_say(sub { $class->run(@argv) }) }
+
+sub _or_say ($class, $call) {
+    my $rc = eval { $call->() };
+    return $rc if defined $rc;
+    warn 'Error: ' . ("$@" =~ s/\s+\z//r) . "\n";
+    return 1;
+}
+
 sub run ($class, @argv) {
     my $cmd = shift @argv // 'help';
 
     return $class->_cmd_version()       if $cmd eq 'version' || $cmd eq '--version' || $cmd eq '-v';
     return $class->_cmd_help()          if $cmd eq 'help'    || $cmd eq '--help'    || $cmd eq '-h';
-    return $class->_cmd_new(@argv)      if $cmd eq 'new';
+    return $class->_or_say(sub { $class->_cmd_new(@argv) })      if $cmd eq 'new';
     return $class->_cmd_serve(@argv)    if $cmd eq 'serve';
     return $class->_cmd_check(@argv)    if $cmd eq 'check';
     return $class->_cmd_list(@argv)     if $cmd eq 'list';
@@ -42,16 +52,16 @@ sub run ($class, @argv) {
     return $class->_cmd_queue_failed(@argv)  if $cmd eq 'queue:failed';
     return $class->_cmd_queue_retry(@argv)   if $cmd eq 'queue:retry';
     return $class->_cmd_lsp(@argv)          if $cmd eq 'lsp';
-    return $class->_ui(\&_cmd_ui_list, @argv)    if $cmd eq 'ui:list';
-    return $class->_ui(\&_cmd_ui_add, @argv)     if $cmd eq 'ui:add';
-    return $class->_ui(\&_cmd_ui_export, @argv)  if $cmd eq 'ui:export';
-    return $class->_ui(\&_cmd_ui_install, @argv) if $cmd eq 'ui:install';
-    return $class->_ui(\&_cmd_make_crud, @argv)  if $cmd eq 'make:crud';
-    return $class->_ui(\&_cmd_make_model, @argv)       if $cmd eq 'make:model';
-    return $class->_ui(\&_cmd_make_migration, @argv)   if $cmd eq 'make:migration';
-    return $class->_ui(\&_cmd_migrate, @argv)          if $cmd eq 'migrate';
-    return $class->_ui(\&_cmd_migrate_status, @argv)   if $cmd eq 'migrate:status';
-    return $class->_ui(\&_cmd_migrate_rollback, @argv) if $cmd eq 'migrate:rollback';
+    return $class->_or_say(sub { $class->_cmd_ui_list(@argv) })    if $cmd eq 'ui:list';
+    return $class->_or_say(sub { $class->_cmd_ui_add(@argv) })     if $cmd eq 'ui:add';
+    return $class->_or_say(sub { $class->_cmd_ui_export(@argv) })  if $cmd eq 'ui:export';
+    return $class->_or_say(sub { $class->_cmd_ui_install(@argv) }) if $cmd eq 'ui:install';
+    return $class->_or_say(sub { $class->_cmd_make_crud(@argv) })  if $cmd eq 'make:crud';
+    return $class->_or_say(sub { $class->_cmd_make_model(@argv) })       if $cmd eq 'make:model';
+    return $class->_or_say(sub { $class->_cmd_make_migration(@argv) })   if $cmd eq 'make:migration';
+    return $class->_or_say(sub { $class->_cmd_migrate(@argv) })          if $cmd eq 'migrate';
+    return $class->_or_say(sub { $class->_cmd_migrate_status(@argv) })   if $cmd eq 'migrate:status';
+    return $class->_or_say(sub { $class->_cmd_migrate_rollback(@argv) }) if $cmd eq 'migrate:rollback';
 
     warn "Unknown lynp command: $cmd\n";
     $class->_cmd_help();
@@ -89,7 +99,7 @@ Usage:
   lynp ui:install <bundle.lyn-ui.json> [dir] [--force]     Install a shared bundle into ui/components/
   lynp make:crud <Model> [dir] [--fields=title:string,price:float,notes:text:nullable] [--virtual] [--auth] [--force]
                                                            Generate a database-backed CRUD page in ui/pages/
-  lynp make:model <Model> [dir] [--migration]              Create lib/<Model>.pm (and the migration of its table)
+  lynp make:model <Model> [dir] [--migration]              Create app/<Model>.pm (and the migration of its table)
   lynp make:migration <name> [dir]                         Create database/migrations/<time>_<name>.pl
   lynp migrate [dir]                                       Run the migrations not run yet
   lynp migrate:status [dir]                                List the migrations and whether they ran
@@ -100,93 +110,17 @@ HELP
 }
 
 sub _cmd_new ($class, @argv) {
-    my $target = shift @argv;
-    unless (defined $target && length($target)) {
+    my ($target, @more) = @argv;
+    unless (defined $target && length($target) && $target !~ /\A-/ && !@more) {
         warn "Usage: lynp new <directory>\n";
         return 1;
     }
-    my $root = File::Spec->rel2abs($target);
-    make_path(
-        File::Spec->catdir($root, 'ui', 'pages'),
-        File::Spec->catdir($root, 'public'),
-    );
-
-    _write_new(File::Spec->catfile($root, 'lyn.json'), encode_json({
-        title      => 'My Lyn Perl App',
-        navigation => 'spa',
-        dev        => JSON::PP::true,
-        studio     => JSON::PP::true,
-    }) . "\n");
-
-    _write_new(File::Spec->catfile($root, 'app.psgi'), <<'PSGI');
-# The app: `lynp serve` runs this file, as plackup, Starman or any PSGI server does. Middleware goes here.
-use v5.34;
-use strict;
-use warnings;
-use feature 'signatures';
-no warnings 'experimental::signatures';
-use Cwd qw(abs_path);
-use File::Basename qw(dirname);
-use Lyn::Http::App;
-
-my $app = Lyn::Http::App->from_dir(dirname(abs_path(__FILE__)));
-
-# $app->use(Lyn::Auth->session_middleware(...));
-# $app->use(sub ($req, $next) { my $res = $next->($req); $res->set_header('X-Frame-Options', 'DENY'); $res });
-
-$app->to_psgi;
-PSGI
-
-    _write_new(File::Spec->catfile($root, 'public', 'style.css'), <<'CSS');
-body { font-family: system-ui, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
-main { max-width: 720px; margin: 48px auto; padding: 0 20px; }
-.card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 20px; }
-button { background: #6366f1; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; cursor: pointer; font-weight: 600; }
-a { color: #93c5fd; }
-CSS
-
-    _write_new(File::Spec->catfile($root, 'ui', 'pages', 'layout.lynp'), <<'LAYOUT');
-sub Layout($children = '') {
-    return (
-        <html lang="en">
-        <head>
-            <meta charset="utf-8" />
-            <meta name="viewport" content="width=device-width, initial-scale=1" />
-            <title>My Lyn Perl App</title>
-            <link rel="stylesheet" href="/style.css" />
-        </head>
-        <body>
-            <main>{$children}</main>
-        </body>
-        </html>
-    );
-}
-LAYOUT
-
-    _write_new(File::Spec->catfile($root, 'ui', 'pages', 'index.lynp'), <<'INDEX');
-sub double_on_server($n) {
-    return $n * 2;
-}
-
-sub Home() {
-    my $count = state(1);
-    Page->title("Lyn Perl — Count $count");
-
-    return (
-        <section class="card">
-            <h1>Hello from Lyn Perl (.lynp)</h1>
-            <p>Count: <strong>{$count}</strong></p>
-            <button onClick={sub { $count++; }}>+1 (Client)</button>
-            {" "}
-            <button onClick={sub { $count = double_on_server($count); }}>x2 (Perl RPC)</button>
-            <p><a href="/_lyn/studio" data-reload>Open Lyn Studio &rarr;</a></p>
-        </section>
-    );
-}
-INDEX
-
-    print "Created Lyn Perl app in $root\n";
-    print "Run: lynp serve $target\n";
+    require Lyn::Cli::NewApp;
+    my $app = Lyn::Cli::NewApp->create($target);
+    print "Created Lyn Perl app in $app->{root}\n";
+    print "  + $_\n" for @{ $app->{created} };
+    print "Kept existing $_\n" for @{ $app->{kept} };
+    print 'Run: lynp serve ' . ($target =~ m{\A[\w./~+-]+\z} ? $target : "'" . $target =~ s/'/'\\''/gr . "'") . "\n";
     return 0;
 }
 
@@ -194,12 +128,14 @@ sub _cmd_serve ($class, @argv) {
     my ($dir, $port, $host, $split) = ('.', undef, undef, undef);
     while (@argv) {
         my $a = shift @argv;
-        if ($a eq '--port' || $a eq '-p')    { $port  = shift @argv; }
-        elsif ($a eq '--host' || $a eq '-h') { $host  = shift @argv; }
-        elsif ($a =~ /\A--(?:split|only)=(.+)\z/) { $split = $1; }
-        elsif ($a eq '--split' || $a eq '--only') { $split = shift @argv; }
-        else                                 { $dir   = $a; }
+        if ($a =~ /\A(?:--port|-p)(?:=(.*))?\z/s)       { $port  = $1 // shift @argv; }
+        elsif ($a =~ /\A(?:--host|-h)(?:=(.*))?\z/s)    { $host  = $1 // shift @argv; }
+        elsif ($a =~ /\A--(?:split|only)(?:=(.*))?\z/s) { $split = $1 // shift @argv; }
+        else                                            { $dir   = $a; }
     }
+    die "--port must be a number from 1 to 65535 (or 0 for any free port)\n"
+        if defined $port && ($port !~ /\A[0-9]{1,5}\z/ || $port > 65_535);
+    die "There is no folder $dir\n" unless -d $dir;
     # Before the app is built: an `api` node reads its role to require signed calls (and a secret in production)
     if (defined $split) {
         $ENV{LYN_SPLIT_ROLE} = $split;
@@ -208,9 +144,10 @@ sub _cmd_serve ($class, @argv) {
     # The app's own app.psgi when it has one (its middleware, sessions...), otherwise the app as from_dir builds it
     my ($app, $config) = _serve_app($dir);
     my $srv = Lyn::Http::DevServer->new(
-        app  => $app,
-        host => $host // $config->host,
-        port => defined($port) ? int($port) : $config->port,
+        app   => $app,
+        host  => $host // $config->host,
+        port  => defined($port) ? int($port) : $config->port,
+        tools => [ $config->dev ? ($config->studio ? 'studio' : (), $config->admin ? 'admin' : ()) : () ],
     );
     $srv->run;
     return 0;
@@ -419,6 +356,7 @@ sub _cmd_compile ($class, @argv) {
 sub _cmd_cache ($class, @argv) {
     my $dir  = shift @argv // '.';
     my $proj = Lyn::Project->new(Lyn::Config->load($dir))->load;
+    die "nothing was cached: put lyn.json right first\n" if @{ $proj->config->problems };    # (named already)
     my $n    = $proj->write_cache;
     print "Cached $n compiled .lynp file(s) into " . $proj->config->cache_dir . "\n";
     return 0;
@@ -435,16 +373,6 @@ sub _cmd_clear ($class, @argv) {
 sub _cmd_lsp ($class, @argv) {
     Lyn::Lsp::Server->new->run;
     return 0;
-}
-
-# UI kit commands report problems as one line on STDERR and exit 1
-sub _ui ($class, $cmd, @argv) {
-    my $rc = eval { $cmd->($class, @argv) };
-    return $rc if defined $rc;
-    my $err = "$@";
-    $err =~ s/\s+\z//;
-    warn "Error: $err\n";
-    return 1;
 }
 
 sub _parse_flags (@argv) {
@@ -478,29 +406,25 @@ sub _cmd_make_crud ($class, @argv) {
         return 1;
     }
     my $config = Lyn::Config->load($pos->[1] // '.');
-
-    # Without --fields the columns come from the database, so connect the way the app does (its bootstrap.pl)
+    my $pages  = $config->pages_dir // die "this project has no pages folder (\"pages\": false in lyn.json)\n";
     my $fields = defined($flags->{fields}) ? Lyn::Ui::Scaffold->parse_fields($flags->{fields}) : undef;
-    if (!$fields || !@$fields) {
-        my $boot = $config->bootstrap;
-        if (defined($boot) && -f $boot) {
-            local $@;
-            my $r = do $boot;
-            if (!defined($r) && ($@ || $!)) {
-                my $why = $@ || "$!";
-                $why =~ s/\s+\z//;
-                warn "Warning: could not run $boot to read the table's columns:\n  $why\n";
-            }
-        }
+
+    # The app as it runs: its database (without --fields the columns come from there), and the names it has already
+    my $project = Lyn::Project->new($config);
+    if (!eval { $project->load; 1 }) {
+        my $why = "$@" =~ s/\s+\z//r;
+        warn "Warning: could not run the app" . ($fields && @$fields ? '' : " to read the table's columns") . ":\n  $why\n";
+        undef $project;
     }
 
     my $res = Lyn::Ui::Scaffold->generate_crud(
         $model,
-        pages_dir => File::Spec->catdir($config->ui_dir, 'pages'),
+        pages_dir => $pages,
         fields    => $fields,
         virtual   => $flags->{virtual},
         auth      => $flags->{auth},
         overwrite => $flags->{force},
+        project   => $project,
     );
     print "Generated CRUD page: $res->{path}\n";
     print "  Route:     $res->{route}\n";
@@ -511,25 +435,23 @@ sub _cmd_make_crud ($class, @argv) {
     print "  Access:    " . ($flags->{auth} ? 'signed-in users only (auth())' : 'anyone who can open the page (add --auth to require sign-in)') . "\n";
     if ($res->{guessed_fields}) {
         warn "\nWarning: no columns found for table '$res->{table}', so the page uses placeholder fields (name, status).\n"
-           . "  Create the table first (and register the database in bootstrap.pl), then run again with --force,\n"
+           . "  Create the table first (lynp make:migration, lynp migrate), then run again with --force,\n"
            . "  or list the fields yourself: lynp make:crud $model --fields=title:string,done:bool --force\n";
     }
     return 0;
 }
 
-# (migrator, migrations folder) of the app in $dir, connected the way it connects: by its bootstrap.pl
+# (migrator, migrations folder) of the app in $dir, connected the way it connects: by app/boot.pl or lyn.json's database
 sub _migrator ($dir) {
     my $config = Lyn::Config->load($dir // '.');
     my $proj = Lyn::Project->new($config);
     $proj->_use_app_lib;
     $proj->_run_bootstrap;
     require Lyn::Db;
-    die "no database: register one in bootstrap.pl (Lyn::Db->register(sub { Lyn::Db->connect('storage/app.sqlite3') }))\n"
+    die "no database: set \"database\" in lyn.json (\"database/app.sqlite\"), or connect one in app/boot.pl\n"
         unless Lyn::Db->has_connection;
-    return (Lyn::Db::Migrator->new, _migrations_dir($config));
+    return (Lyn::Db::Migrator->new, $config->migrations_dir);
 }
-
-sub _migrations_dir ($config) { return File::Spec->catdir($config->root, 'database', 'migrations') }
 
 sub _cmd_migrate ($class, @argv) {
     my ($pos) = _parse_flags(@argv);
@@ -545,7 +467,7 @@ sub _cmd_migrate_status ($class, @argv) {
     my ($m, $path) = _migrator($pos->[0]);
     my $list = $m->status($path);
     print "Migrations (" . scalar(@$list) . "):\n";
-    printf "  %-8s %s%s\n", $_->{ran} ? "batch $_->{batch}" : 'pending', $_->{name}, $_->{missing} ? '  (not in database/migrations)' : ''
+    printf "  %-8s %s%s\n", $_->{ran} ? "batch $_->{batch}" : 'pending', $_->{name}, $_->{missing} ? '  (its file is gone)' : ''
         for @$list;
     return 0;
 }
@@ -573,7 +495,7 @@ sub _cmd_make_migration ($class, @argv) {
 }
 
 sub _make_migration ($config, $name) {
-    my $dir = _migrations_dir($config);
+    my $dir = $config->migrations_dir;
     make_path($dir);
     my ($up, $down);
     if ($name =~ /\Acreate_(\w+?)(?:_table)?\z/i) {
@@ -620,7 +542,9 @@ sub _cmd_make_model ($class, @argv) {
     my $config = Lyn::Config->load($pos->[1] // '.');
     my @parts  = split /::/, $model;
     my $table  = Lyn::Ui::Scaffold::_snake(Lyn::Ui::Scaffold::_pluralize($parts[-1]));
-    my $file   = File::Spec->catfile($config->root, 'lib', @parts) . '.pm';
+    # In app/, or in lib/ where an app from before v0.13 has its modules
+    my ($app, $lib, $boot) = map { File::Spec->catfile($config->root, $_) } qw(app lib bootstrap.pl);
+    my $file   = File::Spec->catfile(!-d $app && (-d $lib || -f $boot) ? $lib : $app, @parts) . '.pm';
     die "$file exists already (--force overwrites it)\n" if -e $file && !$flags->{force};
     make_path(File::Basename::dirname($file));
     _write($file, <<"MODEL");
@@ -670,7 +594,7 @@ sub _cmd_ui_export ($class, @argv) {
     my %meta = (name => $name, out => $out);
     $meta{$_} = $flags->{$_} for grep { defined $flags->{$_} } qw(version author description license);
     $meta{tags} = [ grep { length } map { s/^\s+|\s+$//gr } split /,/, $flags->{tags} ] if defined $flags->{tags};
-    my $bundle = Lyn::Ui::UiKit->export($file, %meta);
+    my $bundle = Lyn::Ui::UiKit->export($file, %meta, components => _components('.'));
     print "Exported shareable UI bundle: $out\n";
     print '  Components: ' . join(', ', @{ $bundle->{components} }) . "\n";
     return 0;
@@ -683,20 +607,25 @@ sub _cmd_ui_install ($class, @argv) {
         warn "Usage: lynp ui:install <bundle.lyn-ui.json> [dir] [--force]\n";
         return 1;
     }
-    my $dest = Lyn::Ui::UiKit->components_dir(Lyn::Config->load($pos->[1] // '.'));
-    my $path = Lyn::Ui::UiKit->install($bundle, $dest, overwrite => $flags->{force});
+    my $config = Lyn::Config->load($pos->[1] // '.');
+    my $path   = Lyn::Ui::UiKit->install($bundle, Lyn::Ui::UiKit->components_dir($config),
+        overwrite => $flags->{force}, components => [ keys %{ _components($config) } ]);
     print "Installed UI component: $path\n";
     print "Review installed code before running it: bundles from others execute in your app.\n";
     return 0;
 }
 
-# For `lynp new`: never over a file that is there already
-sub _write_new ($path, $content) {
-    if (-e $path || -l $path) {
-        print "Kept existing $path\n";
-        return;
+# The components of the project (name => file), for the ones a bundle needs. Read from the files: nothing is run.
+sub _components ($config) {
+    $config = Lyn::Config->load($config) unless ref $config;
+    my %found;
+    for my $file (@{ Lyn::Project->new($config)->_discover_files }) {
+        open my $fh, '<:raw', $file or next;
+        while (my $line = <$fh>) {
+            $found{$1} //= $file if $line =~ /\A\s*sub\s+([A-Z]\w*)/;
+        }
     }
-    _write($path, $content);
+    return \%found;
 }
 
 sub _write ($path, $content) {

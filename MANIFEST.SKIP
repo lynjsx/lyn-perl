@@ -29,4 +29,6 @@
 ^dist/
 ^coverage/
 ^MANIFEST\.SKIP$
+^tools/
+^cov-[\w-]+/
 \.DS_Store$

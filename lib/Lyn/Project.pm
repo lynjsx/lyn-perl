@@ -111,6 +111,8 @@ sub _run_boot_file ($self, $again) {
     my $abs = File::Spec->rel2abs($boot);
     my $ok = do $abs;
     die "Bootstrap $boot failed: " . ($@ || $!) unless defined $ok;
+    # Production always wins, also when it is the .env file app/boot.pl loads that says so (APP_ENV=production)
+    @{ $self->{config} }{qw(dev studio)} = (0, 0) if Lyn::Env->is_production;
     return;
 }
 

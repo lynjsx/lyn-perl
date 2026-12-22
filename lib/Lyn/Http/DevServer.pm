@@ -41,6 +41,8 @@ sub new ($class, %opts) {
         host  => $opts{host} // '127.0.0.1',
         port  => defined($opts{port}) ? int($opts{port}) : 8080,
         quiet => $opts{quiet} ? 1 : 0,
+        # The developer's pages this app has, to name at the start
+        tools => $opts{tools} // [qw(studio admin)],
         sock  => undef,
         # Request limits: one slow or huge client must not pin the single-threaded dev server. `timeout` is for a
         # whole request to arrive, and for the client to take each next part of the answer.
@@ -53,16 +55,29 @@ sub new ($class, %opts) {
 }
 
 sub listen ($self) {
+    die $self->_in_use if $self->{port} && _answers($self->{host}, $self->{port});
     my $sock = IO::Socket::INET->new(
         LocalHost => $self->{host},
         LocalPort => $self->{port},
         Proto     => 'tcp',
         Listen    => 64,
         ReuseAddr => 1,
-    ) or die "Cannot bind $self->{host}:$self->{port}: $!";
+    ) or die $!{EADDRINUSE} ? $self->_in_use : "Cannot bind $self->{host}:$self->{port}: $!\n";
     $self->{sock} = $sock;
     $self->{port} = $sock->sockport;
     return $self;
+}
+
+sub _in_use ($self) {
+    my $next = $self->{port} < 65_535 ? $self->{port} + 1 : 8081;
+    return "Port $self->{port} is already in use on $self->{host}, perhaps by another `lynp serve`. Stop that program, or choose another port: --port $next\n";
+}
+
+# Whether a program listens there already. (Two can share a port when one of them has it for every address: a browser
+# would get to the wrong one.)
+sub _answers ($host, $port) {
+    my $at = $host eq '0.0.0.0' ? '127.0.0.1' : $host;
+    return IO::Socket::INET->new(PeerHost => $at, PeerPort => $port, Proto => 'tcp', Timeout => 1) ? 1 : 0;
 }
 
 sub port ($self) { $self->{port} }
@@ -75,8 +90,11 @@ sub run ($self, %opts) {
 
     if (!$self->{quiet}) {
         print "Lyn Perl dev server listening on http://$self->{host}:$self->{port}\n";
-        print "Lyn Studio available at        http://$self->{host}:$self->{port}/_lyn/studio\n";
-        print "Lyn Admin UI:                  http://$self->{host}:$self->{port}/_lyn/admin\n";
+        # Both are for this computer: with --host 0.0.0.0 (a phone on the network), open them at localhost
+        my $here = $self->{host} eq '0.0.0.0' ? 'localhost' : $self->{host};
+        my %tool = map { $_ => 1 } @{ $self->{tools} };
+        print "Lyn Studio available at        http://$here:$self->{port}/_lyn/studio\n" if $tool{studio};
+        print "Lyn Admin UI:                  http://$here:$self->{port}/_lyn/admin\n"  if $tool{admin};
     }
 
     my $max_reqs = $opts{max_requests} // 0;

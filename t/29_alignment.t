@@ -867,7 +867,7 @@ subtest 'lynp migrate, migrate:status, migrate:rollback, make:migration, make:mo
     is($rc, 1, 'a name that is a path is refused');
     ($out, $rc) = $lynp->('migrate', app_dir({ 'ui/pages/index.lynp' => "sub Home() { return <p>hi</p>; }\n" }));
     is($rc, 1, 'no database');
-    like($out, qr/no database: register one in bootstrap\.pl/, 'says what to do');
+    like($out, qr/no database: set \"database\" in lyn\.json .*or connect one in app\/boot\.pl/, 'says what to do');
 };
 
 {

@@ -224,7 +224,7 @@ subtest 'Db native adapter, query edges, and Model base' => sub {
     is($qb->insert({ name => 'z' }), 41, "non-sqlite_cli insert executes and returns the handle's last_insert_id");
 
     $dbh->{affected} = 3;    # (DBI: the rows a statement changed, 0E0 for none, -1 when the driver can't tell)
-    my $qb2 = Lyn::Db::Query->new($native_conn, 'items')->select('id', 'name')->where_in('id', [])->offset(5);
+    my $qb2 = Lyn::Db::Query->new($native_conn, 'items')->select('id', 'name')->where_in('id', []);
     my $del = $qb2->delete_count;
     is($del, 3, 'delete_count is what the driver says');
     like($dbh->{log}[-1], qr/1 = 0/, 'where_in empty generates 1 = 0');

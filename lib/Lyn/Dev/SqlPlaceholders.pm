@@ -167,7 +167,10 @@ sub _read ($tokens, $secret) {
                     $end->($top);
                     @$top{qw(list rows tables item fresh)}
                         = ($word eq 'SELECT', $word eq 'VALUES', $TABLES{$word}, 0, $word =~ /\A(?:UNION|INTERSECT|EXCEPT|MINUS|INSERT|REPLACE)\z/);
-                    ($i, $top->{into}) = _insert($tokens, $i) if $word eq 'INSERT' || $word eq 'REPLACE';
+                    if ($word eq 'INSERT' || $word eq 'REPLACE') {
+                        ($i, $top->{into}) = _insert($tokens, $i);
+                        $tokens->[ $i + 1 ][1] = 'VALUES' if ($tokens->[ $i + 1 ] // [ '', '' ])->[0] eq 'w' && uc $tokens->[ $i + 1 ][1] eq 'VALUE';    # (MySQL's)
+                    }
                 }
                 $begin->($top);
             } elsif (!($next_kind eq 's' && $next eq '.') && !$calls) {    # (not the table of table.column)

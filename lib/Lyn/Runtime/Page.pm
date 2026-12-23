@@ -63,6 +63,7 @@ sub headers ($class) { _cur()->{headers} }
 # `Page->redirect('/path')`; another origin needs `Page->redirect($url, 302, allow_external => 1)`.
 sub redirect ($class, $url, $status = 302, %opts) {
     require Lyn::Http::Response;
+    die "Page->redirect: the URL has a control character\n" if ($url // '') =~ /[\x00-\x1f\x7f]/;
     die "Page->redirect: refusing external URL; pass allow_external => 1 to allow it\n"
         unless $opts{allow_external} || Lyn::Http::Response->is_local_url($url);
     my $c = _cur();

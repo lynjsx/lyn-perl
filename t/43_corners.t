@@ -225,21 +225,25 @@ LYNP
 
 subtest 'a redirect stays on this site' => sub {
     # What browsers make of an address decides: they drop tabs and newlines in it, and read a backslash as a slash. A
-    # header can't hold a NUL or a newline, so what is left without them counts.
+    # header can't hold a NUL or a newline. So no address with one goes, nor one with a space in front.
     for my $url ("/\t/evil.example", "/\n/evil.example", "/\r\n/evil.example", "/\0/evil.example", "/\0\t/evil.example", '//evil.example', '/\\evil.example', '\\\\evil.example', "/\t\\evil.example", '\\/evil.example', " //evil.example", "\x01//evil.example",
-        "\0/\0/evil.example", 'https://evil.example', "ht\ttps://evil.example", "https:evil.example", 'http:/evil.example', "java\nscript:alert(1)", undef) {
+        "\0/\0/evil.example", 'https://evil.example', "ht\ttps://evil.example", "https:evil.example", 'http:/evil.example', ' /inside', "\x7f/inside", "\x01/inside", "/in\tside", "/in\nside", "\xa0//evil.example", "java\nscript:alert(1)", undef) {
         my $shown = defined $url ? $url =~ s/([^\x21-\x7e])/sprintf '\\x%02x', ord $1/ger : 'undef';
-        ok(!eval { Lyn::Http::Response->redirect($url); 1 }, "refused: $shown") and like($@, qr/refusing external URL/, 'as an address elsewhere');
+        ok(!eval { Lyn::Http::Response->redirect($url); 1 }, "refused: $shown") and like($@, qr/refusing external URL|has a control character/, 'and it says why');
         ok(!eval { Lyn::Runtime::Page->redirect($url); 1 }, "by a page too: $shown");
     }
     is(Lyn::Http::Response->redirect($_)->header('Location'), $_, "fine: $_") for '/', '/a//b', '/a?next=//b', 'next', '?q=1', '#top', '/a:b', './x';
+    for my $url ("https://a.example/\n", "\thttps://a.example/", "/a\0") {
+        ok(!eval { Lyn::Http::Response->redirect($url, allow_external => 1); 1 }, 'a control character: not elsewhere either');
+        ok(!eval { Lyn::Runtime::Page->redirect($url, 302, allow_external => 1); 1 }, 'nor from a page');
+    }
     is(Lyn::Http::Response->redirect('https://a.example/', allow_external => 1)->header('Location'), 'https://a.example/', 'elsewhere when the app says so');
 
     # From the address of a request to the answer, as a server sends it
     my $app = Lyn::Http::App->from_dir(app_dir('ui/pages/index.lynp' => "sub Home() { Page->redirect(Page->query('next')); return <p>Hi</p>; }\n",
         'ui/api/go.lynp' => "route('/go');\nsub go(\$req) { return Lyn::Http::Response->redirect(\$req->query('next')); }\n"), dev => 1);
     for my $path ('/', '/go') {
-        for my $next ('/%09/evil.example', '/%0a/evil.example', '/%00/evil.example', '/%5Cevil.example', '%2F%2Fevil.example') {
+        for my $next ('/%09/evil.example', '/%0a/evil.example', '/%00/evil.example', '/%5Cevil.example', '%2F%2Fevil.example', '%20//evil.example', '%01//evil.example', 'http:/evil.example') {
             my $res = ask($app, 'GET', "$path?next=$next");
             is($res->{headers}{location}, undef, "$path?next=$next goes nowhere") and is($res->{status}, 500, 'it is an error');
         }

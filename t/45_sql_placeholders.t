@@ -58,6 +58,7 @@ for my $case (
     [ 'INSERT INTO t (a, b, token) VALUES (COALESCE(?, 1), (SELECT x FROM y WHERE z = ?), ?)', '--s' ],
     [ 'INSERT OR REPLACE INTO "t" ("id", "token") VALUES (?, ?)',          '-s' ],
     [ 'REPLACE INTO t (id, token) VALUES (?, ?)',                          '-s' ],
+    [ 'INSERT IGNORE INTO t (id, token) VALUE (1, ?)',                     's', q{MySQL's VALUE} ],
     [ 'INSERT INTO a.t AS x (id, token) OVERRIDING SYSTEM VALUE VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET token = ?, n = ?', '-ss-' ],
     [ 'INSERT INTO t (id, token) VALUES (?, ?) ON DUPLICATE KEY UPDATE token = VALUES(token), n = ?', '-s-' ],
     [ 'INSERT INTO t SET id = ?, token = ?',                               '-s' ],
@@ -129,7 +130,7 @@ subtest 'values and statements that are kept' => sub {
     is_deeply($values->('SELECT * FROM t WHERE id = ? AND note = ?', 7, 'abc')->{bindings}, [ 7, 'abc' ]);
     is_deeply($values->('SELECT * FROM t WHERE api_key = ?', 1234)->{bindings}, [$MASK], 'a number too in a secret column');
     my $long = $values->("INSERT INTO t (a) VALUES ('" . "\x{e9}" x 3_000_000 . "')");
-    is($long->{sql}, "INSERT INTO t (a) VALUES ('" . "\x{e9}" x (100_000 - 27) . ' (cut at 100,000 characters)', 'a long statement is cut');
+    is($long->{sql}, "INSERT INTO t (a) VALUES ('" . "\x{e9}" x (100_000 - 27) . "\x{2026} (cut at 100,000 characters)", 'a long statement is cut');
     my $exact = 'SELECT ' . "\x{1F600}" x 99_993;
     is($values->($exact)->{sql}, $exact, 'one of 100,000 characters isn\'t');
     my $open = $values->('SELECT (((' . 'a, ' x 1_500_000 . '?', 'abc');

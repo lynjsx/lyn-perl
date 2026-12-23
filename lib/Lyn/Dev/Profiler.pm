@@ -359,7 +359,7 @@ sub _query ($self, $query) {
     }
     my ($start, $cut) = Lyn::Text->start($query->{sql}, 4 * MAX_SQL);    # (at most 4 bytes each)
     my $sql = $self->_forget($start) =~ s/$HASHES/MASK/ger;
-    $sql = substr($sql, 0, MAX_SQL) . ' (cut at 100,000 characters)' if $cut || length($sql) > MAX_SQL;
+    $sql = substr($sql, 0, MAX_SQL) . "\x{2026} (cut at 100,000 characters)" if $cut || length($sql) > MAX_SQL;
     return {
         connection => $query->{connection} // 'default',
         time       => 0 + sprintf('%.3f', $query->{time} // 0),

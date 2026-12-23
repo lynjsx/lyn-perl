@@ -65,21 +65,19 @@ sub text ($class, $text, %opts) {
 }
 
 # True for a same-site target: a path (`/x`, `x`, `?q`, `#h`), never `scheme:`, `//host` or `/\\host`. Browsers drop
-# tabs and newlines anywhere in a URL and leading control characters and spaces, and a header loses a NUL (see
-# _clean_headers), so the check does too.
+# tabs and newlines anywhere in an address, and control characters and spaces in front of it, so one that has any is
+# never taken for a path: what the browser makes of it may lead elsewhere.
 sub is_local_url ($class, $url) {
     return 0 unless defined $url;
-    my $probe = "$url";
-    $probe =~ tr/\t\r\n\0//d;
-    $probe =~ s/\A[\x00-\x20]+//;
-    return 0 if $probe =~ m{\A[A-Za-z][A-Za-z0-9+.-]*:};
-    return 0 if $probe =~ m{\A[/\\][/\\]};
+    return 0 if "$url" =~ m{[\x00-\x1f\x7f]|\A(?:\s|[A-Za-z][A-Za-z0-9+.-]*:|[/\\][/\\])};
     return 1;
 }
 
 # Redirects to a path on this site. An absolute or protocol-relative URL (another origin) needs
-# `allow_external => 1`, so a user-supplied `next=` value can't turn into an open redirect.
+# `allow_external => 1`, so a user-supplied `next=` value can't turn into an open redirect. No address has control
+# characters.
 sub redirect ($class, $location, %opts) {
+    die "Lyn::Http::Response->redirect: the URL has a control character\n" if ($location // '') =~ /[\x00-\x1f\x7f]/;
     die "Lyn::Http::Response->redirect: refusing external URL; pass allow_external => 1 to allow it\n"
         unless $opts{allow_external} || $class->is_local_url($location);
     my %hdrs = (

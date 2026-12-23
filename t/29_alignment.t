@@ -280,7 +280,7 @@ subtest 'with a DBI handle, insert gives the new id and create the new row' => s
 
 subtest 'MySQL/MariaDB and PostgreSQL through a DBI handle' => sub {
     require Lyn::Db;
-    for my $case ([ mysql => '`notes`', 'DATABASE()' ], [ MariaDB => '`notes`', 'DATABASE()' ], [ Pg => '"notes"', 'current_schema()' ]) {
+    for my $case ([ mysql => '`notes`', 'table_schema = DATABASE()' ], [ MariaDB => '`notes`', 'table_schema = DATABASE()' ], [ Pg => '"notes"', 'pg_table_is_visible(c.oid)' ]) {
         my ($driver, $quoted, $schema) = @$case;
         my $dbh = AlignFakeDbh->new($driver);
         my $conn = Lyn::Db::Connection->new(driver => 'dbi', native => $dbh);
@@ -289,7 +289,7 @@ subtest 'MySQL/MariaDB and PostgreSQL through a DBI handle' => sub {
         like($dbh->{log}[-1], qr/\AINSERT INTO \Q$quoted\E/, "$driver: quoted in SQL");
         $dbh->{rows} = [ { name => 'notes' } ];
         ok($conn->has_table('notes'), "$driver: has_table");
-        like($dbh->{log}[-1], qr/information_schema\.tables WHERE table_name = \? AND table_schema = \Q$schema\E/, "$driver: from information_schema");
+        like($dbh->{log}[-1], qr/information_schema\.tables WHERE table_name = \? AND .*\Q$schema\E/, "$driver: from information_schema");
         $dbh->{rows} = [ { name => 'id' }, { name => 'title' } ];
         is_deeply($conn->columns('notes'), [qw(id title)], "$driver: columns");
         like($dbh->{log}[-1], qr/information_schema\.columns .* ORDER BY ordinal_position/, "$driver: in their order");

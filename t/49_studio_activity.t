@@ -150,6 +150,7 @@ sub note { my ($name, @said) = @_; open my $fh, '>>:utf8', "$root/$name" or die 
 select undef, undef, undef, $ENV{T_SLOW} if $ENV{T_SLOW};
 die "bootstrap: redis://:S3cr/et\@1\@h is down\n" if $ENV{T_BROKEN};
 exit 5 if $ENV{T_EXITS};
+END { select undef, undef, undef, 3 if $ENV{T_LATE} }
 return 1 if $ENV{T_NONE};
 Lyn::Schedule->daily_at('fine', '02:30', sub { note('fine', $$, defined(Lyn::Auth->user) ? 'somebody' : 'nobody'); print "printed\n"; warn "warned\n"; });
 Lyn::Schedule->daily_at('Žlu "x" $(y) 🐎', '02:30', sub { note('odd', 1) });
@@ -227,6 +228,10 @@ subtest 'Run now' => sub {
     is(Lyn::Cache->get('schedule:running:locked'), 'other:1', 'and that process keeps its lock');
     Lyn::Cache->forget('schedule:running:locked');
     is(run_task($app, 'locked')->{status}, 'ran', 'then it does');
+    {
+        local $ENV{T_LATE} = 1;    # (its process takes a while to end, though the task is done)
+        is_deeply([ map { run_task($app, 'locked')->{status} } 1, 2 ], [ 'ran', 'ran' ], 'and again as soon as it is answered');
+    }
 
     run_task($app, 'mails');
     is(right($app, 'mail')->{messages}[0]{subject}, 'From a task', 'a mail that a task sends is in Sent Mail');

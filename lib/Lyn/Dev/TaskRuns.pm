@@ -200,7 +200,10 @@ sub supervise ($class, $root, $file, $project) {
     my $pid = fork() // die "Can't start a process for the task: $!\n";
     if (!$pid) {
         my $loaded = eval { $project->() };
-        _write($file, $loaded ? $class->_run_here($id) : _failed(q{The app didn't start: } . Lyn::Dev::Mask->error($@)));
+        my $said = $loaded ? $class->_run_here($id) : _failed(q{The app didn't start: } . Lyn::Dev::Mask->error($@));
+        # (both processes have this lock. This one may take a while to end, and who has the answer can click again)
+        flock($lock, Fcntl::LOCK_UN());
+        _write($file, $said);
         return 0;
     }
     waitpid($pid, 0);

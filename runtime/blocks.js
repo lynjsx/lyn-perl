@@ -388,6 +388,16 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
     return v.tag === 'select' || v.tag === 'SELECT';
   }
 
+  /** Whether v is a <textarea value={...}>: its value is its text, as on the server, and children don't count. */
+  function isFilledTextarea(v) {
+    return (v.tag === 'textarea' || v.tag === 'TEXTAREA') && v.attrs && own(v.attrs, 'value');
+  }
+
+  /** What value={val} shows (see applyAttr in lyn.js). */
+  function valueText(val) {
+    return val === null || val === undefined || val === false ? '' : php.strval(val);
+  }
+
   function create(v, mounts) {
     if (v.tag === null) return (v.el = document.createTextNode(v.text));
     if (v.tag === '#tpl') return createTpl(v, mounts);
@@ -409,7 +419,7 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
       }
     }
     const children = v.children;
-    if (children.length > 0 && !VOID_TAGS.has(tag.toLowerCase())) {
+    if (children.length > 0 && !VOID_TAGS.has(tag.toLowerCase()) && !isFilledTextarea(v)) {
       const outer = svgNs;
       svgNs = svg && tag !== 'foreignObject';
       for (let i = 0; i < children.length; i++) el.appendChild(create(children[i], mounts));
@@ -474,6 +484,9 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
       // (data-pe-html: the server's mark of html={...}, as applyAttr makes it)
       if (!own(attrs, name) && !(name === 'data-pe-html' && own(attrs, 'html'))) node.removeAttribute(name);
     }
+    // The text of a filled <textarea> is its value until something sets one: it stays, and so does what a visitor
+    // typed before this, when the server wrote the text for the same value
+    const filled = isFilledTextarea(v);
     let selectValue;
     for (const name of Object.keys(attrs)) {
       const val = attrs[name];
@@ -482,15 +495,18 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
         setHandler(node, name, val, v.ctx);
       } else if (name === 'value' && isSelect(v)) {
         selectValue = val;
+      } else if (name === 'value' && filled) {
+        node.__lynAttr_value = true;
+        if (node.defaultValue !== valueText(val).replace(/\r\n?/g, '\n')) applyAttr(node, name, val);
       } else if (name === 'html') {
-        node.__lynHtml = val === null || val === undefined || val === false ? '' : php.strval(val); // the server put it in
+        node.__lynHtml = valueText(val); // the server put it in
       } else {
         // The server writes value and checked as attributes: keep those in step on later patches too
         if ((name === 'value' || name === 'checked') && node.hasAttribute(name)) node['__lynAttr_' + name] = true;
         applyAttr(node, name, val);
       }
     }
-    if (attrs.html === undefined && !VOID_TAGS.has(v.tag.toLowerCase())) {
+    if (attrs.html === undefined && !filled && !VOID_TAGS.has(v.tag.toLowerCase())) {
       adoptChildren(node, null, null, v.children, mounts);
     }
     if (selectValue !== undefined) applyAttr(node, 'value', selectValue);
@@ -620,15 +636,23 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
       }
     }
     // With html={...} the string is the content; without it (again), the children are
-    if (!(b && b.html !== undefined)) patchChildren(el, old.children, v.children, null, null, mounts);
+    if (!(b && b.html !== undefined) && !isFilledTextarea(v)) {
+      const filled = isFilledTextarea(old); // (its text isn't of old.children)
+      if (filled) el.textContent = '';
+      patchChildren(el, filled ? [] : old.children, v.children, null, null, mounts);
+    }
     if (props) {
       if (selectValue !== undefined) {
         applyAttr(el, 'value', selectValue);
       } else if (own(b, 'value')) {
         applyAttr(el, 'value', b.value);
         if (el.__lynAttr_value) {
-          const next = b.value === null || b.value === undefined || b.value === false ? '' : php.strval(b.value);
-          if (el.getAttribute('value') !== next) el.setAttribute('value', next);
+          const next = valueText(b.value);
+          if (isFilledTextarea(v)) {
+            if (el.defaultValue !== next) el.defaultValue = next; // what a form's reset brings back
+          } else if (el.getAttribute('value') !== next) {
+            el.setAttribute('value', next);
+          }
         }
       }
       if (own(b, 'checked')) {

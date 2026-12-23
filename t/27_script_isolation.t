@@ -275,4 +275,60 @@ assert.deepStrictEqual(reports(), ['Port: rendering <script>', 'Port: rendering 
 JS
 };
 
+# In markup that the browser renders again, a field keeps the text it was served with
+my $FILLED = <<'LYN';
+sub Home() {
+    my $t = state('saved text');
+    my $lines = state("\nsecond");
+    my $n = state(0);
+    my $open = state(1);
+    return <form>
+        <p>{$open ? <b>{$n}<textarea class="value" value={$t}></textarea></b> : <i>closed</i>}</p>
+        <p>{$open ? <b>{$n}<textarea class="lines" value={$lines}></textarea><textarea class="child">{$t}</textarea></b> : ''}</p>
+        <textarea class="plain" value={$t}></textarea>
+    </form>;
+}
+LYN
+
+subtest 'a textarea keeps its text in markup that the browser renders again' => sub {
+    browser('filled textareas', pages_of({ index => $FILLED }, 0, '/'), '/', <<'JS');
+start();
+const area = (name) => $('textarea[class="' + name + '"]');
+const values = () => ['value', 'lines', 'child', 'plain'].map((name) => area(name).value);
+const state = $('[data-pe-comp="Home"]').__peState;
+const field = area('value');
+assert.deepStrictEqual(values(), ['saved text', '\nsecond', 'saved text', 'saved text'], 'when the page starts');
+state.n = 1;
+await settle();
+assert.deepStrictEqual(values(), ['saved text', '\nsecond', 'saved text', 'saved text'], 'rendered again');
+assert.strictEqual(area('value'), field, 'the same element');
+state.t = 'new';
+state.lines = '';
+await settle();
+assert.deepStrictEqual(values(), ['new', '', 'new', 'new'], 'changed');
+state.open = 0;
+await settle();
+state.open = 1;
+await settle();
+assert.deepStrictEqual(values(), ['new', '', 'new', 'new'], 'made in the browser');
+assert.strictEqual(errors.length, 0);
+JS
+
+    # As a server writes it that has the value as text: it stays, with what a visitor typed before the page started
+    my $page = pages_of({ index => $FILLED }, 0, '/');
+    $page->{'/'}{body} =~ s{ value="saved text"></textarea></b>}{>saved text</textarea></b>} or die 'no field';
+    browser('the text of the server', $page, '/', <<'JS');
+const field = $('textarea[class="value"]');
+start();
+assert.deepStrictEqual([field.value, field.dirty], ['saved text', false], 'untouched, so that a form can reset it');
+JS
+    browser('typed before the page started', $page, '/', <<'JS');
+const field = $('textarea[class="value"]');
+field.value = 'typed';
+start();
+await settle();
+assert.strictEqual(field.value, 'typed');
+JS
+};
+
 done_testing;

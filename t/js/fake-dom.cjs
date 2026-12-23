@@ -72,7 +72,8 @@ class FakeNode {
     else {
       copy = new FakeElement(this.tagName, this.namespaceURI);
       for (const [k, v] of this.attrs) copy.attrs.set(k, v);
-      copy.value = this.value;
+      if (this.tagName !== 'TEXTAREA') copy.value = this.value;
+      else if (this.dirty) copy.value = this.value;
       copy.disabled = this.disabled;
       copy.checked = this.checked;
     }
@@ -104,6 +105,17 @@ class FakeFragment extends FakeNode { constructor() { super(11); } }
 const HTML_NS = 'http://www.w3.org/1999/xhtml';
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
+/** As in a browser: a textarea shows its text until its value is set (also to the same), and from then on that one. */
+function textareaValue(el) {
+  let value = '';
+  el.dirty = false;
+  Object.defineProperty(el, 'value', {
+    get: () => (el.dirty ? value : el.textContent),
+    set: (v) => { el.dirty = true; value = String(v).replace(/\r\n?/g, '\n'); },
+  });
+  Object.defineProperty(el, 'defaultValue', { get: () => el.textContent, set: (v) => { el.textContent = v; } });
+}
+
 class FakeElement extends FakeNode {
   constructor(tagName, ns) {
     super(1);
@@ -113,7 +125,7 @@ class FakeElement extends FakeNode {
     this.attrs = new Map();
     this.listeners = new Map();
     this.style = {};
-    this.value = '';
+    if (tagName.toLowerCase() === 'textarea') textareaValue(this); else this.value = '';
     this.disabled = false;
     this.checked = false;
   }
@@ -267,9 +279,9 @@ function parseHtml(html, root) {
       const name = m[1].toLowerCase();
       if (RAW.has(name)) {
         const close = html.toLowerCase().indexOf('</' + name, i);
-        const text = html.slice(i, close);
+        let text = html.slice(i, close);
+        if (name === 'textarea') text = text.replace(/^(?:\r\n?|\n)/, ''); // the first line break isn't part of it
         if (text) el.appendChild(new FakeText(name === 'textarea' || name === 'title' ? decode(text) : text));
-        if (name === 'textarea') el.value = decode(text);
         i = html.indexOf('>', close) + 1;
       } else if (!m[3] && !VOID.has(name)) {
         stack.push(el);

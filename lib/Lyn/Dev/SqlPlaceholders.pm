@@ -92,9 +92,9 @@ sub _end_of_quoted ($sql, $quote, $at, $backslash) {
 
 # Walks through the tokens. Returns what is known about each placeholder, and whether everything was read.
 #
-# An expression is { secret, unknown, places, parts }: whether a column of it is secret, whether its columns can't all be
-# told, the placeholders in it, and the expressions in brackets that are a part of it. The hash of a bracket holds the
-# expression that is read (`now`), the bracket around it (`outer`), and
+# An expression is { secret, unknown, star, places, parts }: whether a column of it is secret, whether its columns can't
+# all be told, whether that is for a `SELECT *`, the placeholders in it, and the expressions in brackets that are a part
+# of it. The hash of a bracket holds the expression that is read (`now`), the bracket around it (`outer`), and
 #   query    whether it holds a query, whose commas end an expression; `row` when it is a row of VALUES
 #   case     it is no bracket but CASE ... END, which is all one expression
 #   logic    it has an AND or OR, so what is in it is no part of the expression around it
@@ -110,6 +110,7 @@ sub _read ($tokens, $secret) {
         if ($outer && !$bracket->{into} && ($bracket->{query} ? $bracket->{list} || $bracket->{row} || $bracket->{rows} : !$bracket->{logic})) {
             push @{ $outer->{now}{parts} }, $now;
             $outer->{now}{secret} ||= $now->{secret};
+            $outer->{now}{star} = $outer->{now}{unknown} = 1 if $now->{star};
             $now->{unknown} = 1 if $bracket->{query} && $outer->{tables};
         } else {
             push @roots, $now;
@@ -176,6 +177,8 @@ sub _read ($tokens, $secret) {
             } elsif (!($next_kind eq 's' && $next eq '.') && !$calls) {    # (not the table of table.column)
                 $top->{now}{secret} = 1 if $secret->($text);
             }
+        } elsif ($text eq '*' && $top->{list} && !$top->{into} && ($next_kind eq '' || $next eq ',' || $next eq ')' || uc $next eq 'FROM')) {
+            $top->{now}{star} = 1;    # (every column; `a * ?` goes on with a value)
         } elsif ($text eq '(' || $text eq '[') {
             # (brackets around the brackets of a query, as in INSERT INTO t (a) ((SELECT ?)))
             my $query = $top->{rows} || ($next_kind eq 'w' && $QUERY{ uc $next }) || ($calls && $top->{fresh});

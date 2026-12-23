@@ -53,6 +53,7 @@ my %HEADERS = (
 my @ENVIRONMENT = qw(LANG LC_ALL TZ LD_LIBRARY_PATH DYLD_LIBRARY_PATH);
 
 our $SANDBOX = '/usr/bin/sandbox-exec';    # (has always come with macOS)
+our $SECONDS = 10;                         # how long a demo may take
 
 sub headers ($class) { return {%HEADERS} }
 
@@ -66,7 +67,7 @@ sub kept_in_by ($class, $system = $^O) {
 sub render ($class, $component, $demo, %opts) {
     my $by = $class->kept_in_by // die "Demos aren't run on this system: only on macOS, and on Linux with an x86-64 or ARM64 processor, "
         . "can Lyn keep somebody else's code away from your files and network. Its source is in the Code tab.\n";
-    my $seconds = $opts{seconds} // 10;
+    my $seconds = $opts{seconds} // $SECONDS;
     my %limit = (seconds => $seconds, bytes => $opts{max_bytes} // 5_000_000, memory_mb => $opts{memory_mb} // 512);
 
     my $lock = _lock(sha256_hex(Encode::encode_utf8("$component\0$demo")), $seconds);

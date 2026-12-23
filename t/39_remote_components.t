@@ -27,6 +27,10 @@ use Lyn::Ui::RemoteDemo;
 use Lyn::Ui::RemoteRegistry;
 use Lyn::Ui::UiKit;
 
+is($Lyn::Ui::RemoteDemo::SECONDS, 10, 'how long a demo may take');
+# (Devel::Cover writes all it has measured before each exec, which takes some seconds on a slow computer)
+$Lyn::Ui::RemoteDemo::SECONDS = 120 if ($ENV{HARNESS_PERL_SWITCHES} // '') =~ /Devel::Cover/;
+
 # Components of a GitHub repository in Studio's UI Kit tab: listed, looked at, tried and installed. The answers of GitHub
 # come from here; a component and its demo are somebody else's code.
 binmode Test::More->builder->$_, ':encoding(UTF-8)' for qw(output failure_output todo_output);
@@ -380,7 +384,7 @@ subtest 'what the system keeps in, without what Perl refuses' => sub {
     my $run = sub ($code, %limit) {
         my $lock = $by eq 'filter' ? 'BEGIN { Lyn::Ui::DemoFilter->apply }' : '';
         my $said = eval {
-            Lyn::Ui::RemoteDemo::_run($dir, { seconds => 10, bytes => 100_000, memory_mb => 512, %limit }, '-MLyn::Ui::DemoFilter', '-MIO::Socket::INET', '-MPOSIX', '-MSocket', '-MDynaLoader',
+            Lyn::Ui::RemoteDemo::_run($dir, { seconds => $Lyn::Ui::RemoteDemo::SECONDS, bytes => 100_000, memory_mb => 512, %limit }, '-MLyn::Ui::DemoFilter', '-MIO::Socket::INET', '-MPOSIX', '-MSocket', '-MDynaLoader',
                 '-e', "$lock no warnings; \$| = 1; print eval { $code } // 'no'", $dir, $other);
         };
         return $said // "ERROR $@";

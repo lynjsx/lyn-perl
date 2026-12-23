@@ -299,6 +299,22 @@ subtest 'an app that doesn\'t start, and a task it doesn\'t know' => sub {
         my $got = right($app, 'schedules/run', { id => $id });
         is_deeply([ @$got{qw(status error)} ], [ 'failed', 'The task ended its process (exit code 5)' ], 'one that ends its process');
     }
+    # A lock that can't be made isn't one that another run has
+    my $lock = "$ENV{TMPDIR}/lyn-perl-$>/task-runs/" . Digest::SHA::sha1_hex(Lyn::Text->bytes($app->{project}->config->root) . "\n$id") . '.lock';
+    unlink $lock;
+    mkdir $lock or die $!;
+    is(right($app, 'schedules/run', { id => $id })->{status}, 'failed', 'a run whose lock can\'t be made');
+    like(right($app, 'schedules/run', { id => $id })->{error}, qr/\AThe task didn't run: Can't write /, 'says so');
+    rmdir $lock;
+    chmod 0500, "$dir/cache" or die $!;
+    SKIP: {
+        skip 'this user may write everywhere', 2 if -w "$dir/cache";
+        my $got = run_task($app, 'locked');
+        is($got->{status}, 'failed', 'nor when the task\'s own can\'t be');
+        like($got->{error}, qr/cache|denied/i, 'which it says too');
+    }
+    chmod 0700, "$dir/cache";
+    ok(!-e "$dir/locked", 'and it didn\'t run');
     local $ENV{T_NONE} = 1;
     like(right($app, 'schedules/run', { id => $id })->{error}, qr/doesn't know this task/, 'a task registered somewhere else');
     ok(!-e "$dir/fine", 'neither ran');

@@ -47,6 +47,13 @@ for my $case (
     [ 'SELECT * FROM t WHERE id IN (SELECT user_id FROM s WHERE token = ?) AND n = ?', 's-' ],
     [ 'SELECT * FROM t WHERE token = (SELECT ?) AND id = (SELECT ?)',      's-' ],
     [ 'SELECT * FROM t WHERE token IN (SELECT a FROM b WHERE id = ?)',     '-' ],
+    [ 'SELECT 1 WHERE (SELECT * FROM t) = ? AND n = ?',                    'u-', 'every column' ],
+    [ 'SELECT 1 WHERE ? IN ((SELECT t.* FROM t WHERE id = ?)) OR n = ?',   'u--' ],
+    [ 'SELECT 1 WHERE (SELECT a * b FROM t) = ? OR (SELECT COUNT(*) FROM t) > ?', '--' ],
+    [ 'SELECT * FROM (SELECT * FROM t) x WHERE n = ? AND EXISTS (SELECT * FROM t WHERE id = ?) AND a = ?', '---' ],
+    [ 'SELECT * FROM t WHERE CASE token WHEN ? THEN 1 END = ? AND n = ?',  'ss-' ],
+    [ 'SELECT * FROM t WHERE token || a = ? AND n = ?',                    's-' ],
+    [ 'SELECT * FROM t WHERE token = ?2 AND n = ?1',                       '-s' ],
     [ 'SELECT * FROM a JOIN b ON b.token = ? AND b.id = a.id WHERE n = ?', 's-' ],
     # Stored
     [ 'UPDATE t SET token = ?, n = ? WHERE id = ?',                        's--' ],

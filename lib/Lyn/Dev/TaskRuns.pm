@@ -188,7 +188,11 @@ sub supervise ($class, $root, $file, $project) {
     # process's, which can give it back when the task left a process behind that has its files open too.
     my $name = Digest::SHA::sha1_hex(Lyn::Text->bytes($root) . "\n" . Lyn::Text->bytes($id));
     my $path = Lyn::Dev::PrivateDir->temp('task-runs') . "/$name.lock";
-    sysopen(my $lock, $path, Fcntl::O_WRONLY() | Fcntl::O_CREAT(), 0600) or die "Can't write $path: $!\n";
+    my $lock;
+    if (!sysopen($lock, $path, Fcntl::O_WRONLY() | Fcntl::O_CREAT(), 0600)) {
+        _write($file, _failed(Lyn::Dev::Mask->error("The task didn't run: Can't write $path: $!\n")));
+        return 1;
+    }
     if (!flock($lock, Fcntl::LOCK_EX() | Fcntl::LOCK_NB())) {
         _write($file, _skipped());
         return 0;

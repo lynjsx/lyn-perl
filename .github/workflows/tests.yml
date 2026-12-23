@@ -125,5 +125,5 @@ jobs:
         run: prove -l -j3 t
         env:
           HARNESS_PERL_SWITCHES: '-MDevel::Cover=-db,cover_db,-silent,1,-select,/lib/Lyn,-ignore,^t/,-coverage,statement'
-      - name: At least 97% of the lines of lib/
-        run: perl tools/coverage.pl cover_db --min 97 2>/dev/null
+      - name: At least 97.2% of the lines of lib/
+        run: perl tools/coverage.pl cover_db --min 97.2 2>/dev/null

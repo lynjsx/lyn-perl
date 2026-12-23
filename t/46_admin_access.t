@@ -324,6 +324,9 @@ subtest 'accounts' => sub {
     is_deeply(admin($app, 'rbac')->{users}, [ { id => 'u-ada', name => 'Ada', email => 'ada@example.com', role => 'admin' } ], 'the configured column is the id, and who has none isn\'t listed');
     is(admin($app, 'rbac/inspect?userId=u-ada')->{user}{id}, 'u-ada');
     is((admin($app, 'rbac/inspect?userId=1'))[0], 404, 'the other column isn\'t');
+    my $role = $P->create_role('Only one', permissions => ['a.b']);
+    $P->set_user_roles('7', [ $role->{id} ]);
+    is_deeply([ map { $P->effective_permissions($_) } { uid => 7, id => 99 }, { uid => 99, id => 7 } ], [ ['a.b'], [] ], 'nor what a permission is given to');
     my $data = admin($app, 'rbac/inspect?userId=' . 'x' x 300);
     is($data->{error}, 'No user has the id ' . 'x' x 200 . "\x{2026}", 'a long one is cut');
     for my $id ('9' x 18, 2**31, 'abc') { is((admin($app, "rbac/inspect?userId=$id"))[0], 404, "id $id") }

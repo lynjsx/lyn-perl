@@ -125,11 +125,17 @@ sub emit_handler ($self, $raw_code, $default_param = 'e') {
         }
     }
 
-    my (@params, $body_raw) = ((), $code);
+    my @params;
+    my $body_raw = '';
     if ($code =~ /\Asub\s*(?:\(([^)]*)\))?\s*\{(.*)\}\s*\z/s) {
         my ($sig, $inner) = ($1 // '', $2);
         @params = ($sig =~ /\$([A-Za-z_][A-Za-z0-9_]*)/g);
         $body_raw = $inner;
+    } elsif ($code !~ /\A(?:undef)?\z/) {
+        # (run as it stands it would be no function, or one that does nothing)
+        my $shown = $code =~ s/\s+/ /gr;
+        $shown = substr($shown, 0, 60) . '...' if length $shown > 60;
+        $self->_fail("`$shown` is no handler: write `sub { ... }`, or a variable that holds one (`my \$save = sub { ... };`)");
     }
 
     my %saved_locals = %{ $self->{locals} };

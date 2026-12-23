@@ -182,7 +182,8 @@ sub run_now ($class, $task, $epoch = time()) {
 
 sub _say ($text) {
     require Lyn::Errors;
-    warn Lyn::Text->bytes('schedule: ' . Lyn::Errors::log_line(Lyn::Text->chars($text))) . "\n";
+    require Lyn::Dev::Mask;
+    warn Lyn::Text->bytes('schedule: ' . Lyn::Errors::log_line(Lyn::Dev::Mask->secrets(Lyn::Text->chars($text)))) . "\n";
     return;
 }
 

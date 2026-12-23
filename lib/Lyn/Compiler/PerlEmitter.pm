@@ -563,6 +563,7 @@ sub _emit_static_jsx ($self, $node) {
         my @parts = (_perl_sq("<$tag"));
         my $html_attr_expr;
         my $value_expr = $self->_take_textarea_value($tag, \@rest_attrs);
+        my $chosen     = $self->_take_select_value($tag, \@rest_attrs);
 
         for my $a (@rest_attrs) {
             next if $a->{name} =~ /\Aon[A-Z]/;
@@ -596,9 +597,7 @@ sub _emit_static_jsx ($self, $node) {
             } elsif ($RAW_TEXT_TAGS{ lc $tag }) {
                 push @parts, $self->_raw_text_children($node);
             } else {
-                for my $ch (@{ $node->{children} }) {
-                    push @parts, $self->_emit_static_jsx($ch);
-                }
+                push @parts, _with_chosen($chosen, map { $self->_emit_static_jsx($_) } @{ $node->{children} });
             }
             push @parts, _perl_sq("</$tag>");
         }
@@ -701,6 +700,7 @@ sub _emit_interactive_jsx ($self, $node, $plan, $here, $is_root) {
 
         my $html_attr_expr;
         my $value_expr = $self->_take_textarea_value($tag, \@rest_attrs);
+        my $chosen     = $self->_take_select_value($tag, \@rest_attrs);
         for my $a (@rest_attrs) {
             next if $a->{name} =~ /\Aon[A-Z]/;
             if ($a->{name} eq 'html') {
@@ -733,9 +733,7 @@ sub _emit_interactive_jsx ($self, $node, $plan, $here, $is_root) {
             } elsif ($RAW_TEXT_TAGS{ lc $tag }) {
                 push @parts, $self->_raw_text_children($node);
             } else {
-                for my $ch (@{ $node->{children} }) {
-                    push @parts, $self->_emit_interactive_jsx($ch, $plan, $here, 0);
-                }
+                push @parts, _with_chosen($chosen, map { $self->_emit_interactive_jsx($_, $plan, $here, 0) } @{ $node->{children} });
             }
             push @parts, _perl_sq("</$tag>");
         }
@@ -824,6 +822,21 @@ sub _take_textarea_value ($self, $tag, $attrs) {
     my $code = $value->{kind} eq 'string' ? _perl_sq(_decode_text_entities($value->{value}))
         : 'scalar(' . $self->_do_block($self->_static_jsx_in($value->{value}), $value->{code_line} // $value->{line}) . ')';
     return "Lyn::Runtime::Helpers::_lyn_textarea_text($code)";
+}
+
+# <select value={...}>: HTML has no such attribute, the option to show is the one with `selected`. Takes the attribute
+# off the list and returns the code of its value, or undef where there is none.
+sub _take_select_value ($self, $tag, $attrs) {
+    return undef if lc($tag) ne 'select' || grep { $_->{name} eq 'html' } @$attrs;
+    my ($value) = grep { $_->{name} eq 'value' && $_->{kind} ne 'bool' } reverse @$attrs or return undef;
+    @$attrs = grep { $_->{name} ne 'value' } @$attrs;
+    return $value->{kind} eq 'string' ? _perl_sq(_decode_text_entities($value->{value}))
+        : 'scalar(' . $self->_do_block($self->_static_jsx_in($value->{value}), $value->{code_line} // $value->{line}) . ')';
+}
+
+sub _with_chosen ($chosen, @children) {
+    return @children unless defined $chosen;
+    return "Lyn::Runtime::Helpers::_lyn_select_options($chosen, " . join(' . ', "''", @children) . ')';
 }
 
 # Elements whose content is text, not markup: <script> and <style> (raw: not escaped, with </ written <\/), <textarea>

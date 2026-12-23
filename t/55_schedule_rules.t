@@ -64,7 +64,7 @@ subtest 'the next run is the first minute in which it is due' => sub {
     ) {
         my ($zone, @from) = @$case;
         in_zone($zone, sub {
-            for my $expr ('30 2 * * *', '15 2 * * *', '0 0 * * *', '30 0 * * *', '0 * * * *', '*/20 2 * * *', '30 1 * * 0', '5 3 5 * 0', '45 1,2,3 * * *', '0 1-3 * * *') {
+            for my $expr ('30 2 * * *', '15 2 * * *', '0 0 * * *', '30 0 * * *', '0 * * * *', '*/20 2 * * *', '30 1 * * 0', '5 3 5 * 0', '45 1,2,3 * * *', '0 1-3 * * *', '30 0 5,9,25,30 * *', '5 0 6,10,26,31 * *') {
                 for my $start (@from) {
                     my ($t, @differ) = ($start);
                     for my $step (0 .. 3) {

@@ -397,6 +397,32 @@ sub _lyn_textarea_text ($val) {
     return ($s =~ /\A[\r\n]/ ? "\n" : '') . _lyn_esc($s);
 }
 
+# The options of a <select value={...}>: the one with that value gets `selected` (of a list of values, each), and no
+# other has it. An option without a value attribute has its text as its value.
+sub _lyn_select_options ($val, $html) {
+    my $many   = ref($val) eq 'ARRAY';
+    my %wanted = map { (ref($_) eq 'JSON::PP::Boolean' ? ($_ ? '1' : '') : $_ // '') => 1 } $many ? @$val : $val;
+    my $found  = 0;
+    return "$html" =~ s{<option((?:[^>"]|"[^"]*")*)>(.*?)(?=</option>)}{
+        my ($all, $text, $attrs, $value) = ($1, $2, '');
+        while ($all =~ /\s+([^\s="]+)(?:="([^"]*)")?/g) {
+            my ($name, $is, $attr) = (lc $1, $2, $&);
+            next if $name eq 'selected';
+            $attrs .= $attr;
+            $value = _lyn_unescape($is // '') if $name eq 'value';
+        }
+        $value //= trim(_lyn_unescape($text =~ s/<[^>]*>//gr) =~ s/[ \t\r\n\f]+/ /gr);
+        $attrs .= ' selected' if $wanted{$value} && ($many || !$found++);
+        "<option$attrs>$text";
+    }gesir;
+}
+
+# The text that escaped HTML stands for
+sub _lyn_unescape ($html) {
+    my %named = (amp => '&', lt => '<', gt => '>', quot => '"', apos => "'", nbsp => "\x{A0}");
+    return $html =~ s{&(?:#([0-9]{1,7})|#x([0-9a-f]{1,6})|([a-z]+));}{defined $1 ? chr $1 : defined $2 ? chr hex $2 : $named{ lc $3 } // $&}gier;
+}
+
 # The text of a <script> or <style> element: not escaped (entities aren't read there), but it can't end the element
 # or open a comment: "</" is written "<\/" (the same character in JS, JSON and CSS strings) and "<!--" "<\!--"
 sub _lyn_raw_text ($val) {

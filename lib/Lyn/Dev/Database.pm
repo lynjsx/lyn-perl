@@ -106,9 +106,9 @@ sub columns ($self, $table) {
     }
     # (PostgreSQL's information_schema hides the constraints of tables that the user may only read)
     my %key = map { $_->[0] => 1 } @{ $self->_plain($dialect eq 'pg'
-        ? 'SELECT a.attname FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid JOIN pg_namespace n ON n.oid = t.relnamespace'
+        ? 'SELECT a.attname FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid'
             . ' JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(i.indkey)'
-            . ' WHERE i.indisprimary AND n.nspname = current_schema() AND t.relname = ' . $self->_literal($table)
+            . ' WHERE i.indisprimary AND pg_table_is_visible(t.oid) AND t.relname = ' . $self->_literal($table)
         : 'SELECT k.column_name FROM information_schema.key_column_usage k'
             . ' JOIN information_schema.table_constraints c ON c.constraint_name = k.constraint_name AND c.table_name = k.table_name'
             . " AND c.table_schema = k.table_schema WHERE c.constraint_type = 'PRIMARY KEY' AND k.table_name = " . $self->_literal($table)

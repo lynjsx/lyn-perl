@@ -497,7 +497,10 @@ sub table ($self, $name) {
     return Lyn::Db::Query->new($self, $name);
 }
 
-sub has_table ($self, $name) {
+# Whether the table is there; also "no" when the database can't be read (find_table() dies then)
+sub has_table ($self, $name) { return eval { $self->find_table($name) } ? 1 : 0 }
+
+sub find_table ($self, $name) {
     return 0 unless defined($name) && length($name);
     my $clean = "$name";
     $clean =~ s/[^A-Za-z0-9_]//g;
@@ -505,13 +508,15 @@ sub has_table ($self, $name) {
     my $dialect = $self->dialect;
     my $sql = $dialect eq 'sqlite' ? "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?;"
         : 'SELECT table_name AS name FROM information_schema.tables WHERE table_name = ?' . _schema_filter($dialect);
-    my $rows = eval { $self->query($sql, [$clean]) };
-    return (ref($rows) eq 'ARRAY' && @$rows > 0) ? 1 : 0;
+    my $rows = $self->query($sql, [$clean]);
+    return ref($rows) eq 'ARRAY' && @$rows > 0 ? 1 : 0;
 }
 
-# (the tables of the database the handle is connected to, not those of every schema the user can see)
+# (the tables of the database the handle is connected to, not those of every schema the user can see. In PostgreSQL the
+# ones a statement finds by their name alone: search_path may name several schemas)
 sub _schema_filter ($dialect) {
-    return $dialect eq 'pg' ? ' AND table_schema = current_schema()' : $dialect eq 'mysql' ? ' AND table_schema = DATABASE()' : '';
+    return $dialect eq 'pg' ? " AND table_schema NOT IN ('pg_catalog', 'information_schema') AND table_schema = (SELECT n.nspname FROM pg_catalog.pg_class c"
+            . ' JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = table_name AND pg_catalog.pg_table_is_visible(c.oid))' : $dialect eq 'mysql' ? ' AND table_schema = DATABASE()' : '';
 }
 
 sub columns ($self, $name) {
@@ -1085,7 +1090,7 @@ sub _statements ($sql) {
 # What ran so far, read without making (or changing) the table of it
 sub _noted_so_far ($self) {
     my $db = $self->{conn};
-    return {} unless $db->has_table('_lyn_migrations');
+    return {} unless $db->find_table('_lyn_migrations');
     my $batch = grep({ $_ eq 'batch' } @{ $db->columns('_lyn_migrations') }) ? 'batch' : '1 AS batch';    # (see _ensure_table)
     return { map { $_->{name} => $_ } @{ $db->query("SELECT name, applied_at, $batch FROM _lyn_migrations;") } };
 }

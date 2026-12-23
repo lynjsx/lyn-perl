@@ -1132,10 +1132,7 @@ sub _api_rbac_state ($self, $req) {
     if (my $refused = _only_get($req)) { return $refused }
     my $db_available = Lyn::Db->has_connection ? 1 : 0;
     # (a database that can't be read is an error, not an empty one)
-    if ($db_available) {
-        my $conn = Lyn::Db->connection;
-        $conn->query($conn->dialect eq 'sqlite' ? 'SELECT name FROM sqlite_master LIMIT 1' : 'SELECT 1 AS one');
-    }
+    Lyn::Db->connection->find_table('lyn_roles') if $db_available;
     my $permissions = Lyn::Permissions->discover_in_project($self->{project});
     my $roles       = Lyn::Permissions->list_roles;
     my $groups      = Lyn::Permissions->list_user_groups;

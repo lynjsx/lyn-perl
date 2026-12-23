@@ -298,6 +298,7 @@ subtest 'two installs at the same moment' => sub {
 };
 
 subtest 'a demo in Studio' => sub {
+    plan skip_all => 'no sandbox here, so no demo is run' unless Lyn::Ui::RemoteDemo->kept_in_by;
     my ($app) = fresh();
     my $at = '/_lyn/studio/api/ui/remote/demo?repo=acme/ui&file=components/Data/Box/component/Box.lynp&demo=components/Data/Box/demo/Demo.lynp';
     my %frame = (headers => { 'Sec-Fetch-Site' => 'same-origin' });
@@ -319,6 +320,7 @@ subtest 'a demo in Studio' => sub {
 };
 
 subtest "somebody else's code" => sub {
+    plan skip_all => 'no sandbox here, so no demo is run' unless Lyn::Ui::RemoteDemo->kept_in_by;
     my $demo = 'Lyn::Ui::RemoteDemo';
     my $x = "sub X() { return <b>x</b>; }\n";
     local $ENV{APP_KEY} = 'secret-of-the-app';
@@ -368,29 +370,103 @@ subtest "somebody else's code" => sub {
     like($page->("sub Demo() { return <b>x</b>; }\n"), qr/<b>x<\/b>/, 'and then the next');
 };
 
-subtest "macOS's sandbox around it" => sub {
-    if ($^O ne 'darwin' || !-x '/usr/bin/sandbox-exec') {
-        is_deeply([ Lyn::Ui::RemoteDemo::_mac_sandbox($^X, '/tmp') ], [], 'only there');
-        return;
-    }
-    # On its own, without what the process gives up itself
+subtest 'what the system keeps in, without what Perl refuses' => sub {
+    my $by = Lyn::Ui::RemoteDemo->kept_in_by or plan skip_all => 'no sandbox here, so no demo is run';
     my $dir = abs_path(tempdir(CLEANUP => 1)) . '/a "folder" ü';
     mkdir $dir or die $!;
     symlink abs_path("$RealBin/../lib"), "$dir/lib" or die $!;
     spew("$dir/mine", 'mine');
     my $other = app_dir('secret' => 'of somebody');
-    my @sandbox = Lyn::Ui::RemoteDemo::_mac_sandbox($^X, $dir);
-    my $run = sub ($code) {
-        my $pid = open3(my $in, my $out, undef, @sandbox, $^X, "-I$dir/lib", '-MIO::Socket::INET', '-e', "print eval { $code } // 'no'", $dir, $other);
-        my $said = do { local $/; <$out> } // '';
-        waitpid $pid, 0;
-        return $said;
+    my $run = sub ($code, %limit) {
+        my $lock = $by eq 'filter' ? 'BEGIN { Lyn::Ui::DemoFilter->apply }' : '';
+        my $said = eval {
+            Lyn::Ui::RemoteDemo::_run($dir, { seconds => 10, bytes => 100_000, memory_mb => 512, %limit }, '-MLyn::Ui::DemoFilter', '-MIO::Socket::INET', '-MPOSIX', '-MSocket', '-MDynaLoader',
+                '-e', "$lock no warnings; \$| = 1; print eval { $code } // 'no'", $dir, $other);
+        };
+        return $said // "ERROR $@";
     };
     my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 5) or die $!;
     my $port   = $server->sockport;
-    is($run->('require Lyn::Json; open my $f, "<", "$ARGV[0]/mine" or die; <$f>'), 'mine', 'it runs, and reads its folder and the library');
-    is($run->($_->[1]), 'no', "no way to $_->[0]") for [ 'the network', "IO::Socket::INET->new('127.0.0.1:$port') ? 'yes' : undef" ], [ 'a file of another folder', 'my $f; open($f, "<", "$ARGV[1]/secret") ? <$f> : undef' ],
-        [ 'write', 'open(my $f, ">", "$ARGV[0]/new") ? "yes" : undef' ], [ 'another program', 'no warnings; exec { "/bin/echo" } "echo", "yes"; undef' ], [ 'a process of its own', 'my $p = fork; defined $p ? ($p ? "yes" : "") : undef' ];
+    is($run->('1 + 1'), '2', 'it runs');
+    is($run->('join ",", grep { !/\A(?:LANG|LC_ALL|TZ|(?:DY)?LD_LIBRARY_PATH|__CF_USER_TEXT_ENCODING|SHLVL|PWD|OLDPWD|_)\z/ } sort keys %ENV'), 'HOME,PATH,TMPDIR', 'with an environment of its own');
+    is($run->('open my $f, "<", "$ARGV[0]/mine" or die; <$f>'), $by eq 'sandbox' ? 'mine' : 'no', "macOS lets it read its own folder; Linux's filter, no file at all");
+    for my $case (
+        [ 'connect to this computer', "IO::Socket::INET->new('127.0.0.1:$port') ? 'yes' : undef" ],
+        [ 'listen',                   "IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 1) ? 'yes' : undef" ],
+        [ 'send a packet',            "socket(my \$s, AF_INET, SOCK_DGRAM, 0) && send(\$s, 'x', 0, pack_sockaddr_in($port, inet_aton('127.0.0.1'))) ? 'yes' : undef" ],
+        [ 'a socket of the system',   'socket(my $s, AF_UNIX, SOCK_STREAM, 0) && connect($s, pack_sockaddr_un("/var/run/syslog")) ? "yes" : undef' ],
+        [ 'read a file of somebody',  'my $f; open($f, "<", "$ARGV[1]/secret") ? <$f> : undef' ],
+        [ 'read it another way',      'my $fd = POSIX::open("$ARGV[1]/secret", POSIX::O_RDONLY()); defined $fd ? "yes" : undef' ],
+        [ 'list a folder',            'opendir(my $d, $ARGV[1]) ? join(",", readdir $d) : undef' ],
+        [ 'whether a file is there',  '-e "$ARGV[1]/secret" ? "yes" : undef' ],
+        [ 'read a setting of the system', 'my $f; open($f, "<", "/etc/hosts") ? <$f> : undef' ],
+        [ 'read the environment of the server', 'my $f; open($f, "<", "/proc/" . getppid() . "/environ") ? "yes" : undef' ],
+        [ 'write a file',             'open(my $f, ">", "$ARGV[0]/new") ? "yes" : undef' ],
+        [ 'empty one',                'open(my $f, ">", "$ARGV[0]/mine") ? "yes" : undef' ],
+        [ 'delete one',               'unlink("$ARGV[0]/mine") ? "yes" : undef' ],
+        [ 'rename one',               'rename("$ARGV[0]/mine", "$ARGV[0]/yours") ? "yes" : undef' ],
+        [ 'make a folder, a link or a pipe', 'mkdir("$ARGV[0]/d") || symlink("/etc", "$ARGV[0]/l") || POSIX::mkfifo("$ARGV[0]/p", 0600) ? "yes" : undef' ],
+        [ 'start a program in its place', 'exec { "/bin/echo" } "echo", "yes"; undef' ],
+        [ 'start a program',          'system("/bin/echo", "yes") == 0 ? "yes" : undef' ],
+        [ 'a process of its own',     'my $p = fork; defined $p ? ($p ? "yes" : "") : undef' ],
+        [ 'signal the server',        'kill(0, getppid()) ? "yes" : undef' ],
+    ) {
+        is($run->($case->[1]), 'no', "no way to $case->[0]");
+    }
+    is(slurp("$dir/mine"), 'mine', 'its folder is as it was');
+    is_deeply([ sort map { s{.*/}{}r } glob "\Q$dir\E/*" ], [ 'lib', 'mine' ], 'indeed');
+
+    # Limits
+    my $t = Time::HiRes::time();
+    like($run->('close STDOUT; close STDERR; sleep 60', seconds => 1), qr/was stopped: it took longer than 1 seconds/, 'one that says it has ended and goes on');
+    like($run->('sleep 60', seconds => 1), qr/was stopped: it took longer than 1 seconds/, 'one that sleeps');
+    cmp_ok(Time::HiRes::time() - $t, '<', 20, 'soon');
+    like($run->('print "x" x 65536 while 1', bytes => 1_000_000), qr/was stopped: it printed more than 1000000 bytes/, 'one that prints without end');
+    like($run->('kill KILL => $$; sleep 1; "yes"'), $by eq 'sandbox' ? qr/its process ended with status 9/ : qr/\A(?:yes|no)\z/, 'one that ends itself');
+    like($run->('print STDERR "b\xc3\xa9 $ARGV[0]/x"; POSIX::_exit(3)'), qr/\AERROR The demo doesn't work: bé x\n\z/, 'what it says when it fails, without the folder');
+};
+
+subtest 'where nothing keeps a demo in' => sub {
+    my $demo = 'Lyn::Ui::RemoteDemo';
+    is($demo->kept_in_by('darwin'), $^O eq 'darwin' ? 'sandbox' : undef, 'macOS: its sandbox') if $^O eq 'darwin' || !-e '/usr/bin/sandbox-exec';
+    is($demo->kept_in_by($_), undef, "$_: nothing") for 'freebsd', 'MSWin32', 'openbsd';
+    { local $Lyn::Ui::RemoteDemo::SANDBOX = '/none'; is($demo->kept_in_by('darwin'), undef, 'macOS without it'); is_deeply([ Lyn::Ui::RemoteDemo::_mac_sandbox($^X, '/tmp') ], []); }
+    local $^O = 'freebsd';
+    ok(!eval { $demo->render("sub X() { return <b>x</b>; }\n", "sub Demo() { return <b>x</b>; }\n"); 1 }, 'a demo isn\'t run');
+    like($@, qr/\ADemos aren't run on this system: only on macOS, and on Linux .* Its source is in the Code tab\.\n\z/, 'and Studio says why');
+    my ($app) = fresh();
+    my $res = ask($app, 'GET', '/_lyn/studio/api/ui/remote/demo?repo=acme/ui&file=components/Data/Box/component/Box.lynp&demo=components/Data/Box/demo/Demo.lynp', headers => { 'Sec-Fetch-Site' => 'same-origin' });
+    is($res->{status}, 500);
+    like($res->{body}, qr/\ADemos aren't run on this system/, 'in the frame');
+};
+
+subtest "Linux's filter, as the kernel reads it" => sub {
+    my $filter = 'Lyn::Ui::DemoFilter';
+    ok(!$filter->is_known('riscv64'), 'not for every processor');
+    ok(!eval { $filter->apply('riscv64'); 1 }, 'it can\'t be put on there'), is($@, "There is no filter for riscv64 processors\n");
+    my ($allow, $refuse, $kill) = (0x7FFF0000, 0x00050001, 0x80000000);
+    my $asks = sub ($machine, $number, $second = 0, $arch = undef) {
+        my @ops = $filter->program($machine);
+        my %word = (0 => $number, 4 => $arch // { x86_64 => 0xC000003E, aarch64 => 0xC00000B7 }->{$machine}, 24 => $second);
+        my ($at, $a) = (0, undef);
+        while (1) {
+            my ($code, $yes, $no, $value) = @{ $ops[$at++] // return 'past the end' };
+            if    ($code == 0x20) { $a = $word{$value} // return "reads $value" }
+            elsif ($code == 0x06) { return $value }
+            else                  { $at += ($code == 0x15 ? $a == $value : $a >= $value) ? $yes : $no }
+        }
+    };
+    for my $case ([ x86_64 => 0, 1, 2, 257, 41, 42, 56, 57, 59, 62, 72, 16, 157, 101, 435 ], [ aarch64 => 63, 64, undef, 56, 198, 203, 220, undef, 221, 129, 25, 29, 167, 117, 435 ]) {
+        my ($machine, $read, $write, $open, $openat, $socket, $connect, $clone, $fork, $exec, $signal, $fcntl, $ioctl, $prctl, $ptrace, $clone3) = @$case;
+        is($asks->($machine, $_), $allow, "$machine: call $_ goes on") for $read, $write;
+        is($asks->($machine, $_), $refuse, "$machine: call $_ is refused") for grep { defined } $open, $openat, $socket, $connect, $clone, $fork, $exec, $signal, $prctl, $ptrace, $clone3, 9999;
+        is($asks->($machine, $fcntl, $_), $allow, "fcntl $_") for 0 .. 4, 1030;
+        is($asks->($machine, $fcntl, $_), $refuse, "no fcntl $_ (it makes the kernel send signals)") for 8, 10, 15, 1024;
+        is($asks->($machine, $ioctl, 0x5401), $allow, 'whether it is a terminal'), is($asks->($machine, $ioctl, 0x5412), $refuse, 'but nothing typed into one');
+        is($asks->($machine, $read, 0, 0x40000003), $kill, 'a call of another processor\'s kind');
+        ok(!grep({ $_->[1] > 255 || $_->[2] > 255 } $filter->program($machine)), 'no jump is too far for the kernel');
+    }
+    is($asks->('x86_64', 0x40000000), $refuse, 'x32');
 };
 
 subtest "the demo's process, from inside" => sub {
@@ -398,6 +474,7 @@ subtest "the demo's process, from inside" => sub {
     my $dir = app_dir('demo.json' => JSON::PP->new->encode({ title => 'T', component => $BOX, demo => $DEMO }));
     my $locked = 0;
     my $html = Lyn::Ui::DemoProcess::document($dir, sub { $locked++; return [] });
+    ok(!eval { Lyn::Ui::DemoProcess::lock_down(''); 1 }, 'nothing is run where nothing keeps it in'), like($@, qr/Nothing keeps/);
     is($locked, 1, 'it is locked down once, before any of the code runs');
     like($html, qr/<b class="box">Ünï 😀 &lt;\/script&gt; ✓<\/b>/, 'and gives the page');
     my %opens = map { $_ => 1 } qw(open);

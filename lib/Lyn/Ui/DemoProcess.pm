@@ -26,6 +26,7 @@ use Lyn::Http::Response;
 use Lyn::Project;
 use Lyn::Runtime::BrowserRuntime;
 use Lyn::Runtime::Helpers;
+use Lyn::Ui::DemoFilter;
 
 # The process of a remote component's demo: see Lyn::Ui::RemoteDemo, which starts it. It does everything that needs a
 # file first (loads Lyn, reads the sources, turns them into Perl), then gives up what that code must not have, and only
@@ -52,13 +53,15 @@ my %PACKAGE = map { $_ => 1 } qw(
 my %FUNCTION = map { $_ => 1 } qw(Lyn::Db::has_connection B::svref_2object B::SV::FLAGS Lyn::Runtime::BrowserRuntime::version Lyn::Runtime::BrowserRuntime::perl_spec);
 my @POSIX = qw(import load_imports ceil floor fmod fmax fmin round trunc lround pow log10 log2 strftime mktime strtol strtod INT_MAX INT_MIN DBL_MAX DBL_MIN);
 
-# What a process does with $ARGV[0], the folder of the run: prints the page and ends with 0, or says why not and ends with 1
+# What a process does with $ARGV[0], the folder of the run, and $ARGV[1], what keeps it in ("sandbox": it was started in
+# one, "filter": it has to shut itself in): prints the page and ends with 0, or says why not and ends with 1
 sub main ($class) {
     my $exit = \&POSIX::_exit;    # (no END blocks or destructors of the demo's)
     # What the demo prints itself would come before the page
     open my $out, '>&', \*STDOUT and open STDOUT, '>', '/dev/null' or die "The demo's process has no output: $!\n";
+    my ($dir, $by) = @ARGV;
     my $done = eval {
-        my $html = document($ARGV[0], \&lock_down);
+        my $html = document($dir, sub { lock_down($by) });
         utf8::encode($html);
         print {$out} $html and close $out;
     };
@@ -109,7 +112,8 @@ sub document ($dir, $lock_down) {
 
 # Gives up, for the rest of this process, what somebody else's code must not have. Returns what has to stay in a
 # variable of the caller's until the end: the open files that keep others from being opened.
-sub lock_down {
+sub lock_down ($by) {
+    die "Nothing keeps this demo in\n" unless $by eq 'sandbox' || $by eq 'filter';
     my $held = hold_descriptors();
     # What it prints itself would come before the page
     my $mask    = \&Opcode::opmask_add;
@@ -129,6 +133,7 @@ sub lock_down {
     $_   = 'lib' for values %INC;
     @ARGV = ();
     ($0, $^X) = ('demo', 'perl');
+    Lyn::Ui::DemoFilter->apply if $by eq 'filter';
     $mask->($denied);
     return $held;
 }

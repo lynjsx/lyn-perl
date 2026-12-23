@@ -176,7 +176,7 @@ subtest 'what other databases are asked' => sub {
         # (information_schema.table_constraints has only the tables a user may change: no primary key for one who may read)
         unlike($said, qr/table_constraints/, 'the primary key, for a user who may only read too') if $driver eq 'Pg';
         like($said, qr/FROM \Q$quoted{$driver}\E ORDER BY [`"]id[`"] LIMIT 25 OFFSET 0/, 'or a name');
-        like($said, { Pg => qr/table_schema = current_schema\(\)/, mysql => qr/table_schema = DATABASE\(\)/, MariaDB => qr/table_schema = DATABASE\(\)/, Oracle => qr/ORDER BY table_name/ }->{$driver}, 'only of this database');
+        like($said, { Pg => qr/pg_table_is_visible\(c\.oid\)/, mysql => qr/table_schema = DATABASE\(\)/, MariaDB => qr/table_schema = DATABASE\(\)/, Oracle => qr/ORDER BY table_name/ }->{$driver}, 'only of this database');
 
         $dbh->{said} = [];
         $db->read('SELECT * FROM users');

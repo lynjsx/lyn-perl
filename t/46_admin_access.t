@@ -64,6 +64,7 @@ for my $driver (sort keys %OPEN) {
             is(refused(sub { $P->update_user_group($id, name => 'X') }), "User group #$n not found.", 'update_user_group');
             is(refused(sub { $P->set_group_roles($id, [ $role->{id} ]) }), "User group #$n not found.", 'set_group_roles');
             is(refused(sub { $P->set_group_members($id, [1]) }), "User group #$n not found.", 'set_group_members');
+            is(refused(sub { $P->$_($id, []) }), (/role_p/ ? 'Role' : 'User group') . " #$n not found.", "$_ with nothing") for qw(set_role_permissions set_group_roles set_group_members);
         }
         is(refused(sub { $P->update_user_group($group->{id}, name => 'X', roleIds => [ $other->{id}, 99 ]) }), 'Role #99 not found.');
         is(refused(sub { $P->create_user_group('New', roleIds => [99]) }), 'Role #99 not found.');
@@ -153,6 +154,34 @@ for my $driver (sort keys %OPEN) {
         is_deeply($P->get_user_group($group->{id})->{roleIds}, [], 'a role that was taken away meanwhile is in no group');
     };
 }
+
+# One transaction has taken a role away and isn't done; another gives that role to a group meanwhile
+subtest 'a change waits for the one before it: PostgreSQL' => sub {
+    plan skip_all => 'needs LYN_TEST_PG, a PostgreSQL to work in' unless $OPEN{PostgreSQL};
+    my $file  = fresh($OPEN{PostgreSQL});
+    my $role  = $P->create_role('Gone');
+    my $group = $P->create_user_group('G');
+    Lyn::Db->reset;    # (a connection isn't shared with a child)
+    $P->reset;
+    pipe my $ready, my $tell or die $!;
+    my $pid = fork // die $!;
+    if (!$pid) {
+        $OPEN{PostgreSQL}->($file);
+        $P->list_roles;
+        sysread $ready, my $go, 1;
+        POSIX::_exit(refused(sub { $P->set_group_roles($group->{id}, [ $role->{id} ]) }) eq "Role #$role->{id} not found." ? 0 : 1);
+    }
+    my $conn = $OPEN{PostgreSQL}->($file);
+    $conn->transaction(sub {
+        $conn->table('lyn_roles')->where('id', $role->{id})->delete_rows;
+        syswrite $tell, 'x';
+        select undef, undef, undef, 1;
+        is(waitpid($pid, POSIX::WNOHANG()), 0, 'the other one waits');
+    });
+    waitpid $pid, 0;
+    is($?, 0, 'and is then told that the role is gone');
+    is(rows('lyn_group_roles'), 0, 'no group points to it');
+};
 
 subtest 'tables another process makes at the same time' => sub {
     fresh($OPEN{'sqlite3 CLI'});

@@ -174,6 +174,11 @@ subtest 'one that can\'t be used' => sub {
         my $start = Time::HiRes::time();
         refused($app, 'db/tables?connection=silent', undef, 500, qr/didn't answer within 1 seconds/);
         cmp_ok(Time::HiRes::time() - $start, '<', 10, 'a server that says nothing doesn\'t hold Studio up');
+        if ($ENV{LYN_TEST_PG}) {    # (its library waits in C, where Perl's own alarm isn't heard)
+            Lyn::Db->register(silent => sub { DBI->connect('dbi:Pg:host=127.0.0.1;dbname=x;sslmode=disable;gssencmode=disable;port=' . $server->sockport, 'u', '', { RaiseError => 1, PrintError => 0 }) });
+            refused($app, 'db/tables?connection=silent', undef, 500, qr/didn't answer within 1 seconds/);
+            cmp_ok(Time::HiRes::time() - $start, '<', 20, 'nor does a driver that waits for one');
+        }
         my $rang = 0;
         local $SIG{ALRM} = sub { $rang++ };
         alarm 60;
@@ -229,8 +234,16 @@ subtest 'an empty database, and one that fails' => sub {
         }
         is((studio($app, 'migrations/run', {}))[0], 500, "$kind: nothing is migrated") if $kind ne 'empty';
     }
+    # lyn.json's database, whose folder can't be made: what drives it is known all the same
+    my ($app, $dir) = app('lyn.json' => '{"name": "C", "database": "data/app.sqlite"}', 'data' => 'a file');
+    is_deeply([ @{ right($app, 'overview') }{qw(dbConnected dbDriver tablesCount)} ], [ $F, 'sqlite', 0 ], 'a project database that can\'t be opened');
+    # A migration on another connection that registers a default database: the app keeps its own
+    Lyn::Db->reset;
+    Lyn::Db->register(sub { Lyn::Db::Connection->new(path => "$dir/own.sqlite") });
+    Lyn::Db->with_default(Lyn::Db->connect("$dir/side.sqlite", name => 'side'), sub { Lyn::Db->register(sub { die "the migration's\n" }) });
+    is(eval { Lyn::Db->connection->path } // $@, "$dir/own.sqlite", 'the app\'s own default database');
     # What failed once is tried again
-    my ($app, $dir) = app();
+    ($app, $dir) = app();
     my $up = 0;
     Lyn::Db->register('default', sub { die "down\n" unless $up; return Lyn::Db->connect("$dir/b.sqlite") });
     is(right($app, 'overview')->{dbConnected}, $F, 'a database that is down');

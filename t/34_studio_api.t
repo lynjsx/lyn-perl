@@ -462,6 +462,12 @@ subtest 'in production there is no Studio' => sub {
     is(ask($app, 'GET', '/_lyn/studio')->{status}, 404, 'page');
     is(ask($app, 'GET', '/_lyn/studio/api/overview')->{status}, 404, 'API');
     ok(!eval { $app->studio(guard => sub { 1 }); 1 }, 'nor can a guard turn it on by accident');
+    # (Studio itself, for an app that calls it without Lyn::Http::App)
+    my $studio = Lyn::Studio->new($app->{project}, $app->{profiler});
+    my $answer = sub ($action) { return $studio->handle(Lyn::Http::Request->new(method => 'GET', path => "/_lyn/studio/api/$action", remote_addr => '127.0.0.1', headers => { Host => 'localhost:8080' }))->{body} };
+    my ($features) = $answer->('overview') =~ /"features":\[([^\]]*)\]/;
+    like($features, qr/"activity\.live"/) and unlike($features, qr/"activity\.mail"/, 'no mail is kept, so there is no page for it');
+    like($answer->('mail'), qr/Unknown studio endpoint/, 'nor an answer');
 };
 
 done_testing;

@@ -387,6 +387,8 @@ subtest 'every message Studio shows is without passwords' => sub {
     {
         local @ENV{qw(DEPLOY_KEY_DIR DEPLOY_KEY)} = ('/usr', 'abcd-1');
         is($M->message('/usr/x abcd-1'), "/usr/x $MASK", 'the path of a folder is no secret, whatever its setting is called');
+        local $ENV{DEPLOY_KEY} = 'dev';
+        is($M->message('in development'), 'in development', 'nor one of three characters, which is in every text');
     }
     is($M->message('{"url":"app:s3cret@host"}'), qq({"url":"$MASK\@host"}), 'a user and a password in JSON');
     my $began = Time::HiRes::time();

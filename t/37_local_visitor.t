@@ -80,6 +80,7 @@ my %TUNNELS = (
     'the same, unquoted'         => { Forwarded => 'for=;proto=http' },
     'Forwarded for spaces'       => { Forwarded => 'for=" "' },
     'a quote left open around a name'  => { 'X-Forwarded-For' => '127.0.0.1', 'X-Forwarded-Host' => '"localhost' },
+    'a name in X-Original-Host, though X-Forwarded-For says 127.0.0.1' => { 'X-Forwarded-For' => '127.0.0.1', 'X-Original-Host' => 'abc.example-tunnel.dev' },
     'a quote closed behind a name'     => { 'X-Forwarded-For' => '127.0.0.1', 'X-Forwarded-Host' => 'localhost"' },
     'a quote left open around an address' => { 'X-Forwarded-For' => '"127.0.0.1' },
 );

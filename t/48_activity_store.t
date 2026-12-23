@@ -248,6 +248,11 @@ subtest 'a mail as it was sent, and what Studio says of it' => sub {
         is(ref $@, 'T::Quiet', 'an exception that is an object');
         like($last->()->{error}, qr/\S/, 'has a text');
 
+        # Whoever uses Studio keeps it on
+        $store->_write('on.json', { %{ $store->on }, until => time() + 100 });
+        studio($app, 'overview');
+        cmp_ok($store->on->{until}, '>', time() + 86_000, 'a request to Studio: for another 24 hours');
+
         # A subject and texts that are missing
         Lyn::Mail->reset;
         Lyn::Mail->deliver(to => 'ann@x.example');

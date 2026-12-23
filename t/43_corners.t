@@ -231,6 +231,7 @@ subtest 'a redirect stays on this site' => sub {
         my $shown = defined $url ? $url =~ s/([^\x21-\x7e])/sprintf '\\x%02x', ord $1/ger : 'undef';
         ok(!eval { Lyn::Http::Response->redirect($url); 1 }, "refused: $shown") and like($@, qr/refusing external URL|has a control character/, 'and it says why');
         ok(!eval { Lyn::Runtime::Page->redirect($url); 1 }, "by a page too: $shown");
+        ok(!Lyn::Http::Response->is_local_url($url), "nor is it called local: $shown");
     }
     is(Lyn::Http::Response->redirect($_)->header('Location'), $_, "fine: $_") for '/', '/a//b', '/a?next=//b', 'next', '?q=1', '#top', '/a:b', './x';
     for my $url ("https://a.example/\n", "\thttps://a.example/", "/a\0") {

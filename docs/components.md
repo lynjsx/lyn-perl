@@ -52,6 +52,10 @@ sub Search() {
 A component without state, event handlers or a `Page->title`/`head`/`redirect` that reads state is static: it ships
 no JavaScript, even when a component inside it is an island.
 
+### Comments in markup
+
+`{/* … */}` is a comment: nothing of it reaches the page, whatever quotes or brackets it holds. Braces with only Perl comments (`# …`) in them work too.
+
 ### Text elements
 
 `<textarea>{$v}</textarea>` shows `$v` as its initial text; when `$v` is state, the browser sets the textarea's value

@@ -45,12 +45,9 @@ sub _without_place ($text) {
 
 # The message without the user and password of an address (also one that can't be parsed, or without a scheme), the values
 # of password= and the like, and the values of secret settings
-sub secrets ($class, $message) {
+sub secrets ($class, $message, $settings = $class->settings) {
     my $text = Lyn::Text->chars($message) // '';
-    if (my @known = $class->_settings) {
-        my $any = join '|', map { quotemeta } @known;
-        $text =~ s/$any/TEXT/ge;
-    }
+    $text =~ s/$settings/TEXT/ge if $settings;
     $text =~ s/(\S++)/_address($1)/ge if index($text, '@') >= 0;
     $text =~ s/\b(password|passwd|pwd)(\s*=\s*)(?:"[^"]*+"?|'[^']*+'?|[^\s;,&)]++)/$1 . $2 . TEXT/gie;
     return $text;
@@ -72,7 +69,8 @@ sub _address ($word) {
 
 # The values of the settings whose names say that they are secret, from .env files and the environment, as they are and as
 # an address has them; the longest first. (Not one of less than 4 characters: it is in every text.)
-sub _settings ($class) {
+# As a pattern, for whoever masks many texts at once; undef when there are none
+sub settings ($class) {
     my %seen;
     for my $pair ((map { [ $_, Lyn::Env->loaded($_) ] } @{ Lyn::Env->loaded_keys }), (map { [ $_, $ENV{$_} ] } keys %ENV)) {
         my ($name, $value) = @$pair;
@@ -81,7 +79,8 @@ sub _settings ($class) {
         my $sent = Lyn::Text->bytes($text) =~ s/([^A-Za-z0-9._~-])/sprintf '%%%02X', ord $1/ger;
         $seen{$_} = 1 for $text, $sent;
     }
-    return sort { length($b) <=> length($a) || $a cmp $b } keys %seen;
+    my $any = join '|', map { quotemeta } sort { length($b) <=> length($a) || $a cmp $b } keys %seen;
+    return length $any ? qr/$any/ : undef;
 }
 
 1;

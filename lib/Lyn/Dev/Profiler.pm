@@ -22,9 +22,12 @@ use JSON::PP ();
 use POSIX ();
 use Scalar::Util ();
 use Time::HiRes ();
+use Lyn::Dev::Mask;
+use Lyn::Dev::SqlPlaceholders;
 use Lyn::Json;
 use Lyn::Runtime::Helpers ();
 use Lyn::Runtime::ContextStore;
+use Lyn::Text;
 
 use constant {
     MAX_ENTRIES    => 80,
@@ -32,6 +35,7 @@ use constant {
     MAX_PREVIEW    => 512,
     MAX_PARSED     => 65_536,    # JSON::PP reads about a megabyte per second: a longer body is shown as text
     MAX_QUERIES    => 50,
+    MAX_SQL        => 100_000,   # of a statement
     MASK           => "\x{2022}" x 8,
 };
 
@@ -39,6 +43,9 @@ my %REDACT_HEADERS = map { $_ => 1 } qw(cookie set-cookie authorization x-csrf-t
     x-lyn-service-sig x-lyn-service-nonce);
 my $REDACT_KEYS = qr/password|passwd|pwd|passphrase|secret|token|apikey|privatekey|credential|authorization|creditcard|cardnumber|cvv|grants/;
 my $HASHES = qr/\$(?:2[abxy]|argon2id?)\$[^\s"'<>&]+|\bpbkdf2\$[0-9]+\$[^\s"'<>&]+|\beyJ[\w-]+\.[\w-]+\.[\w-]*/;
+
+my $PART = qr/(?:[^"\\]++|\\.)*+/s;    # of a text in JSON
+our $SETTINGS;                       # the values of secret settings, as a pattern, while a request is recorded
 
 sub new ($class, %opts) {
     return bless { dir => $opts{cache_dir}, project => $opts{project}, max => $opts{max} // MAX_ENTRIES, entries => [], lines => undef }, $class;
@@ -53,6 +60,7 @@ sub record ($self, %args) {
     $sql_ms += $_->{ms} for @queries;
 
     local $self->{secrets} = {};
+    local $SETTINGS = Lyn::Dev::Mask->settings;
     my $query = eval { $req->query } // {};
     $self->_collect($query);
     $self->_collect(($route // {})->{params} // {});
@@ -216,8 +224,12 @@ sub _remember ($self, $value) {
     return;
 }
 
+# The one masking function of all messages: passwords in addresses, and the values of secret settings
+sub _mask ($text) { return Lyn::Dev::Mask->secrets($text, $SETTINGS) }
+
 # Takes out the values masked elsewhere in this request (not ones so short that they are in every text)
 sub _forget ($self, $text) {
+    $text = _mask($text);
     my %forms;
     for my $secret (grep { length >= 4 } keys %{ $self->{secrets} }) {
         my $bytes = $secret;
@@ -237,9 +249,9 @@ sub _redact_text ($self, $text) {
     $text = $self->_forget($text);
     my $masked = sub ($before, $key, $all) { return _is_sensitive($key =~ s/%([0-9A-Fa-f]{2})/chr hex $1/ger) ? $before . MASK : $all };
     # "password": "abc, the end may be missing
-    $text =~ s/("((?:[^"\\]|\\.)*+)"\s*:\s*)(?:"(?:[^"\\]|\\.)*+"?|[^\s,}\]"\[{]+)/$masked->($1, $2, $&)/gse;
+    $text =~ s/("($PART)"\s*:\s*)(?:"$PART"?|[^\s,}\]"\[{]+)/$masked->($1, $2, $&)/gse;
     # "tokens": [... or "args": [...: where it ends isn't known, and arguments go by position. All that follows goes
-    while ($text =~ /"((?:[^"\\]|\\.)*+)"\s*:\s*[\[{]/gs) {
+    while ($text =~ /"($PART)"\s*:\s*[\[{]/gs) {
         next unless $1 eq 'args' || _is_sensitive($1);
         $text = substr($text, 0, $+[0]) . MASK;
         last;
@@ -270,7 +282,8 @@ sub _sanitize ($value, $depth = 0) {
     return $value unless B::svref_2object(\$value)->FLAGS & B::SVf_POK();    # (a number)
     my $text = _chars($value);
     return MASK if $text =~ /\A$HASHES\z/;
-    return length($text) > 1024 ? substr($text, 0, 1024) . "\x{2026}" : $text;
+    my $kept = _mask(substr $text, 0, 65_536);
+    return length($kept) > 1024 ? substr($kept, 0, 1024) . "\x{2026}" : $kept;
 }
 
 # The request's body: its fields, or text
@@ -333,19 +346,24 @@ sub _redact_rpc ($self, $call) {
 # One SQL statement: its values masked where they go to a sensitive column, look like a password hash, or repeat a
 # value masked in the request
 sub _query ($self, $query) {
-    my $columns = _placeholder_columns($query->{sql});
+    my $values = $query->{bindings} // [];
+    my $kinds  = Lyn::Dev::SqlPlaceholders->of(_chars($query->{sql}), scalar @$values, \&_is_sensitive);
     my @out;
-    my $i = 0;
-    for my $value (@{ $query->{bindings} // [] }) {
-        my $column = $columns->[ $i++ ];
-        my $plain  = defined $value && !ref $value;
-        push @out, (defined $column && _is_sensitive($column)) || ($plain && $self->{secrets}{ _chars($value) })
-            || ($plain && $value =~ $HASHES) ? MASK : _sanitize($value);
+    for my $i (0 .. $#$values) {
+        my $value = $values->[$i];
+        my $kind  = $kinds->[$i] // '';
+        my $plain = defined $value && !ref $value;
+        push @out, $kind eq 'secret' || ($plain && (
+            # (where the column can't be told, nothing is kept that could be a secret: every text)
+            ($kind eq 'unknown' && !_is_number_like($value)) || $self->{secrets}{ _chars($value) } || $value =~ $HASHES)) ? MASK : _sanitize($value);
     }
+    my ($start, $cut) = Lyn::Text->start($query->{sql}, 4 * MAX_SQL);    # (at most 4 bytes each)
+    my $sql = $self->_forget($start) =~ s/$HASHES/MASK/ger;
+    $sql = substr($sql, 0, MAX_SQL) . ' (cut at 100,000 characters)' if $cut || length($sql) > MAX_SQL;
     return {
         connection => $query->{connection} // 'default',
         time       => 0 + sprintf('%.3f', $query->{time} // 0),
-        sql        => $self->_forget(_chars($query->{sql})) =~ s/$HASHES/MASK/ger,
+        sql        => $sql,
         bindings   => \@out,
         rows       => 0 + ($query->{rows} // 0),
         durationMs => _ms($query->{ms}),
@@ -353,41 +371,8 @@ sub _query ($self, $query) {
     };
 }
 
-# The column each `?` of $sql is compared with or inserted into, in order (undef when unknown)
-sub _placeholder_columns ($sql) {
-    # (a ?, a comma or a bracket in a text, a comment or a quoted name is none of the statement's)
-    my $plain = $sql =~ s{'(?:[^']|'')*+'|--[^\n]*|/\*.*?(?:\*/|\z)|"(?:[^"]|"")*+"|`[^`]*+`}{
-        my $part = $&;
-        $part =~ /\A'/ ? "''" : $part =~ /\A["`]/ ? $part =~ tr/?(),/_/r : ' '
-    }gser;
-    my (@insert, $values_at, $list_at);
-    # (a name in quotes may hold spaces)
-    if ($plain =~ /\A\s*(?:INSERT|REPLACE)\b(?:\s+\w+)*?\s+INTO\s+(?:"[^"]*"|`[^`]*`|[^\s("`])+(?:\s+AS\s+\w+)?\s*\(([^)]*)\)\s*(?:OVERRIDING\s+\w+\s+VALUE\s*)?(VALUES|SELECT)\b/i) {
-        $values_at = $+[0];
-        $list_at   = uc $2 eq 'SELECT' ? 0 : 1;    # how many brackets deep the values are
-        @insert = map { s/\A[\s"`\[]+|[\s"`\]]+\z//gr } split /,/, $1;
-    }
-    my @columns;
-    my ($depth, $n) = (0, 0);    # brackets open, and the value of the row, where the walk through the values is
-    while ($plain =~ /(\?)|([(])|([)])|(,)|\b(?:ON|RETURNING|FROM|WHERE|UNION|LIMIT)\b/gi) {
-        my ($mark, $open, $close, $comma) = ($1, $2, $3, $4);
-        my ($from, $to) = ($-[0], $+[0]);
-        if (defined $values_at && $from >= $values_at) {
-            # In VALUES (1, ?, LOWER(?)), (?, ?, ?): each goes to the column of the value it is in
-            if    (defined $open)  { $depth++; $n = 0 if $depth == $list_at }
-            elsif (defined $close) { $depth-- }
-            elsif (defined $comma) { $n++ if $depth == $list_at }
-            elsif (defined $mark)  { push @columns, $insert[$n]; next }
-            else                   { undef $values_at if !$depth }    # ON CONFLICT ... DO UPDATE SET, RETURNING, FROM
-        }
-        next unless defined $mark;
-        # name = ?, name IN (?, ?), name = LOWER(?)
-        my $before = substr($plain, $from > 200 ? $from - 200 : 0, $from > 200 ? 200 : $from);
-        push @columns, $before =~ /([A-Za-z_]\w*)["`\]]?\s*(?:=|<>|!=|<=|>=|<|>|\bLIKE|\bIN\s*\((?:\s*\?\s*,)*)\s*(?:\w+\s*\((?:[^()]*,)?\s*)*\z/i ? $1 : undef;
-        pos($plain) = $to;
-    }
-    return \@columns;
-}
+# A number Perl holds as one
+sub _is_number_like ($value) { return B::svref_2object(\$value)->FLAGS & B::SVf_POK() ? 0 : 1 }
 
 sub _redact_headers ($self, $headers) {
     return { map {

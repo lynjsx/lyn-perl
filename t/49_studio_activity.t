@@ -283,6 +283,15 @@ subtest 'a task that takes longer than Studio waits' => sub {
     my @left;
     ok(wait_for(sub { studio($app, 'schedules'); @left = glob("$ENV{TMPDIR}/lyn-perl-$>/task-runs/*.json"); !@left }), 'nothing is left of the run') or diag "@left";
 
+    # The files of a server that died while it waited: whoever runs a task next removes them, but not those of a run that goes on
+    my $runs = "$ENV{TMPDIR}/lyn-perl-$>/task-runs";
+    my ($dead, $recent, $other) = map { "$runs/$_" } 'a' x 24 . '.json', 'b' x 24 . '.json', 'notes.json';
+    for my $file ($dead, $recent, $other) { spew($file, '{}') }
+    utime time - 3700, time - 3700, $dead, $other;
+    run_task($app, 'fine');
+    is_deeply([ map { -e $_ ? 1 : 0 } $dead, $recent, $other ], [ 0, 1, 1 ], 'the file of a server that is gone is removed');
+    unlink $recent, $other, "$dir/fine";
+
     # An app that starts slower than that: the task still runs
     unlink "$dir/fine";
     local $ENV{T_SLOW} = 2;

@@ -116,6 +116,13 @@ subtest 'a cache in memory, in files, in Redis' => sub {
         is_deeply(studio($app, 'cache')->{entries}, [], 'nothing left');
         is(Lyn::Cache->get('lyn:revoked:abc'), 1, 'a signed-out session stays signed out');
         is(Lyn::Cache->is_kept('app-nonce'), 1, 'a used token stays used');
+        if ($kind eq 'RedisStore') {
+            # What an older version put there, without noting that it is kept
+            Lyn::Cache->put($_, 1) for my @old = ('lyn:revoked:old', 'lyn:revoked-user:7', 'lyn:svc-nonce:n1');
+            Lyn::Cache->put('lyn:other', 1);
+            Lyn::Cache->flush;
+            is_deeply([ map { Lyn::Cache->get($_) } @old, 'lyn:other' ], [ 1, 1, 1, undef ], 'sessions that were signed out before an update, and used tokens, stay so');
+        }
         is(Lyn::Cache->within_limit('ключ', 1, 60), $kind eq 'MemoryStore' ? undef : 1, 'counting for several processes') and Lyn::Cache->within_limit('ключ', 1, 60);
         is(Lyn::Cache->within_limit('ключ', 1, 60), $kind eq 'MemoryStore' ? undef : 0, 'where they share it');
     }

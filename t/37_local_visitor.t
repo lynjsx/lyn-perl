@@ -54,6 +54,8 @@ my %TUNNELS = (
     'a name in X-Original-Host'  => { 'X-Original-Host' => 'abc.example-tunnel.dev' },
     'Forwarded'                  => { Forwarded => 'for=127.0.0.1, for="[2001:db8::7]:4711";proto=https' },
     'Forwarded that says For'    => { Forwarded => 'For=203.0.113.9;Proto=https' },
+    'Forwarded for this computer, at another name' => { Forwarded => 'for=127.0.0.1;host=evil.example' },
+    'and in quotes, first'       => { Forwarded => 'host="evil.example:8080";for="127.0.0.1:4711"' },
     'Forwarded that hides it'    => { Forwarded => 'for=_hidden' },
     'Forwarded with only a name' => { Forwarded => 'proto=https;Host="abc.example-tunnel.dev:443"' },
     'an address after the address' => { Forwarded => 'for=127.0.0.1 for=203.0.113.9;proto=https' },
@@ -118,6 +120,7 @@ subtest 'addresses and hosts' => sub {
         is_deeply($V->allowed_names([ 'Other.test', '' ], 'LYN_ADMIN_HOSTS'), { 'myapp.test' => 1, '::5' => 1, 'other.test' => 1 }, 'names from the environment and the app');
     }
     is_deeply($V->allowed_names(undef, 'LYN_ADMIN_HOSTS'), {}, 'or none');
+    ok(!exists $ENV{LYN_ADMIN_HOSTS}, 'asking for them sets nothing in the environment');
 };
 
 subtest 'who is local' => sub {

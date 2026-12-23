@@ -12,6 +12,7 @@ use JSON::PP ();
 use LynTest::App qw(app_dir spew studio have_sqlite);
 
 use Lyn::Db;
+use Lyn::Http::App;
 use Lyn::Dev::Database;
 use Lyn::Dev::SqlGuard;
 use Lyn::Json;
@@ -151,6 +152,21 @@ package FakeDbh {
     sub rollback ($self) { push @{ $self->{said} }, 'rollback'; $self->{AutoCommit} = 1; return 1 }
 }
 package main;
+
+# The sqlite3 tool runs a line that starts with a dot itself. From Studio's SQL runner it must be SQL, and an error then
+subtest 'a command of the sqlite3 tool is no SQL' => sub {
+    plan skip_all => 'sqlite3 CLI not available' unless have_sqlite();
+    my $dir = app_dir('lyn.json' => '{"database": "app.sqlite"}', 'ui/pages/index.lynp' => "sub Home() { return <p>x</p>; }\n");
+    my $app = Lyn::Http::App->from_dir($dir);
+    is((studio($app, 'db/query', { sql => 'CREATE TABLE t (a)', allowWrite => JSON::PP::true }))[0], 200, 'a table');
+    for my $sql (".shell touch $dir/made", ".output $dir/made\nSELECT 1", "SELECT 1;\n.shell touch $dir/made", "/* a */.shell touch $dir/made", ".print hello", " \n.backup $dir/made") {
+        my ($status, $said) = studio($app, 'db/query', { sql => $sql, allowWrite => JSON::PP::true });
+        is($status, 500, $sql =~ s/\Q$dir\E/DIR/r =~ s/\n/\\n/r) or diag explain $said;
+        like($said->{error}, qr/syntax error/, 'is an error of the database');
+        ok(!-e "$dir/made", 'nothing ran');
+    }
+    Lyn::Db->reset;
+};
 
 subtest 'what other databases are asked' => sub {
     %FakeDbh::ANSWERS = (

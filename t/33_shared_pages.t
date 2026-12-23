@@ -87,6 +87,8 @@ subtest 'the pages as they are served' => sub {
     like($studio->{headers}{'content-type'}, qr{\Atext/html; ?charset=utf-8}i, 'as UTF-8');
     is($studio->{headers}{'cache-control'}, 'no-store', 'not kept');
     is($studio->{headers}{'x-content-type-options'}, 'nosniff', 'not guessed at');
+    is($studio->{headers}{'x-frame-options'}, 'DENY', 'nor shown in the frame of another site');
+
 
     my %values = (__BASE_JSON__ => '"/_lyn/admin"', __ADMIN_TITLE__ => 'Shop Admin', __ADMIN_PREFIX__ => '/_lyn/admin');
     my $admin = ask($app, 'GET', '/_lyn/admin');

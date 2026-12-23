@@ -145,7 +145,8 @@ sub is_ip_host ($class, $host) { return defined $class->address($class->host_nam
 sub allowed_names ($class, $list, $variable) {
     require Lyn::Env;
     my %names;
-    for my $host (@{ $list // [] }, map { split /,/ } grep { defined } $ENV{$variable}, Lyn::Env->loaded($variable)) {
+    my $value = $ENV{$variable};    # (a copy: naming an entry in the list would make an empty variable)
+    for my $host (@{ $list // [] }, map { split /,/ } grep { defined } $value, Lyn::Env->loaded($variable)) {
         my $name = $class->host_name($host);
         $names{$name} = 1 if defined $name;
     }

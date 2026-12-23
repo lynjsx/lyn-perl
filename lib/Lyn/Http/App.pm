@@ -382,12 +382,6 @@ sub _dispatch ($self, $req) {
     # (again: Studio's guard may look at the user the middlewares signed in)
     $self->_impersonate($req);
 
-    # Populate request user from signed lyn_admin_session cookie when admin panel is active
-    if ($self->{admin} && !defined($req->real_user)) {
-        my $admin_u = $self->{admin}->decode_admin_cookie($req);
-        $req->user($admin_u) if defined $admin_u;
-    }
-
     # 1. Health endpoint (version details only in dev)
     if ($path eq '/_lyn/health') {
         return Lyn::Http::Response->json({ ok => JSON::PP::true, framework => 'lyn-perl' }, headers => { 'Cache-Control' => 'no-store' })
@@ -603,6 +597,16 @@ sub _throttle_page ($self, $route, $req) {
 # ------------------------------------------------------------------------------------------------
 # Handlers
 
+# Who signs in to the Admin Console is signed in there, not in the app. Only an endpoint or server function that the
+# console lists as its own sees them as the user, when nobody is signed in to the app: its page calls those itself.
+sub _console_user ($self, $entry, $req, $path = undef) {
+    my $admin = $self->{admin} or return;
+    return if defined($req->user) || !$admin->is_console_item($entry, $path);
+    my $user = $admin->console_user($req);
+    $req->user($user) if defined $user;
+    return;
+}
+
 # Whether the Admin Console would let this client use an item with the given ability: in development it needs no login
 # on the developer's own machine.
 sub _console_allows ($self, $ability, $req) {
@@ -618,6 +622,10 @@ sub _handle_rpc ($self, $req) {
     return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Invalid JSON body' }, status => 400)
         unless ref($payload) eq 'HASH' && (defined($payload->{fn}) || ref($payload->{batch}) eq 'ARRAY');
 
+    if (ref($payload->{batch}) ne 'ARRAY' && !ref $payload->{fn}) {    # (the console's page sends one call at a time)
+        my $fn = $self->{project}->server_registry->get($payload->{fn});
+        $self->_console_user($fn, $req) if $fn;
+    }
     my $ctx = Lyn::Runtime::ComponentContext->new(
         live_hub => $self->{project}->live_hub,
         user     => $req->user,
@@ -785,6 +793,7 @@ sub _handle_endpoint ($self, $ep, $params, $req) {
         return Lyn::Http::Response->json({ error => 'Cross-site request rejected' }, status => 403);
     }
     my $reg = $self->{project}->server_registry;
+    $self->_console_user($ep, $req, $ep->{pattern});
     $reg->authorize($ep->{auth}, $req->user, $req);
     $reg->authorize_permissions($ep->{permissions}, $req->user);
     $reg->authorize_admin_item($ep->{admin}, $req->user, sub ($ability) { $self->_console_allows($ability, $req) });

@@ -18,6 +18,7 @@ use Lyn::Auth;
 use Lyn::Cache;
 use Lyn::Db;
 use Lyn::Dev::Body;
+use Lyn::Dev::Mask;
 use Lyn::Dev::PortInfo;
 use Lyn::Dev::Ui;
 use Lyn::Env;
@@ -28,6 +29,7 @@ use Lyn::Runtime::ServerRegistry;
 use Lyn::Http::LocalVisitor;
 use Lyn::Http::Request;
 use Lyn::Http::Response;
+use Lyn::Text;
 
 use constant {
     PREFIX      => '/_lyn/admin',
@@ -115,6 +117,17 @@ sub decode_admin_cookie ($class_or_self, $req) {
         return $data;
     }
     return undef;
+}
+
+# Whether the console lists this endpoint or server function because it is meant for it: with admin(...), or by its name or path
+sub is_console_item ($self, $entry, $path = undef) {
+    return ref($entry->{admin}) eq 'HASH' ? !$entry->{admin}{hidden} : $self->{auto_discover} && _matches_admin_convention($entry, $path) ? 1 : 0;
+}
+
+# Who is signed in to the console, when the request may use it
+sub console_user ($self, $req) {
+    my $user = $self->_admin_session_user($req) // return undef;
+    return defined($self->_access_error($req, 1)) ? undef : $user;
 }
 
 # The signed-in account as it is now, or undef when it may no longer use this session. The token alone would keep
@@ -525,7 +538,7 @@ sub _inspect_entry ($self, %opts) {
         permissions  => $entry->{permissions} // [],
         doc          => $entry->{doc} // '',
         source       => $source,
-        discovery    => 'convention',
+        discovery    => _matches_admin_convention($entry, $path) ? 'convention' : 'all',
         attributes   => Lyn::Dev::PortInfo->annotations($entry),
     );
 }
@@ -619,9 +632,8 @@ sub _build_item ($self, %opts) {
         }
     }
 
-    my $auto_load = defined($adm->auto_load)
-        ? ($adm->auto_load ? 1 : 0)
-        : (Lyn::Admin->default_auto_load($adm->type) && !$has_required ? 1 : 0);
+    # Only what is read: the page's Refresh runs again what loads by itself, and must not repeat a form or an action
+    my $auto_load = Lyn::Admin->default_auto_load($adm->type) && ($adm->auto_load // !$has_required) ? 1 : 0;
 
     my $ability = $adm->ability;
     if (!defined($ability) && ref($opts{auth}) eq 'HASH' && defined($opts{auth}{ability})) {
@@ -853,7 +865,7 @@ sub _answer ($self, $call) {
         warn '[lyn] admin console: ' . Lyn::Errors::log_line($msg) . "\n";
         $msg = 'Internal Server Error';
     }
-    return Lyn::Http::Response->json({ ok => JSON::PP::false, error => $msg }, status => $status);
+    return Lyn::Http::Response->json({ ok => JSON::PP::false, error => Lyn::Dev::Mask->error($msg) || 'Unknown error' }, status => $status);
 }
 
 sub _only_get ($req) {
@@ -970,8 +982,8 @@ sub _api_invoke ($self, $req, $middleware) {
             return Lyn::Http::Response->json({
                 ok         => JSON::PP::false,
                 status     => 422,
-                error      => $err->message,
-                errors     => { map { my $e = $err->errors->{$_}; $_ => [ ref($e) eq 'ARRAY' ? map({ "$_" } @$e) : "$e" ] } keys %{ $err->errors } },
+                error      => Lyn::Dev::Mask->message($err->message),
+                errors     => { map { my $e = $err->errors->{$_}; $_ => [ map { Lyn::Dev::Mask->message("$_") } ref($e) eq 'ARRAY' ? @$e : $e ] } keys %{ $err->errors } },
                 durationMs => $ms,
             }, status => 422);
         }
@@ -979,15 +991,13 @@ sub _api_invoke ($self, $req, $middleware) {
             my %body = (
                 ok         => JSON::PP::false,
                 status     => $err->status || 400,
-                error      => $err->message,
+                error      => Lyn::Dev::Mask->message($err->message),
                 durationMs => $ms,
             );
             $body{data} = $err->data if defined $err->data;
             return Lyn::Http::Response->json(\%body, status => $err->status || 400);
         }
-        my $raw_msg = blessed($err) && $err->can('message') ? $err->message : "$err";
-        $raw_msg =~ s/\s+\z//;
-        my $shown = ($self->{allow_loopback_dev} || $self->{project}->config->dev) ? $raw_msg : 'Internal Server Error';
+        my $shown = $self->{allow_loopback_dev} || $self->{project}->config->dev ? Lyn::Dev::Mask->error($err) || 'Unknown error' : 'Internal Server Error';
         return Lyn::Http::Response->json({
             ok         => JSON::PP::false,
             status     => 500,
@@ -1121,6 +1131,11 @@ sub _permissions_of_roles ($self, @ids) {
 sub _api_rbac_state ($self, $req) {
     if (my $refused = _only_get($req)) { return $refused }
     my $db_available = Lyn::Db->has_connection ? 1 : 0;
+    # (a database that can't be read is an error, not an empty one)
+    if ($db_available) {
+        my $conn = Lyn::Db->connection;
+        $conn->query($conn->dialect eq 'sqlite' ? 'SELECT name FROM sqlite_master LIMIT 1' : 'SELECT 1 AS one');
+    }
     my $permissions = Lyn::Permissions->discover_in_project($self->{project});
     my $roles       = Lyn::Permissions->list_roles;
     my $groups      = Lyn::Permissions->list_user_groups;
@@ -1219,10 +1234,12 @@ sub _api_rbac_inspect ($self, $req) {
         unless length($uid_raw);
     my $uid     = $uid_raw =~ /\A(?:0|[1-9]\d{0,17})\z/ ? 0 + $uid_raw : $uid_raw;    # ("007" stays text)
     my $account = Lyn::Auth->find_account(id => $uid);
+    my $nobody  = sub { Lyn::Http::Response->json({ ok => JSON::PP::false, error => "No user has the id " . Lyn::Text->cut($uid_raw, 200) }, status => 404) };
+    # (nor is it looked for in the table then: PostgreSQL refuses to compare a number with a text)
+    return $nobody->() if !$account && $self->_has_db_users_table;
     my $info    = Lyn::Permissions->inspect_user($account ? $account->{ Lyn::Auth->id_column } // $uid : $uid);
     # An id no account has. Without accounts to look in, one that groups or roles were given to is somebody.
-    return Lyn::Http::Response->json({ ok => JSON::PP::false, error => "No user has the id $uid_raw" }, status => 404)
-        if !$account && ($self->_has_db_users_table || !(@{ $info->{groups} } || @{ $info->{roles} }));
+    return $nobody->() if !$account && !(@{ $info->{groups} } || @{ $info->{roles} });
     my $chk  = _trim($req->query('check') // '');
     if (length($chk)) {
         $info->{check} = {
@@ -1240,12 +1257,13 @@ sub _rbac_users ($self) {
     my $id_col = Lyn::Auth->id_column;
     my $pw_col = Lyn::Auth->password_column;
     return [] unless Lyn::Db->has_connection && Lyn::Db->has_table($table);
-    my $rows = eval { Lyn::Db->table($table)->order_by($id_col, 'ASC')->limit(200)->get };
-    return [] unless ref($rows) eq 'ARRAY';
+    return [] unless grep { lc eq lc $id_col } @{ Lyn::Db->columns($table) };
+    my $rows = Lyn::Db->table($table)->where_not_null($id_col)->order_by($id_col, 'ASC')->limit(200)->get;
     my @out;
     for my $r (@$rows) {
         next unless ref($r) eq 'HASH';
         my $id = '' . ($r->{$id_col} // '');
+        next unless length $id;
         push @out, {
             id    => $id,
             name  => '' . ($r->{name} // $r->{email} // "#$id"),

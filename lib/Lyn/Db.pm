@@ -369,6 +369,7 @@ sub _sqlite_flags ($class) {
 sub _run_sqlite_cli ($self, $sql, $as_json) {
     my @cmd = ('sqlite3', __PACKAGE__->_sqlite_flags);
     push @cmd, '-json' if $as_json;
+    push @cmd, '-cmd', '.timeout 5000';    # (another process may be writing)
     my $path = $self->{path};
     # A path starting with `-` would be parsed as a CLI option
     $path = "./$path" if $path =~ /\A-/;
@@ -469,6 +470,21 @@ sub _query ($self, $sql, $params) {
     $raw =~ s/^\s+|\s+$//g;
     return [] unless length($raw);
     return decode_json($raw);
+}
+
+# Runs statements (`[ $sql, \@params ]` each) that belong together: all of them, or none when one fails. Also with the
+# sqlite3 CLI driver, which can't keep a transaction open between two statements: they go to it in one script.
+sub all_or_nothing ($self, @statements) {
+    if ($self->{native}) {
+        $self->transaction(sub { $self->execute(@$_) for @statements; return });
+        return 1;
+    }
+    my $script = join '', map { $self->_interpolate($_->[0], $_->[1] // []) . ";\n" } @statements;
+    $self->_noted(join(";\n", map { $_->[0] } @statements), [ map { @{ $_->[1] // [] } } @statements ], sub {
+        $self->_ensure_wal;
+        $self->_run_sqlite_cli("BEGIN IMMEDIATE;\n${script}COMMIT;", 0);
+    });
+    return 1;
 }
 
 sub query_one ($self, $sql, $params = []) {

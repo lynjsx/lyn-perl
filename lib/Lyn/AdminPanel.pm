@@ -1121,9 +1121,6 @@ sub _permissions_of_roles ($self, @ids) {
 sub _api_rbac_state ($self, $req) {
     if (my $refused = _only_get($req)) { return $refused }
     my $db_available = Lyn::Db->has_connection ? 1 : 0;
-    if ($db_available && !Lyn::Permissions->has_tables) {
-        eval { Lyn::Permissions->ensure_tables; };
-    }
     my $permissions = Lyn::Permissions->discover_in_project($self->{project});
     my $roles       = Lyn::Permissions->list_roles;
     my $groups      = Lyn::Permissions->list_user_groups;

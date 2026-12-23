@@ -59,13 +59,14 @@ sub progress ($self, $percent, $message = undef, $extra = undef) {
     my $pct = int($percent // 0);
     $pct = 0   if $pct < 0;
     $pct = 100 if $pct > 100;
-    return $self->{mgr}->update_progress(
+    $self->{mgr}->update_progress(
         $self->{rec}{id},
         percent => $pct,
         message => $message,
         status  => $pct >= 100 ? 'completed' : 'running',
         extra   => $extra,
     );
+    return $pct;    # (often a handler's last statement, so its result: the record itself can't hold itself)
 }
 
 package Lyn::Queue::Manager;

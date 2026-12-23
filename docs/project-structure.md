@@ -149,3 +149,19 @@ Some rules of the development tools became stricter in the version that brought 
   own environment says `production` or `deployment`.
 - **Letters in `.env`.** A value with `é` or `я` is UTF-8 bytes in `%ENV` (what programs you start expect) and text from
   `Lyn::Env->get`.
+- **Signing in to the Admin Console no longer signs you in to the app.** It did, for every request of that browser. An
+  item of the console still gets the console's user ([how](admin.md#who-gets-in)).
+- **Redirects.** `Page->redirect` and `Lyn::Http::Response->redirect` refuse an address with a space in front, and one
+  with a control character also with `allow_external => 1`. Trim a target that comes from a form.
+- **Roles and groups.** `Lyn::Permissions->set_role_permissions`, `set_group_roles`, `set_group_members` and the
+  `update_*` functions die for a role or group that doesn't exist (`Role #7 not found.`). Rows that name a role that is
+  gone give nothing, also when a new role gets its id. The tables are made with the first change, not when the
+  console's tab is opened.
+- **The scheduler.** A task that dies no longer ends the run: the others of that minute run, and `lynp schedule:run`
+  ends with `1`. Weekday `7` is Sunday (it never matched). An expression that can't be read (`MON`, `61 * * * *`, `5/15`)
+  is reported when it is registered.
+- **Queued mail.** Attachments arrive as they are; before, bytes beyond ASCII in `content` were changed on the way through a
+  queue in files. A file given by `path` keeps its name and is read when `deliver` is called. Mails queued by the old version
+  are still sent.
+- **Kept while you develop.** With Studio on, the last 50 mails and each task's last run stay for a day in
+  `.lyn-cache/studio`; in production nothing does ([what is kept](studio-lsp-testing.md#activity)).

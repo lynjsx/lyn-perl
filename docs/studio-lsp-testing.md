@@ -49,6 +49,12 @@ when the window is narrow its tabs fold into a menu.
   locks or wait, and comments or quotes that databases read in different ways. Tick **Allow write queries** to run
   anything. The first 200 rows are shown.
 - **Migrations**: which ran and which didn't, with **Run Migrations** and **Rollback Last Batch**.
+- **Several connections**: when the app has more than one (`Lyn::Db->connect($file, name => 'reports')`, or
+  `Lyn::Db->register('reports', sub { ... })`), a menu chooses the one that Tables, the SQL runner and Migrations work on.
+  Rows are counted only on the default connection. While migrations run on another one, that one is the default, so a
+  migration that calls `Lyn::Db->table(...)` changes the database you chose; nothing else can use it meanwhile, because a
+  Perl process answers one request at a time. A connection that isn't open yet is opened when you choose it, and one that
+  can't be opened within 5 seconds says why.
 - **Queue & Jobs**: how many jobs are pending, delayed, running and failed, with their payload and progress.
   **Work Ready Jobs**, and for failed ones **Retry**, **Retry All**, **Forget** and **Flush Failed**. (The queue itself needs no
   database.)
@@ -63,26 +69,53 @@ when the window is narrow its tabs fold into a menu.
   - **`lyn-ui.lock.json`**, in the folder with `lyn.json`, records each install: the repository, branch, commit, file, and
     the SHA-256 of the file as downloaded and as written. Commit it with your code. Installing again at a commit the file
     already has must give the same download, or nothing is written.
-  - **A demo is somebody else's code.** It runs in a `perl` of its own, with none of the app's environment variables, no way
-    to open files or connections or to start programs, and limits on its time, memory and output; on
-    macOS inside the system's sandbox as well. Its page is in a
-    sandboxed frame. This is a layer, not a container: it is still your user's process. Studio asks before it runs a
-    demo from another repository than the default one.
+  - **A demo is somebody else's code.** It runs in a `perl` of its own, with an empty environment (nothing from `.env`,
+    no keys) and limits on its time, memory and output. Perl can't take rights away from its own code for sure, so the
+    operating system does: on **macOS** its sandbox (`sandbox-exec`), on **Linux** with an x86-64 or ARM64 processor a
+    filter of system calls (seccomp) that is on before the demo's code is compiled. The demo can't open or write a
+    file, open a connection, or start or signal a process. **Elsewhere (Windows, other processors) demos aren't run**, and
+    Studio says so; the source and the documentation still show. Its page is in a sandboxed frame.
+  - What is left: on macOS it can read Perl's own folders and those of Lyn and Homebrew, and see that a folder above
+    them exists; on Linux it can read what was loaded before, which is Lyn and the demo. It is still your user's
+    process on your computer's kernel, not a virtual machine. Studio asks before it runs a demo from another repository
+    than the default one.
 - **CRUD generator**: `lynp make:crud` with a form ([guide](crud-generator.md)).
 - **Export** a project component as a `.lyn-ui.json` bundle, and **install** a pasted one.
 
 ### Profiler and Diagnostics
 
 - **Profiler**: the last requests with their status, time, route and size, the headers (secrets removed), the SQL they ran
-  with the time of each statement, and what they put in `Lyn::Context`.
+  with the time of each statement (a value stored in or compared with a column such as `password` or `api_token` is hidden), and what they put in `Lyn::Context`.
 - **Diagnostics**: `lynp check` in the browser: every compile problem with its file and line, and for each file the size
   of its JavaScript, the runtime modules and the `__pe.pl` helpers it needs.
 
 The **Admin** link leads to `/_lyn/admin`, the Application Admin Console.
 
-The realtime channels have no tab. Two addresses answer about them: `GET /_lyn/studio/api/live` (the cursor, the channels
-and their last events) and `POST /_lyn/studio/api/live/notify` (`{"channel": "orders", "payload": {}}`, with the header
-`X-Lyn-Studio: 1`).
+### Activity
+
+What the app does when nobody looks:
+
+- **Live Hub**: the channels the app names with `allow()` and `authorize()`, those of recent events, and the last 50 events with
+  the start of their payload. **Send** publishes one to a channel, as `live_notify` does. With
+  `Lyn::Runtime::LiveHub->global->use_directory(...)` these are the events of every process, otherwise those of the
+  process that answers Studio. Pages ask for new events again and again and keep no connection open, so nobody can say how many
+  follow a channel.
+- **Schedules**: the tasks of `Lyn::Schedule` with when they run next, how the last run went, and why one never will.
+  **Run now** runs one, due or not, with its lock against overlapping. It runs in a process of its own
+  (`lynp schedule:run`), as from the scheduler: nobody is signed in, there is no request. The process has none of the
+  server's connections or sockets, and a task that calls `exit` or crashes doesn't stop the server.
+  Studio waits 3 seconds where the server answers one request at a time (`lynp serve`), 30 where it has several
+  processes or threads (Starman). A task that takes longer goes on, and the page says so. The dev server doesn't start
+  due tasks itself: that is `lynp schedule:work` or cron.
+- **Sent Mail**: what `Lyn::Mail` handed to its driver, from the server and from `lynp queue:work`: sent, failed (with
+  the reason) or, with a driver that only keeps or logs it, logged. With all recipients, the headers, both texts and the
+  names and sizes of the attachments (not what is in them). Links in a mail aren't followed; copy them.
+
+**What is kept for these pages.** The last 50 mails (8 MB at most, 256 KB of each text) and each task's last run, for a
+day, in `.lyn-cache/studio`, which only your user can read. Nothing is kept in production, in tests (`LYN_ENV=test`, `prove`),
+with Studio off, or on a computer where nobody opened Studio or started `lynp serve` in the last 24 hours. Failing to
+keep something never stops a mail or a task. An app started by another program than `lynp` or a web server keeps
+nothing.
 
 ### Who gets in
 
@@ -142,7 +175,7 @@ The **Components** tab draws the app from the compiler's own reading of every `.
   - `server:plan`, the value the server gives a key: `Lyn::Context->define('plan', ...)` or `Lyn::Context->set('plan', ...)`, in `app/boot.pl` (shown as the writer by its path), a component or a server function. A component whose `context('plan', ...)` renders with that value reads it.
 - Click a box for its details: the props, what it renders and with which props, who renders it (and a required prop they leave out), the layouts around it, and its contexts. Clicking a context lists who writes and who reads it.
 - The list on the left filters by name, route or file; scroll to zoom and drag to move. Components that nothing renders, and files that don't compile (with the line and message), are listed when nothing is selected; the rest of the graph is still drawn.
-- `GET /_lyn/studio/api/graph` answers the same data as JSON: `{components: [{id, name, file, line, kind, route, layouts, props: [{name, type, required, default}], renders: [{component, tag, props, line}], contexts: [{id, key, kind, access, variable}]}], contexts: [{id, key, kind, default, readers, writers}], problems: [{file, line, message}]}`. A component's id is its name (a component is known by its name in the whole app); a tag no component has gets `component: null`. Every Lyn port answers it in this shape and draws it with the same view (`lib/Lyn/Dev/ui/studio-graph.js`).
+- `GET /_lyn/studio/api/graph` answers the same data as JSON: `{components: [{id, name, file, line, kind, route, layouts, props: [{name, type, required, default}], renders: [{component, tag, props, line}], contexts: [{id, key, kind, access, variable}]}], contexts: [{id, key, kind, default, readers, writers}], problems: [{file, line, message}]}`. A component's id is its name (a component is known by its name in the whole app; of two with one name, which is an error, the second has its file in its id, and both are drawn); a tag no component has gets `component: null`. Every Lyn port answers it in this shape and draws it with the same view (`lib/Lyn/Dev/ui/studio-graph.js`).
 
 ### Account Impersonation
 

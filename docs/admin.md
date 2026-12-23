@@ -187,7 +187,7 @@ When properties are omitted on convention-discovered items:
 | `columns` | `arrayref` | `[]` | Preferred table column order for `table`, or CSV template header columns for `import` |
 | `confirm` | `string?` | `undef` | Inline amber confirmation prompt required before executing |
 | `danger` | `bool` | `0` | Renders the action/submit button in destructive red styling |
-| `auto_load` | `bool?` | `undef` | Override automatic loading on tab open (`undef` uses type default) |
+| `auto_load` | `bool?` | `undef` | Override automatic loading on tab open (`undef` uses type default). Only for the types that read (`table`, `stats`, `chart`, `log`, `detail`): the others run when somebody presses their button |
 | `submit_label` | `string?` | `undef` | Custom submit button text |
 | `hidden` | `bool` | `0` | Exclude from `/_lyn/admin` even if auto-discovery matches |
 
@@ -343,6 +343,7 @@ $app->admin(
 - With `ability`, whoever holds it. With `guard`, whoever it accepts. With `authenticate` and no `ability`, whoever it verifies.
 - With none of them, the `LYN_ADMIN_PASSWORD` account and **administrators** of the `users` table: accounts whose `role` is `admin`, `super`, `superadmin`, `super_admin` or `owner`, or that hold the `admin` ability. Other accounts get `403`, also with the right password.
 - A console session ends when its account is removed or its password changes (for the environment login: when `LYN_ADMIN_*` changes), and roles are read again on every request. Accounts from `authenticate` are yours to end, with `Lyn::Auth->revoke_user_sessions($id)`.
+- Signing in to the console isn't signing in to your app, and the other way round. An item of the console runs with the console's user as `$req->user` and `Lyn::Auth->user`; a request outside the console doesn't. With `include_all => 1`, functions and endpoints that say nothing of the console themselves (no `admin(...)`, and not by name or path) keep the app's own user: one with `auth()` answers 401 there unless you are signed in to the app too.
 - Sign-in attempts are limited to 10 a minute per client address (an IPv6 /64 counts as one) and 30 per 15 minutes per account, across processes when they share a `Lyn::Cache` store.
 
 Security guarantees enforced on every request:
@@ -359,6 +360,8 @@ Lyn Admin includes a built-in **Access Control** tab (`/_lyn/admin#rbac/roles`) 
 ### Who May Change Access Control
 
 Administrators (see [Who Gets In](#who-gets-in)), the environment login, accounts verified by `authenticate` without an `ability`, and a `guard` that lets requests in without a user can change everything. Other console users need the **`admin.rbac`** permission, and can then only create, change, assign or delete roles and groups whose permissions they hold themselves. Without it the tab is hidden and the API answers `403`. A group can only be given roles that exist.
+
+Each change is made whole or not at all. Opening the tab makes no tables: the first change does, on SQLite, PostgreSQL and MySQL. `Lyn::Permissions->ensure_tables` in a migration or `app/boot.pl` makes them earlier, for an app whose database user may not create tables. A database that can't be read is an error on the tab, not an empty list.
 
 ### 4 Ways Developers Define & Check Permission Objects
 

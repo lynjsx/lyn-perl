@@ -82,7 +82,7 @@ lynp queue:retry all .         # or one id
 
 A worker holds its job for the lease, and each `$job->progress` renews it. When a worker dies, another one takes the job after the lease; with no attempts left it is failed.
 
-Monitor queued, running, completed, and failed jobs live inside **Lyn Studio → Jobs & Queue** (`/_lyn/studio`).
+Monitor queued, running, completed, and failed jobs live inside **Lyn Studio → Database → Queue & Jobs** (`/_lyn/studio`).
 
 ## Cron Task Scheduler (`Lyn::Schedule`)
 
@@ -97,13 +97,19 @@ Lyn::Schedule->weekly('sunday_backup', sub { dispatch_job('backup_db') }, day =>
 Lyn::Schedule->cron('every_10m', '*/10 * * * *', sub { Lyn::Events->emit('metrics.flush') });
 ```
 
+A field is `*`, a number, a range (`1-5`), a step (`*/10`, `10-40/10`), or a list of these. The weekday is `0` to `7`, and both `0` and `7` are Sunday; names (`MON`) aren't read. An expression that can't be read is reported when it is registered, and its task never runs.
+
 Expressions are read in the local time zone (`TZ`). Daylight-saving changes follow Vixie cron: a fixed-time task (`30 1 * * *`) runs once when the clocks go back, and in the first minute after the change when its time is skipped going forward (`30 2 * * *` runs at 03:00); tasks whose minute or hour starts with `*` follow the real clock.
 
 ```perl
 Lyn::Schedule->daily_at('nightly_digest', '02:30', $cb, without_overlapping => 1);   # or seconds for the lock
 ```
 
-A run that starts while the last one goes on is skipped. The lock is in `Lyn::Cache`: use a FileStore or Redis store for several hosts or processes.
+A run that starts while the last one goes on is skipped. The lock is in `Lyn::Cache`: use a FileStore or Redis store for several hosts or processes. When a process dies in the middle of a task, its lock stays until it expires (24 hours, or the seconds you gave). A task that takes longer than its lock lasts can overlap with itself.
+
+A task that dies is reported on STDERR, and the others of that minute still run; `lynp schedule:run` then ends with `1`. So is one whose lock can't be asked for because the cache is down: it doesn't run. A database transaction that a task leaves open is rolled back.
+
+[Lyn Studio](studio-lsp-testing.md#activity) → **Activity → Schedules** lists the tasks with their last run, and **Run now** runs one, due or not.
 
 ```bash
 lynp schedule:work .     # runs due tasks every minute, no system cron

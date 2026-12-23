@@ -51,6 +51,14 @@ Lyn::Mail->deliver(
 );
 ```
 
+- **Who gets it** is in `to` (one address or a list). The built-in drivers don't send `Cc` and `Bcc` headers.
+- **Attachments** are sent byte for byte. A `path` is read when you call `deliver`, also with `queue => 1`: the worker may run
+  elsewhere, and later. The content of a queued one is kept in the job (base64) until it is sent.
+- **Text** may be characters or UTF-8 bytes; it is sent as UTF-8.
+- A server that hangs up after it accepted the message isn't an error, so a queued mail isn't sent twice for that.
+
+In development, [Lyn Studio](studio-lsp-testing.md#activity) → **Activity → Sent Mail** shows the last 50 mails the app sent, or failed to send, also from `lynp queue:work`. To look at mail without sending it, use the `LogDriver` or `ArrayDriver`.
+
 ## Render `.lynp` Components as HTML Emails
 
 Author responsive HTML emails using the exact same JSX-in-Perl syntax:

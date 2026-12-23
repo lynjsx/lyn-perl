@@ -199,6 +199,8 @@ sub _user ($user) {
     return %out ? \%out : undef;
 }
 
+sub is_sensitive ($class, $key) { return _is_sensitive($key) }
+
 sub _is_sensitive ($key) {
     my $plain = lc($key =~ s/[^A-Za-z0-9]+//gr);    # apiKey, api_key, api-key
     return 1 if $plain =~ $REDACT_KEYS;

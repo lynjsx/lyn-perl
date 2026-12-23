@@ -203,8 +203,23 @@ check 'LYN_ENV=prod is production' => sub {
         local $ENV{ $_->[0] } = $_->[1];
         is(Lyn::Env->is_production, 1, "$_->[0]=$_->[1]");
     }
-    local $ENV{LYN_ENV} = 'staging';
-    is(Lyn::Env->is_production, 0, 'staging as before');
+    # A name that isn't known is production, and the log says so once
+    local *STDERR;
+    open STDERR, '>', \my $log or die $!;
+    for my $name (qw(staging prodution docker), "x\n[lyn] y\e") {
+        local $ENV{APP_ENV} = $name;
+        is(Lyn::Env->is_production, 1, 'an unknown name') for 1 .. 2;
+        like(Lyn::Env->unknown_stage, qr/\AAPP_ENV=[\x20-\x7e]+ counts as production\. Where you develop, write local/, 'is named, on one line');
+    }
+    is(scalar(() = $log =~ /counts as production/g), 4, 'each once in the log');
+    for my $name (qw(development dev local test testing DEV), ' Local ') {
+        local $ENV{APP_ENV} = $name;
+        is(Lyn::Env->is_production, 0, "$name is development");
+        ok(!defined Lyn::Env->unknown_stage, 'nothing to say');
+    }
+    local $ENV{APP_ENV} = 'prodution';
+    ok(!eval { Lyn::Http::App->new(root => $DIR, dev => 1)->studio(allowed_hosts => ['a.test']); 1 }, 'Studio refuses');
+    like($@, qr/production\. APP_ENV=prodution counts/, 'and says why');
 };
 
 check 'trusted_proxies: the client address behind a proxy' => sub {
@@ -538,13 +553,15 @@ check 'H-40 database errors do not repeat the statement' => sub {
     like($@, qr/syntax error/, 'but the reason');
 };
 
-check 'H-40 production does not tell browsers why a job failed' => sub {
+check 'H-40 browsers are not told why a job failed' => sub {
     Lyn::Queue->define('sync', sub { die "connect to db://root:hunter2\@10.0.0.5 failed\n" }, max_attempts => 1);
     my $id = Lyn::Queue->dispatch('sync');
     Lyn::Queue->work_next;
-    like(Lyn::Queue->progress($id)->{error}, qr/hunter2/, 'development shows it');
-    local $ENV{LYN_ENV} = 'production';
-    unlike(encode_json(Lyn::Queue->progress($id)), qr/hunter2|10\.0/, 'production does not');
+    for my $env (qw(development production)) {
+        local $ENV{LYN_ENV} = $env;
+        is(Lyn::Queue->progress($id)->{error}, 'The job failed', "$env says that it failed");
+        unlike(encode_json(Lyn::Queue->progress($id)), qr/hunter2|10\.0/, 'and nothing else');
+    }
     like(Lyn::Queue->failed_jobs->[0]{error}, qr/hunter2/, 'failed_jobs does');
     Lyn::Queue->reset;
 };

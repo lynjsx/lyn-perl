@@ -144,6 +144,14 @@ The layout needs no change. To use the standard one:
 
 Some rules of the development tools became stricter in the version that brought this layout. They matter only if you use what they name:
 
+- **Names of environments.** A name in `LYN_ENV` or `APP_ENV` that Lyn doesn't know, such as `staging` or a misspelled
+  `prodution`, counts as production, and the log says so once. It counted as development. If you develop with a name of
+  your own, write `local`. Known are `development`, `dev`, `local`, `test`, `testing`, `production` and `prod`.
+- **Failed jobs.** `job_progress` and the live channels say `The job failed`, in development too. Studio, `failed_jobs`
+  and the log have the reason.
+- **CRUD pages that `lynp make:crud` wrote before** send every column of the table to the browser, and show and change
+  columns such as `password_hash` and `role`. If yours is for a table that has them, make it again with `--force`, or
+  change `SELECT *` in its list function to the columns of the page and take the others out of `$columns` and `@columns`.
 - **Guards say yes with `1`.** The sub you pass as `guard` to `$app->admin(...)` or `$app->studio(...)` lets a request in
   only by returning `1` (or a JSON `true`). A text, a user's hash or an empty list doesn't, so a guard that forgets to
   compare something lets nobody in. Write `sub ($req) { return $req->user && $req->user->{role} eq 'admin' ? 1 : 0 }`.

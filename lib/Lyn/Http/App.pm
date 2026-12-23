@@ -225,7 +225,9 @@ sub profiler ($self) { $self->{profiler} }
 #   allowed_hosts => ['myapp.test']    names Studio answers to besides localhost and IP addresses (or LYN_STUDIO_HOSTS)
 sub studio ($self, %opts) {
     return $self->{studio} unless %opts;
-    die "Lyn::Http::App->studio: Lyn Studio is a development tool and stays off in production\n" if Lyn::Env->is_production;
+    my $why = Lyn::Env->unknown_stage;
+    die 'Lyn::Http::App->studio: Lyn Studio is a development tool and stays off in production' . (defined $why ? ". $why" : '') . "\n"
+        if Lyn::Env->is_production;
     my ($bad) = grep { !/\A(?:guard|allowed_hosts)\z/ } sort keys %opts;
     die "Lyn::Http::App->studio: unknown option $bad (guard, allowed_hosts)\n" if defined $bad;
     my $middlewares = $self->{middlewares};

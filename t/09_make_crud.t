@@ -189,6 +189,10 @@ SKIP: {
             'done BOOLEAN NOT NULL DEFAULT 0, notes TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);',
             (map { "INSERT INTO tasks (title, priority, done) VALUES ('Task $_', " . ($_ % 4) . ', ' . ($_ % 2) . ');' } 1 .. 23),
             'CREATE TABLE secrets (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);',
+            'CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT, password_hash TEXT NOT NULL, remember_token TEXT, otp_code TEXT,',
+            "role TEXT NOT NULL DEFAULT 'member', is_admin BOOLEAN NOT NULL DEFAULT 0, permissions TEXT);",
+            "INSERT INTO users VALUES (1, 'Ann', 'ann\@x.example', 'HASH-1', 'TOKEN-1', 'OTP-1', 'owner', 1, 'all.of.it');",
+            'CREATE TABLE vaults (id INTEGER PRIMARY KEY, secret TEXT, salt TEXT);',
         )) == 0 or die 'sqlite3 failed';
         spew("$dir/bootstrap.pl", "use Lyn::Db;\nLyn::Db->register(sub { Lyn::Db->connect('$db') });\n1;\n");
         spew("$dir/ui/pages/index.lynp", "sub Home() { return <h1>Home</h1>; }\n");
@@ -209,6 +213,18 @@ SKIP: {
         ($rc, $out, $err) = run_cli('make:crud', 'Secret', $dir, '--auth', '--virtual');
         is($rc, 0, 'make:crud Secret --auth --virtual') or diag $err;
         like($out, qr/signed-in users only/, 'access line');
+
+        ($rc, $out, $err) = run_cli('make:crud', 'User', $dir);
+        is($rc, 0, 'make:crud User') or diag $err;
+        like(slurp("$dir/ui/pages/users.lynp"), qr/# Left out, as they hold secrets or rights: password_hash \(can't be empty\), remember_token, otp_code, role, is_admin, permissions\.\n    # A new row needs .* save_user\(\)/, 'says what it leaves out');
+        unlike($out, qr/password_hash|role/, 'and takes none of them as a field');
+        ($rc, $out, $err) = run_cli('make:crud', 'Vault', $dir);
+        is($rc, 1, 'a table of nothing else is refused');
+        like($err, qr/hold secrets or rights by their names \(secret, salt\): name the ones/, 'with the way out');
+        ok(!-e "$dir/ui/pages/vaults.lynp", 'and no page');
+        ($rc, $out, $err) = run_cli('make:crud', 'Vault', $dir, '--fields=salt:string');
+        is($rc, 0, 'what --fields names is taken') or diag $err;
+        like(slurp("$dir/ui/pages/vaults.lynp"), qr/\@columns = \('id', 'salt'\);/, 'as named');
 
         ($rc, $out) = run_cli('check', $dir);
         is($rc, 0, 'lynp check passes on generated pages');
@@ -249,6 +265,16 @@ SKIP: {
         $t->rpc('delete_task', [ $new->{id} ])->assert_ok->assert_json_path('result', 1);
         ok(!Lyn::Db->table('tasks')->where('id', $new->{id})->first, 'deleted');
         $t->rpc('delete_task', [ 'abc' ])->assert_ok->assert_json_path('result', 0);
+
+        # Secrets, and columns that decide who may do what, are neither shown nor sent nor written
+        my $hidden = qr/HASH-1|TOKEN-1|OTP-1|owner|all\.of\.it/;
+        unlike($t->get('/users')->assert_ok->assert_see('Ann')->body, $hidden, 'not in the page');
+        unlike($t->rpc('list_users', $_)->assert_ok->assert_see('Ann')->body, $hidden, 'nor in the answers') for [], [ '', 'password_hash', 'asc', 1, 500 ];
+        is($t->rpc('list_users', ['HASH'])->assert_ok->json_body->{result}{total}, 0, 'nor found by a search');
+        my $saved = $t->rpc('save_user', [ { id => 1, name => 'Ann B', role => 'admin', is_admin => 0, password_hash => 'mine', permissions => 'x' } ])->assert_ok;
+        unlike($saved->body, $hidden, 'nor given back');
+        $row = Lyn::Db->table('users')->where('id', 1)->first;
+        is_deeply([ @$row{qw(name role is_admin password_hash permissions)} ], [ 'Ann B', 'owner', 1, 'HASH-1', 'all.of.it' ], 'only the page\'s own columns are written');
 
         $t->get('/secrets')->assert_status(401);
         $t->rpc('list_secrets', [])->assert_status(401);

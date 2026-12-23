@@ -64,7 +64,7 @@ lynp queue:work . --once
 lynp queue:work .
 ```
 
-Several workers can share one queue directory: each job is reserved under a lock, so one worker runs it. In production `job_progress` and the live channels only say that a job failed; `failed_jobs` has the error text.
+Several workers can share one queue directory: each job is reserved under a lock, so one worker runs it. `job_progress` and the live channels only say that a job failed, in development too; Studio, `failed_jobs` and the log have the error text.
 
 ### Unique jobs, leases, failed jobs
 

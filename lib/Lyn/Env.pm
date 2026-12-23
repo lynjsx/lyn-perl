@@ -24,6 +24,8 @@ sub load ($class, $path = '.env', %opts) {
     open my $fh, '<:raw', $path or die "Could not read the env file $path: $!\n";
     my %loaded;
     while (my $raw = <$fh>) {
+        # (UTF-16: none of its names would be found, and nobody would hear of it)
+        die "Could not read the env file $path: it is not a text file in UTF-8 (UTF-16, perhaps)\n" if $raw =~ /\0/ || $. == 1 && $raw =~ /\A(?:\xff\xfe|\xfe\xff)/;
         utf8::decode($raw);    # (a line that isn't UTF-8 is read as Latin-1: a letter of a password isn't lost)
         $raw =~ s/\A\x{feff}// if $. == 1;
         $raw =~ s/^\s+|\s+$//g;
@@ -109,17 +111,42 @@ sub bool ($class, $key, $default = 0) {
 # `prod` counts as production too: read as development it would turn on detailed errors and the dev tools.
 # A .env file can say "production", but not that a server which says so isn't: a .env copied from a developer's
 # computer (APP_ENV=development) must not open the dev tools under Starman, which sets PLACK_ENV=deployment.
+# A name in LYN_ENV or APP_ENV that isn't one of $DEVELOPMENT counts as production too (`staging`, or a misspelled
+# `prodution`), and the log says so once.
+my $DEVELOPMENT = qr/\A(?:dev(?:elopment)?|local|test(?:ing)?)\z/i;
+
 sub is_production ($class = __PACKAGE__) {
     for my $key (qw(LYN_ENV APP_ENV)) {
-        my $val = $ENV{$key};
-        next unless defined($val) && length($val);
-        return 1 if $val =~ /\A\s*prod(?:uction)?\s*\z/i;
-        return 0 unless defined $FROM_FILE{$key} && $FROM_FILE{$key} eq $val;
+        my $val = _stage($key);
+        next unless length $val;
+        if ($val !~ $DEVELOPMENT) {
+            _say_unknown($class->unknown_stage);
+            return 1;
+        }
+        return 0 unless defined $FROM_FILE{$key} && $FROM_FILE{$key} eq $ENV{$key};
     }
     my $plack = lc($ENV{PLACK_ENV} // '');
     return 1 if $plack eq 'deployment' || $plack eq 'production';
     return 1 if lc($ENV{MOJO_MODE} // '') eq 'production';
     return 0;
+}
+
+sub _stage ($key) { return ($ENV{$key} // '') =~ s/\A\s+|\s+\z//gr }
+
+# What to tell a developer when this is production only because the environment's name isn't known, or undef
+sub unknown_stage ($class = __PACKAGE__) {
+    my ($key) = grep { length _stage($_) && _stage($_) !~ $DEVELOPMENT } qw(LYN_ENV APP_ENV);
+    return undef if !defined $key || _stage($key) =~ /\Aprod(?:uction)?\z/i;
+    (my $name = substr(_stage($key), 0, 60)) =~ s/[^\x20-\x7e]+/?/g;
+    return "$key=$name counts as production. Where you develop, write local, development or test";
+}
+
+my $SAID = '';
+sub _say_unknown ($note) {
+    return if !defined $note || $note eq $SAID;
+    $SAID = $note;
+    print STDERR "[lyn] $note\n";
+    return;
 }
 
 sub require_key ($class, $key) {

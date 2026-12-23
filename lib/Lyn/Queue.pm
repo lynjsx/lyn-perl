@@ -181,10 +181,10 @@ sub progress ($self, $id) {
         }
     }
     my $rec = $self->{jobs}{$id // ''} or return undef;
-    # Browsers get this (job_progress, the live channels). An error text may name hosts, paths or values: production
-    # only says that the job failed. failed_jobs() has the text.
+    # Browsers get this (job_progress, the live channels), while developing too. An error text may name hosts, paths or
+    # values, so it only says that the job failed. failed_jobs(), Studio and the log have the text.
     my ($error, $message) = @$rec{qw(error message)};
-    if (defined($error) && Lyn::Env->is_production) {
+    if (defined $error) {
         $error   = 'The job failed';
         $message = $rec->{status} eq 'failed' ? 'Failed' : "Retry $rec->{attempts}/$rec->{max_attempts}";
     }

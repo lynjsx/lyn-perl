@@ -4,7 +4,7 @@ Lyn Perl is secure by default in production. This page lists what the framework 
 
 ## Production checklist
 
-1. **Set the environment.** Use `LYN_ENV=production`; `LYN_ENV=prod`, `PLACK_ENV=deployment|production` and `MOJO_MODE=production` are also recognized. Any other name, such as `staging`, counts as development. Production disables dev error pages, HMR, hot reload and Lyn Studio, even when `lyn.json` says `"dev": true` or `"studio": true`.
+1. **Set the environment.** Use `LYN_ENV=production`; `LYN_ENV=prod`, `PLACK_ENV=deployment|production` and `MOJO_MODE=production` are also recognized. A name that Lyn doesn't know, such as `staging`, counts as production too, and the log says so; `development`, `dev`, `local`, `test` and `testing` are for development. Production disables dev error pages, HMR, hot reload and Lyn Studio, even when `lyn.json` says `"dev": true` or `"studio": true`.
 2. **Set `LYN_APP_SECRET`** to at least 32 random bytes, for example `openssl rand -base64 48`. It signs sessions, live grants and CSRF state. Production refuses to start signing without it.
 3. **Behind a reverse proxy**, list its addresses in `trusted_proxies` (`["127.0.0.1", "10.0.0.0/8"]`), or use Plack's `ReverseProxy` middleware. Without either, every visitor has the proxy's address, and per-IP `rate_limit()` and login limits count them as one.
 4. **Microservices (`--split`)**: set `LYN_SERVICE_SECRET` on every node. `--split=api` nodes then reject unsigned RPCs, and refuse to start in production without it.

@@ -24,6 +24,14 @@ my $IDENT        = qr/\A[A-Za-z_][A-Za-z0-9_]*\z/;
 my ($MAX_NAME, $MAX_FIELDS) = (128, 200);    # (a name is in the page dozens of times)
 my %SKIP_COLUMNS = map { $_ => 1 } qw(id created_at updated_at deleted_at);
 
+# Whether a page made from a table leaves this column out: it holds a secret by its name (a password's hash, a token; the
+# names Studio masks), or decides who may do what, which a form mustn't change. --fields can name it.
+sub _kept_off ($name) {
+    return 1 if $name =~ /(?:\A|_)(?:salt|otp)(?:_|\z)|\Aroles?\z|\Ais_(?:admin|staff|superuser)\z|\Aadmin\z|permissions?\z/i;
+    require Lyn::Dev::Profiler;
+    return Lyn::Dev::Profiler->is_sensitive($name) ? 1 : 0;
+}
+
 # Parses `title:string,price:float,notes:text:nullable,status:enum(open|closed)` into field specs
 # ({ name, type, label, required, options })
 sub parse_fields ($class, $spec) {
@@ -69,7 +77,7 @@ sub generate_crud ($class, $model, %opts) {
         die "A name is " . length($name) . " characters long: $MAX_NAME is the most\n" if length($name) > $MAX_NAME;
     }
     die 'A page for ' . @{ $opts{fields} } . " fields: $MAX_FIELDS is the most\n" if @{ $opts{fields} // [] } > $MAX_FIELDS;
-    my ($singular, $table, $fields, $guessed, $plural) = $class->introspect($model, $opts{fields});
+    my ($singular, $table, $fields, $guessed, $plural, $kept) = $class->introspect($model, $opts{fields});
 
     my $slug        = _snake($singular);
     my $plural_slug = _snake($plural);
@@ -98,6 +106,7 @@ sub generate_crud ($class, $model, %opts) {
         model    => $model,
         table    => $table,
         fields   => $fields,
+        kept     => $kept,
         virtual  => $opts{virtual} ? 1 : 0,
         auth     => $opts{auth} ? 1 : 0,
         connection => _connection_name(),
@@ -156,8 +165,8 @@ sub _connection_name () {
     return defined $name && $name ne 'default' && $name =~ $IDENT ? $name : undef;
 }
 
-# ($singular, $table, $fields, $guessed, $plural) from a model class, a table or a new name, and an explicit field list
-# or the table's columns
+# ($singular, $table, $fields, $guessed, $plural, $kept) from a model class, a table or a new name, and an explicit field
+# list or the table's columns. $kept: [name, whether a new row needs it] of each column that is left out
 sub introspect ($class, $model, $explicit = undef) {
     my $raw = $model // '';
     my $db  = eval { require Lyn::Dev::Database; Lyn::Dev::Database->open };
@@ -186,18 +195,23 @@ sub introspect ($class, $model, $explicit = undef) {
 
     my $columns = $is_table{$table} ? eval { $db->columns($table) } : $db ? _sample_columns($db->connection, $table) : undef;
     die "The table '$table' has no id column, which a CRUD page finds its rows by\n" if $columns && @$columns && !grep { $_->{name} eq 'id' } @$columns;
-    my $fields = ref($explicit) eq 'ARRAY' && @$explicit ? $explicit : [ map { {
+    my $named = ref($explicit) eq 'ARRAY' && @$explicit;
+    my @kept  = $named ? () : map { [ $_->{name}, !$_->{nullable} && !defined $_->{default} ] } grep { !$_->{pk} && _kept_off($_->{name}) } @{ $columns // [] };
+    my %kept  = map { $_->[0] => 1 } @kept;
+    my $fields = $named ? $explicit : [ map { {
         name     => $_->{name},
         type     => _sql_type($_->{type}, $_->{name}),
         label    => _label($_->{name}),
         required => $_->{nullable} ? 0 : 1,
-    } } grep { !$_->{pk} && !$SKIP_COLUMNS{ lc $_->{name} } && $_->{name} =~ $IDENT && !$hidden{ $_->{name} } } @{ $columns // [] } ];
+    } } grep { !$_->{pk} && !$SKIP_COLUMNS{ lc $_->{name} } && $_->{name} =~ $IDENT && !$hidden{ $_->{name} } && !$kept{ $_->{name} } } @{ $columns // [] } ];
+    die "The columns of '$table' hold secrets or rights by their names (" . join(', ', map { $_->[0] } @kept) . "): name the ones the page shows with --fields\n"
+        if @kept && !@$fields;
     my $guessed = @$fields ? 0 : 1;
     $fields = [
         { name => 'name',   type => 'string', label => 'Name',   required => 1 },
         { name => 'status', type => 'string', label => 'Status', required => 0 },
     ] if $guessed;
-    return ($singular, $table, $fields, $guessed, $plural);
+    return ($singular, $table, $fields, $guessed, $plural, \@kept);
 }
 
 # A database Lyn can't list the tables of: the keys of one row are all there is to learn
@@ -218,6 +232,15 @@ sub _sql_type ($t, $name = '') {
     return 'bool'  if $t =~ /bool/;
     return 'text'  if $t =~ /text/ && $name =~ /desc|note|body|content|bio|summary|comment|message|detail|text/i;
     return 'string';
+}
+
+# A comment that names the columns the page leaves out
+sub _kept_note ($kept, $save_fn) {
+    return '' unless @{ $kept // [] };
+    # (a name can hold anything, so only what is safe in a comment is written)
+    my $names = join ', ', map { ($_->[0] =~ s/[^A-Za-z0-9_ ]+/_/gr) . ($_->[1] ? " (can't be empty)" : '') } @$kept;
+    return "    # Left out, as they hold secrets or rights: $names.\n"
+        . (grep({ $_->[1] } @$kept) ? "    # A new row needs a value for what can't be empty: set it in $save_fn().\n" : '');
 }
 
 # Category -> Categories, Box -> Boxes, Address -> Addresses, News -> News, Task -> Tasks
@@ -341,8 +364,9 @@ __AUTH__sub __LIST_FN__($search = '', $sort_by = 'id', $sort_dir = 'desc', $page
     $current = 1          if $current < 1;
     $current = $last_page if $current > $last_page;
     my $offset = ($current - 1) * $per_page;
+    my $shown = join ', ', map { $db->quote_ident($_) } @columns;    # (only what the page shows goes to the browser)
     my $items = $db->query(
-        "SELECT * FROM $table$where ORDER BY " . $db->quote_ident($col) . " $dir LIMIT $per_page OFFSET $offset",
+        "SELECT $shown FROM $table$where ORDER BY " . $db->quote_ident($col) . " $dir LIMIT $per_page OFFSET $offset",
         \@params,
     );
     return { items => $items, total => $total, page => $current, last_page => $last_page };
@@ -392,7 +416,7 @@ __AUTH__sub __COMPONENT__() {
     Page->title('__TITLE__');
     # One entry per field, used by the form and the table. Change a label here, or add
     # `in_table => 0` to keep a field in the form but out of the table.
-    my $columns = [
+__KEPT_NOTE__    my $columns = [
 __COLUMNS__
     ];
     my $table_columns = [ grep { $_->{in_table} // 1 } @{$columns} ];
@@ -615,6 +639,7 @@ JSX
         __AUTH__      => $auth,
         __PER__       => $per,
         __PER_NOTE__  => $a{virtual} ? 'rows loaded at once (at most 500); only the visible ones are drawn' : 'rows per page (at most 500)',
+        __KEPT_NOTE__ => _kept_note($a{kept}, $a{save_fn}),
         __COLS_Q__    => $cols_q,
         __SEARCH_Q__  => $search_q,
         __RULES__     => $rules,

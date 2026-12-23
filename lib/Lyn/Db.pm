@@ -388,6 +388,17 @@ sub execute ($self, $sql, $params = []) {
     return 1;
 }
 
+# execute() for one INSERT, UPDATE or DELETE: the number of rows it changed (undef: the driver doesn't say). A trigger can
+# keep a row as it was, without an error.
+sub affect ($self, $sql, $params = []) {
+    if ($self->{native}) {
+        my $n = $self->_bind($self->{native}->prepare($sql), $params);
+        return defined($n) && $n =~ /\A(?:0E0|\d+)\z/ ? $n + 0 : undef;
+    }
+    (my $one = $sql) =~ s/;\s*\z//;
+    return $self->query("$one; SELECT changes() AS n;", $params)->[0]{n};
+}
+
 sub query ($self, $sql, $params = []) {
     if ($self->{native}) {
         my $sth = $self->{native}->prepare($sql);
@@ -650,6 +661,7 @@ sub upsert ($self, $rows, %opts) {
 
 sub exists_any ($self) { $self->count > 0 ? 1 : 0 }
 
+# Inserts a row and returns its id, or undef when a trigger left the row out
 sub insert ($self, $attrs) {
     my @keys = sort keys %$attrs;
     my $cols = CORE::join(', ', map { $self->{conn}->quote_ident($_) } @keys);
@@ -657,10 +669,11 @@ sub insert ($self, $attrs) {
     my @vals = map { $attrs->{$_} } @keys;
     my $sql  = 'INSERT INTO ' . $self->{conn}->quote_ident($self->{table}) . " ($cols) VALUES ($qs);";
     if ($self->{conn}->driver eq 'sqlite_cli') {
-        my $row = $self->{conn}->query_one("$sql SELECT last_insert_rowid() AS id;", \@vals);
-        return $row ? int($row->{id}) : undef;
+        my $row = $self->{conn}->query_one("$sql SELECT last_insert_rowid() AS id, changes() AS n;", \@vals);
+        return $row && $row->{n} ? int($row->{id}) : undef;
     }
-    $self->{conn}->execute($sql, \@vals);
+    my $n = $self->{conn}->affect($sql, \@vals);
+    return undef if defined($n) && $n == 0;    # (the driver still has the id of an earlier row)
     # A DBI handle: the id the database gave the row (SQLite, MySQL/MariaDB, and Pg by the table's sequence)
     my $dbh = $self->{conn}{native};
     my $id = eval { $dbh->last_insert_id(undef, undef, $self->{table}, 'id') };
@@ -668,11 +681,20 @@ sub insert ($self, $attrs) {
 }
 
 sub update ($self, $attrs) {
+    return $self->{conn}->execute($self->_update_sql($attrs));
+}
+
+sub _update_sql ($self, $attrs) {
     my @keys = sort keys %$attrs;
     my $sets = CORE::join(', ', map { $self->{conn}->quote_ident($_) . ' = ?' } @keys);
     my @vals = map { $attrs->{$_} } @keys;
     my $sql  = 'UPDATE ' . $self->{conn}->quote_ident($self->{table}) . " SET $sets" . $self->_where_sql;
-    return $self->{conn}->execute($sql, [ @vals, @{ $self->{params} } ]);
+    return ($sql, [ @vals, @{ $self->{params} } ]);
+}
+
+# update(), and how many rows it changed (undef: the driver doesn't say)
+sub update_count ($self, $attrs) {
+    return $self->{conn}->affect($self->_update_sql($attrs));
 }
 
 sub delete_rows ($self) {
@@ -680,15 +702,10 @@ sub delete_rows ($self) {
     return $self->{conn}->execute($sql, $self->{params});
 }
 
+# delete_rows(), and how many rows it deleted (undef: the driver doesn't say)
 sub delete_count ($self) {
     my $sql = 'DELETE FROM ' . $self->{conn}->quote_ident($self->{table}) . $self->_where_sql;
-    if ($self->{conn}->driver eq 'sqlite_cli') {
-        my $row = $self->{conn}->query_one("$sql; SELECT changes() AS cnt;", $self->{params});
-        return $row ? int($row->{cnt} // 0) : 0;
-    }
-    my $before = $self->count;
-    $self->{conn}->execute($sql, $self->{params});
-    return $before;
+    return $self->{conn}->affect($sql, $self->{params});
 }
 
 package Lyn::Db::Model;

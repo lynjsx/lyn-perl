@@ -21,6 +21,15 @@ my %FIELD_TYPE   = map { $_ => 1 } @FIELD_TYPES;
 my $IDENT        = qr/\A[A-Za-z_][A-Za-z0-9_]*\z/;
 my %SKIP_COLUMNS = map { $_ => 1 } qw(id created_at updated_at deleted_at);
 
+# Whether a page made from a table leaves this column out: it holds a secret by its name (a password's hash, a token, a
+# key), or decides who may do what (role, is_admin), which a form mustn't change. --fields can name it.
+sub _kept_off ($name) {
+    my $plain = lc($name =~ s/[^A-Za-z0-9]+//gr);    # api_key, apiKey, API-KEY
+    return 1 if $plain =~ /password|passwd|pwd|passphrase|secret|token|apikey|privatekey|credential|authorization|creditcard|cardnumber|cvv/;
+    return 1 if $name =~ /(?:\A|_)(?:salt|otp|ssn)(?:_|\z)/i;
+    return $plain =~ /\A(?:roles?|is(?:admin|staff|superuser)|admin)\z|permissions?\z/ ? 1 : 0;
+}
+
 # Parses `title:string,price:float,notes:text:nullable,status:enum(open|closed)` into field specs
 # ({ name, type, label, required, options })
 sub parse_fields ($class, $spec) {
@@ -58,7 +67,7 @@ sub parse_fields ($class, $spec) {
 # Writes the page; returns { path, component, table, route, fields, singular, plural, guessed_fields }
 sub generate_crud ($class, $model, %opts) {
     my $pages_dir = $opts{pages_dir} // die "generate_crud: pages_dir is required\n";
-    my ($singular, $table, $fields, $guessed) = $class->introspect($model, $opts{fields});
+    my ($singular, $table, $fields, $guessed, $kept) = $class->introspect($model, $opts{fields});
 
     my $plural      = _pluralize($singular);
     my $slug        = _snake($singular);
@@ -87,6 +96,7 @@ sub generate_crud ($class, $model, %opts) {
         model    => $model,
         table    => $table,
         fields   => $fields,
+        kept     => $kept,
         virtual  => $opts{virtual} ? 1 : 0,
         auth     => $opts{auth} ? 1 : 0,
     );
@@ -120,7 +130,8 @@ sub generate_crud ($class, $model, %opts) {
     };
 }
 
-# ($singular, $table, $fields, $guessed) from a model name or class, an explicit field list, or the database schema
+# ($singular, $table, $fields, $guessed, $kept) from a model name or class, an explicit field list, or the database schema.
+# $kept: [name, whether a new row needs it] of each column that is left out
 sub introspect ($class, $model, $explicit = undef) {
     my $raw = $model // '';
     (my $short = $raw) =~ s/\A.*:://;
@@ -128,20 +139,31 @@ sub introspect ($class, $model, $explicit = undef) {
         unless $short =~ /\A[A-Za-z][A-Za-z0-9_]*\z/ && $raw =~ /\A[A-Za-z0-9_:]+\z/;
     my $singular = ucfirst $short;
     my $table    = _snake(_pluralize($singular));
+    my %hidden;
 
     # A loaded Lyn::Db::Model subclass names its own table
     if ($raw =~ /\A[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+\z/ && $raw->can('table_name')) {
         my $t = eval { $raw->table_name };
         $table = $t if defined($t) && $t =~ $IDENT;
+        %hidden = map { $_ => 1 } $raw->can('hidden') ? eval { $raw->hidden } : ();
     }
 
-    my $fields = ref($explicit) eq 'ARRAY' && @$explicit ? $explicit : _schema_fields($table);
+    my @kept;
+    my $fields = $explicit;
+    unless (ref($explicit) eq 'ARRAY' && @$explicit) {
+        my $columns = _schema_fields($table);
+        @kept   = map { [ $_->{name}, $_->{required} && !$_->{has_default} ] } grep { _kept_off($_->{name}) } @$columns;
+        $fields = [ grep { !_kept_off($_->{name}) && !$hidden{ $_->{name} } } @$columns ];
+        delete $_->{has_default} for @$fields;
+        die "The columns of '$table' hold secrets or rights by their names (" . join(', ', map { $_->[0] } @kept) . "): name the ones the page shows with --fields\n"
+            if @kept && !@$fields;
+    }
     my $guessed = @$fields ? 0 : 1;
     $fields = [
         { name => 'name',   type => 'string', label => 'Name',   required => 1 },
         { name => 'status', type => 'string', label => 'Status', required => 0 },
     ] if $guessed;
-    return ($singular, $table, $fields, $guessed);
+    return ($singular, $table, $fields, $guessed, \@kept);
 }
 
 # Columns of an existing table on the default Lyn::Db connection (none when there is no connection or table)
@@ -159,6 +181,7 @@ sub _schema_fields ($table) {
                 type     => _sql_type($c->{type} // '', $name),
                 label    => _label($name),
                 required => $c->{notnull} ? 1 : 0,
+                has_default => defined($c->{dflt_value}) ? 1 : 0,
             };
         }
         return \@out;
@@ -180,6 +203,15 @@ sub _sql_type ($t, $name = '') {
     return 'bool'  if $t =~ /bool/;
     return 'text'  if $t =~ /text/ && $name =~ /desc|note|body|content|bio|summary|comment|message|detail|text/i;
     return 'string';
+}
+
+# A comment that names the columns the page leaves out
+sub _kept_note ($kept, $save_fn) {
+    return '' unless @{ $kept // [] };
+    # (a name can hold anything, so only what is safe in a comment is written)
+    my $names = join ', ', map { ($_->[0] =~ s/[^A-Za-z0-9_ ]+/_/gr) . ($_->[1] ? " (can't be empty)" : '') } @$kept;
+    return "    # Left out, as they hold secrets or rights: $names.\n"
+        . (grep({ $_->[1] } @$kept) ? "    # A new row needs a value for what can't be empty: set it in $save_fn().\n" : '');
 }
 
 # Category -> Categories, Box -> Boxes, Address -> Addresses, News -> News, Task -> Tasks
@@ -292,10 +324,18 @@ __AUTH__sub __LIST_FN__($search = '', $sort_by = 'id', $sort_dir = 'desc', $page
     $current = 1          if $current < 1;
     $current = $last_page if $current > $last_page;
     my $offset = ($current - 1) * $per_page;
+    my $shown = join ', ', map { $db->quote_ident($_) } @columns;    # (only what the page shows goes to the browser)
     my $items = $db->query(
-        "SELECT * FROM $table$where ORDER BY " . $db->quote_ident($col) . " $dir LIMIT $per_page OFFSET $offset",
+        "SELECT $shown FROM $table$where ORDER BY " . $db->quote_ident($col) . " $dir LIMIT $per_page OFFSET $offset",
         \@params,
     );
+    # Whole numbers that JavaScript would round go to the browser as text, digit by digit
+    for my $row (@{$items}) {
+        for my $name (keys %{$row}) {
+            my $text = $row->{$name};
+            $row->{$name} = "$text" if defined($text) && $text =~ /\A-?\d{16,}\z/ && abs($text) > 9007199254740991;
+        }
+    }
     return { items => $items, total => $total, page => $current, last_page => $last_page };
 }
 
@@ -303,7 +343,7 @@ __AUTH__rate_limit(max => 60, per => 60);
 sub __SAVE_FN__($input = {}) {
     $input = {} unless ref($input) eq 'HASH';
     my %labels = (__LABELS__);
-    # Only the fields below are written: `id` and any other key in $input are ignored
+    # Only the fields below are written: any other key in $input is ignored
     my $clean = eval {
         validate($input, {
 __RULES__
@@ -322,20 +362,31 @@ __RULES__
     }
 __BOOL_LOOP__
 __OPTIONAL_LOOP__
-    my $id = ($input->{id} // '') =~ /\A\d+\z/ ? int($input->{id}) : 0;
-    if ($id > 0) {
-        Db->table('__TABLE__')->where('id', $id)->update($clean);
+    # The id is a number or text, as __LIST_FN__() gave it; a new row has none
+    my $id = $input->{id};
+    die Lyn::RpcError->new('The id must be a number or text', 422) if ref($id);
+    if (defined($id) && length($id)) {
+        my $row = Db->table('__TABLE__')->select(__COLS_Q__)->where('id', $id)->first;
+        die Lyn::RpcError->new("Not saved: there is no #$id any more", 409) unless $row;
+        # What nobody changed stays as it is in the table
+        my %changed = map { $_ => $clean->{$_} }
+            grep { defined($clean->{$_}) != defined($row->{$_}) || ($clean->{$_} // '') ne ($row->{$_} // '') } keys %{$clean};
+        if (%changed) {
+            my $rows = Db->table('__TABLE__')->where('id', $id)->update_count(\%changed);
+            die Lyn::RpcError->new("Not saved: the database left #$id as it was", 409) if defined($rows) && $rows == 0;
+        }
         return { %{$clean}, id => $id };
     }
     my $new_id = Db->table('__TABLE__')->insert($clean);
+    die Lyn::RpcError->new("Not saved: the database didn't take the new row", 409) unless defined $new_id;
     return { %{$clean}, id => $new_id };
 }
 
 __AUTH__rate_limit(max => 30, per => 60);
-sub __DELETE_FN__($id = 0) {
-    $id = ($id // '') =~ /\A\d+\z/ ? int($id) : 0;
-    return 0 if $id <= 0;
-    Db->table('__TABLE__')->where('id', $id)->delete_rows;
+sub __DELETE_FN__($id = undef) {
+    die Lyn::RpcError->new('Not deleted: which row?', 422) if !defined($id) || ref($id);
+    my $rows = Db->table('__TABLE__')->where('id', $id)->delete_count;
+    die Lyn::RpcError->new("Not deleted: there is no #$id any more, or the database keeps it", 409) if defined($rows) && $rows == 0;
     return 1;
 }
 
@@ -343,7 +394,7 @@ __AUTH__sub __COMPONENT__() {
     Page->title('__TITLE__');
     # One entry per field, used by the form and the table. Change a label here, or add
     # `in_table => 0` to keep a field in the form but out of the table.
-    my $columns = [
+__KEPT_NOTE__    my $columns = [
 __COLUMNS__
     ];
     my $table_columns = [ grep { $_->{in_table} // 1 } @{$columns} ];
@@ -358,10 +409,10 @@ __COLUMNS__
     my $sort_by    = state('id');
     my $sort_dir   = state('desc');
     my $show_form  = state(0);
-    my $editing_id = state(0);
+    my $editing_id = state(undef);   # the row being changed, or undef for a new one
     my $draft      = state({});
     my $error      = state('');
-    my $confirm_id = state(0);   # the row whose Delete button asks "Really delete?"
+    my $confirm_id = state(undef);  # the row whose Delete button asks "Really delete?"
 __V_STATE__
     my $reload = sub ($to_page) {
         my $res = __LIST_FN__($search, $sort_by, $sort_dir, $to_page, $per_page);
@@ -382,18 +433,18 @@ __V_STATE__
                                placeholder="Search __NOUNS__..."
                                onInput={sub ($e) { $search = $e->target->value; $reload->(1); }}
                                style="padding:6px 10px;border:1px solid #cbd5e1;border-radius:6px;font:13px inherit;min-width:200px" />
-                        <button onClick={sub { $editing_id = 0; $draft = {}; $error = ''; $show_form = 1; }}
+                        <button onClick={sub { $editing_id = undef; $draft = {}; $error = ''; $show_form = 1; }}
                                 style="padding:7px 13px;border:none;border-radius:6px;background:#10b981;color:#fff;font-weight:600;cursor:pointer">+ New __NOUN__</button>
                     </div>
                 </div>
 
+                {length($error) ? <p style="color:#dc2626;margin:0;padding:10px 16px;font-size:13px">{$error}</p> : ''}
                 {$show_form ? (
                     <div style="padding:14px 16px;border-bottom:1px solid #e2e8f0;background:#f0fdf4">
                         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-                            <strong>{$editing_id > 0 ? 'Edit __NOUN__ #' . $editing_id : 'New __NOUN__'}</strong>
+                            <strong>{defined($editing_id) ? 'Edit __NOUN__ #' . $editing_id : 'New __NOUN__'}</strong>
                             <button onClick={sub { $show_form = 0; }} aria-label="Close" style="background:none;border:none;cursor:pointer;color:#64748b">✕</button>
                         </div>
-                        {length($error) ? <p style="color:#dc2626;margin:0 0 8px;font-size:13px">{$error}</p> : ''}
                         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-bottom:12px">
                             {map {
                                 my $col = $_;
@@ -426,7 +477,7 @@ __V_STATE__
                         <div style="display:flex;gap:8px">
                             <button onClick={sub {
                                         my $payload = { %{$draft} };
-                                        $payload->{id} = $editing_id if $editing_id > 0;
+                                        $payload->{id} = $editing_id if defined($editing_id);
                                         eval { __SAVE_FN__($payload); };
                                         if ($@) {
                                             $error = $@;
@@ -450,20 +501,21 @@ __BODY__
 LYNP
 
     my $actions = <<'JSX';
-<button onClick={sub { $editing_id = int($row->{id} // 0); $draft = { %{$row} }; $error = ''; $show_form = 1; }}
+<button onClick={sub { $editing_id = $row->{id}; $draft = { %{$row} }; $error = ''; $show_form = 1; }}
                                                 style="padding:4px 9px;border:1px solid #cbd5e1;border-radius:5px;background:#fff;cursor:pointer;margin-right:6px">Edit</button>
                                         <button onClick={sub {
-                                                    my $id = int($row->{id} // 0);
+                                                    my $id = $row->{id};
                                                     # First click asks, second click deletes
-                                                    if ($confirm_id != $id) {
+                                                    if (($confirm_id // '') ne $id) {
                                                         $confirm_id = $id;
                                                         return;
                                                     }
-                                                    $confirm_id = 0;
-                                                    __DELETE_FN__($id);
+                                                    $confirm_id = undef;
+                                                    eval { __DELETE_FN__($id); };
+                                                    $error = $@ ? $@ : '';
                                                     $reload->($page);
                                                 }}
-                                                style="padding:4px 9px;border:1px solid #fecdd3;border-radius:5px;background:#fff1f2;color:#be123c;cursor:pointer">{$confirm_id == int($row->{id} // 0) ? 'Really delete?' : 'Delete'}</button>
+                                                style="padding:4px 9px;border:1px solid #fecdd3;border-radius:5px;background:#fff1f2;color:#be123c;cursor:pointer">{($confirm_id // '') eq $row->{id} ? 'Really delete?' : 'Delete'}</button>
 JSX
 
     my $body;
@@ -564,6 +616,7 @@ JSX
         __AUTH__      => $auth,
         __PER__       => $per,
         __PER_NOTE__  => $a{virtual} ? 'rows loaded at once (at most 500); only the visible ones are drawn' : 'rows per page (at most 500)',
+        __KEPT_NOTE__ => _kept_note($a{kept}, $a{save_fn}),
         __COLS_Q__    => $cols_q,
         __SEARCH_Q__  => $search_q,
         __RULES__     => $rules,

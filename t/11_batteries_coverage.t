@@ -182,8 +182,8 @@ subtest 'Auth coverage' => sub {
 # ---------------------------------------------------------------------------
 {
     package CovFakeSth;
-    sub new { bless { rows => $_[1] // [], exec_log => $_[2] }, $_[0] }
-    sub execute { my ($s, @p) = @_; push @{ $s->{exec_log} }, \@p; return 1 }
+    sub new { bless { rows => $_[1] // [], exec_log => $_[2], affected => $_[3] // 1 }, $_[0] }
+    sub execute { my ($s, @p) = @_; push @{ $s->{exec_log} }, \@p; return $s->{affected} }
     sub fetchrow_hashref { my ($s) = @_; return shift @{ $s->{rows} } }
 
     package CovFakeDbi;
@@ -194,7 +194,7 @@ subtest 'Auth coverage' => sub {
         push @{ $s->{log} }, $sql;
         my $rows = $s->{next_rows};
         $s->{next_rows} = [];
-        return CovFakeSth->new($rows, $s->{params_log} //= []);
+        return CovFakeSth->new($rows, $s->{params_log} //= [], $s->{affected});
     }
 
     package CovBadModel;
@@ -223,11 +223,18 @@ subtest 'Db native adapter, query edges, and Model base' => sub {
     my $qb = Lyn::Db::Query->new($native_conn, 'items');
     is($qb->insert({ name => 'z' }), 41, "non-sqlite_cli insert executes and returns the handle's last_insert_id");
 
-    $dbh->{next_rows} = [ { cnt => 3 } ];
+    $dbh->{affected} = 3;    # (DBI: the rows a statement changed, 0E0 for none, -1 when the driver can't tell)
     my $qb2 = Lyn::Db::Query->new($native_conn, 'items')->select('id', 'name')->where_in('id', [])->offset(5);
     my $del = $qb2->delete_count;
-    is($del, 3, 'non-sqlite_cli delete_count returns count before delete');
+    is($del, 3, 'delete_count is what the driver says');
     like($dbh->{log}[-1], qr/1 = 0/, 'where_in empty generates 1 = 0');
+    ($dbh->{affected}, my $one) = ('0E0', Lyn::Db::Query->new($native_conn, 'items')->where('id', 1));
+    is($one->update_count({ name => 'y' }), 0, 'no row');
+    is($one->insert({ name => 'y' }), undef, 'a new row the database left out has no id');
+    $dbh->{affected} = -1;
+    is($one->update_count({ name => 'y' }), undef, 'a driver that does not tell');
+    is($one->insert({ name => 'y' }), 41, '... has taken the row');
+    delete $dbh->{affected};
 
     # Real SQLite test for select/offset + Model base methods
     my $dbdir = tempdir(CLEANUP => 1);

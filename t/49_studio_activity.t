@@ -35,6 +35,8 @@ $ENV{LYN_APP_SECRET} = 'studio-activity-test-secret-0123456789';
 $ENV{TMPDIR} = tempdir(CLEANUP => 1);    # (Studio's own folder for runs, not the one that other tests use)
 my ($T, $F) = (JSON::PP::true, JSON::PP::false);
 my $MASK = "\x{2022}" x 8;
+is_deeply([ $Lyn::Dev::TaskRuns::WAIT, $Lyn::Dev::TaskRuns::WAIT_ALONE ], [ 30, 3 ], 'how long Studio waits for a task');
+$Lyn::Dev::TaskRuns::WAIT_ALONE = 60;    # (a perl that measures coverage takes some seconds to start)
 my %SERVED = (SERVER_SOFTWARE => 'Test/1');    # (a web server says who it is; then the process keeps runs)
 
 sub app (%files) {
@@ -55,7 +57,7 @@ sub refused ($app, $action, $body, $status, $like) {
     like($data->{error}, $like, 'and why');
     return;
 }
-sub wait_for ($check, $seconds = 20) {
+sub wait_for ($check, $seconds = 60) {
     my $end = Time::HiRes::time() + $seconds;
     until ($check->()) { return 0 if Time::HiRes::time() > $end; Time::HiRes::sleep(0.05) }
     return 1;
@@ -138,7 +140,7 @@ Lyn::Schedule->daily_at('fails', '02:30', sub { die "no postgres://u:S3cr/et\@1\
 Lyn::Schedule->daily_at('exits', '02:30', sub { exit 3 }, without_overlapping => 1);
 Lyn::Schedule->daily_at('leaves', '02:30', sub { exit 0 });
 Lyn::Schedule->daily_at('killed', '02:30', sub { kill 'KILL', $$; sleep 5 });
-Lyn::Schedule->daily_at('long', '02:30', sub { note('started', $$); my $n = 0; select undef, undef, undef, 0.05 until -e "$root/go" || ++$n > 600; note('ended', $$) });
+Lyn::Schedule->daily_at('long', '02:30', sub { note('started', $$); my $n = 0; select undef, undef, undef, 0.05 until -e "$root/go" || ++$n > 2000; note('ended', $$) });
 Lyn::Schedule->daily_at('locked', '02:30', sub { note('locked', 1) }, without_overlapping => 1);
 Lyn::Schedule->daily_at('mails', '02:30', sub { Lyn::Mail->deliver(to => 'a@x.example', subject => 'From a task', text => 'Ž') });
 Lyn::Schedule->daily_at('files', '02:30', sub { note('files', join ',', grep { -S "/dev/fd/$_" } 3 .. 40) });
@@ -239,10 +241,13 @@ subtest 'a task that takes longer than Studio waits' => sub {
     my $began = Time::HiRes::time();
     my $got = right($app, 'schedules/run', { id => $id });
     is_deeply($got, { ok => $T, status => 'running', durationMs => undef, error => undef }, 'goes on');
-    cmp_ok(Time::HiRes::time() - $began, '<', 10, 'while Studio answers');
+    cmp_ok(Time::HiRes::time() - $began, '<', 30, 'while Studio answers');
     ok(wait_for(sub { -s "$dir/started" }), 'it has started');
     is(task($app, 'long')->{running}, $T, 'the list says so');
-    $got = right($app, 'schedules/run', { id => $id });
+    {
+        local $Lyn::Dev::TaskRuns::WAIT_ALONE = 60;
+        $got = right($app, 'schedules/run', { id => $id });
+    }
     is_deeply([ @$got{qw(status error)} ], [ 'skipped', 'Not run: it is still running' ], 'a second click doesn\'t start another');
     spew("$dir/go", '1');
     ok(wait_for(sub { !task($app, 'long')->{running} }), 'then it ends');

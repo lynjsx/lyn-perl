@@ -140,6 +140,15 @@ subtest 'Page, ContextStore, ComponentContext, LiveHub, BrowserRuntime' => sub {
     is(Lyn::Runtime::Page->redirect('/elsewhere', 301), '/elsewhere', 'Page->redirect');
     is(Lyn::Runtime::Page->redirect_url, '/elsewhere', 'Page->redirect_url');
     is(Lyn::Runtime::Page->redirect_status, 301, 'Page->redirect_status');
+    # A header is written without NUL and line breaks, so "/\0/host" must not become "//host"
+    for my $url ("/\0/other.example", "/\t/other.example", "/\r\n/other.example", "/\x01/other.example", "\0//other.example",
+        ' //other.example', "ht\0tps://other.example", "/\0\\other.example") {
+        (my $shown = $url) =~ s/([\x00-\x1f])/sprintf '\x%02x', ord $1/ge;
+        ok(!eval { Lyn::Runtime::Page->redirect($url); 1 }, "Page->redirect refuses $shown");
+        ok(!eval { Lyn::Http::Response->redirect($url); 1 }, "Response->redirect refuses $shown");
+    }
+    is(Lyn::Runtime::Page->redirect_url, '/elsewhere', 'a refused address changes nothing');
+    is(Lyn::Http::Response->redirect('/caf%C3%A9?q=a')->header('Location'), '/caf%C3%A9?q=a', 'an ordinary path stays');
     is(Lyn::Runtime::Page->path('/changed'), '/changed', 'Page->path setter');
     is(Lyn::Runtime::Page->param('id'), '42', 'Page->param from route params');
     is(Lyn::Runtime::Page->param('q'), 'perl', 'Page->param from query');

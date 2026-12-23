@@ -39,6 +39,7 @@ sub new ($class, %opts) {
         route_params => $opts{route_params} // {},
         body_too_large => $opts{body_too_large} ? 1 : 0,
         secure       => $opts{secure} ? 1 : 0,
+        concurrent   => $opts{concurrent} ? 1 : 0,
         _parsed_q    => undef,
         _q_lists     => undef,
         _parsed_json => undef,

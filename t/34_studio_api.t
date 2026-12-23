@@ -368,10 +368,12 @@ subtest 'UI kit: catalog, add, export, install, crud' => sub {
 
 subtest 'who may call' => sub {
     my ($app) = fresh();
-    my @read     = qw(overview routes graph services middlewares impersonation db/tables db/rows migrations queue cache profiler ui/catalog diagnostics);
-    my @call     = qw(ui/remote ui/remote/preview);
+    my @read     = qw(overview routes graph services middlewares impersonation db/tables db/rows migrations queue cache profiler ui/catalog diagnostics db/connections schedules);
+    my @call     = qw(ui/remote ui/remote/preview live mail mail/message);
     my @mutation = qw(impersonation/start impersonation/stop env/reveal db/query migrations/run migrations/rollback queue/work queue/retry queue/forget cache/forget
-        cache/flush profiler/clear ui/remote/install ui/add ui/crud ui/export ui/install);
+        cache/flush profiler/clear ui/remote/install ui/add ui/crud ui/export ui/install live/send schedules/run mail/clear);
+    my %there = map { $_ => 1 } LynTest::App::slurp("$FindBin::Bin/../lib/Lyn/Studio.pm") =~ /^    '([a-z\/-]+)' +=> \[ (?:read|call|mutation|frame) /mg;
+    is_deeply([ sort keys %there ], [ sort @read, @call, @mutation, 'ui/remote/demo' ], 'every action there is');
     for my $a (@read, @call, @mutation, 'ui/remote/demo') {
         my $method = (grep { $_ eq $a } @mutation) ? 'POST' : 'GET';
         my %call = ('X-Lyn-Studio' => 1);

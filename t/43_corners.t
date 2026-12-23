@@ -227,7 +227,7 @@ subtest 'a redirect stays on this site' => sub {
     # What browsers make of an address decides: they drop tabs and newlines in it, and read a backslash as a slash. A
     # header can't hold a NUL or a newline, so what is left without them counts.
     for my $url ("/\t/evil.example", "/\n/evil.example", "/\r\n/evil.example", "/\0/evil.example", "/\0\t/evil.example", '//evil.example', '/\\evil.example', '\\\\evil.example', "/\t\\evil.example", '\\/evil.example', " //evil.example", "\x01//evil.example",
-        "\0/\0/evil.example", 'https://evil.example', "ht\ttps://evil.example", "https:evil.example", "java\nscript:alert(1)", undef) {
+        "\0/\0/evil.example", 'https://evil.example', "ht\ttps://evil.example", "https:evil.example", 'http:/evil.example', "java\nscript:alert(1)", undef) {
         my $shown = defined $url ? $url =~ s/([^\x21-\x7e])/sprintf '\\x%02x', ord $1/ger : 'undef';
         ok(!eval { Lyn::Http::Response->redirect($url); 1 }, "refused: $shown") and like($@, qr/refusing external URL/, 'as an address elsewhere');
         ok(!eval { Lyn::Runtime::Page->redirect($url); 1 }, "by a page too: $shown");

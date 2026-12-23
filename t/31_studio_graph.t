@@ -142,6 +142,49 @@ subtest 'graph: a file that does not compile is reported, the rest is still draw
     unlink "$dir/ui/components/broken.lynp";
 };
 
+# An error the project reports. Until it is mended, the picture has a box for each of them (studio-graph.js knows a
+# component by its id, and draws two with one id in the same place)
+subtest 'graph: components of one name in two folders' => sub {
+    my $two = tempdir(CLEANUP => 1);
+    write_files($two,
+        'ui/components/A/Card.lynp' => "sub Card(\$title) { my \$c = context('cart', []); return <b>{\$title}</b>; }\n",
+        'ui/components/B/Card.lynp' => "sub Card(\$other) { return <i>{\$other}<Leaf /></i>; }\n\nsub Deck() { return <Card other=\"x\" />; }\n",
+        'ui/components/Leaf.lynp'   => "sub Leaf() { return <u>l</u>; }\n",
+        'ui/pages/layout.lynp'      => "sub Layout(\$children = '') { return <main>{\$children}</main>; }\n",
+        'ui/pages/index.lynp'       => "sub Index() { return <div><Card title=\"x\" /></div>; }\n",
+        'ui/pages/users/layout.lynp' => "sub Layout(\$children = '') { return <aside>{\$children}</aside>; }\n",
+        'ui/pages/users/index.lynp' => "sub Index() { return <p><Leaf /></p>; }\n",
+    );
+    my $graph = Lyn::Project->new(Lyn::Config->new(root => $two))->graph;
+    my %by = map { $_->{id} => $_ } @{ $graph->{components} };
+    my ($card, $layout, $index) = ('Card (ui/components/B/Card.lynp)', 'Layout (ui/pages/users/layout.lynp)', 'Index (ui/pages/users/index.lynp)');
+    is_deeply([ sort keys %by ], [ sort 'Card', 'Layout', 'Index', 'Leaf', 'Deck', $card, $layout, $index ], 'each has an id of its own');
+    is_deeply([ map { $by{$_}{name} } $card, $layout, $index ], [qw(Card Layout Index)], 'and its name');
+    is_deeply([ map { [ map { $_->{component} } @{ $by{$_}{renders} } ] } 'Index', 'Deck', $card ], [ ['Card'], [$card], ['Leaf'] ], 'who renders which: that of the same file first');
+    is_deeply([ map { $by{$_}{layouts} } 'Index', $index ], [ ['Layout'], [ 'Layout', $layout ] ], 'and which layouts are around a page');
+    is_deeply([ map { $by{$_}{kind} } 'Card', $card, $layout, $index ], [qw(component component layout page)], 'of the right kind');
+    is_deeply([ map { $_->{readers} } @{ $graph->{contexts} } ], [ ['Card'] ], 'only one of them reads the context');
+    is_deeply([ map { "$_->{file}:$_->{line} $_->{message}" } @{ $graph->{problems} } ], [ map { "$_->[0]:1 <$_->[1]> is also defined at $_->[2]:1. Give one of them another name" }
+        [ 'ui/components/B/Card.lynp', 'Card', 'ui/components/A/Card.lynp' ], [ 'ui/pages/users/index.lynp', 'Index', 'ui/pages/index.lynp' ], [ 'ui/pages/users/layout.lynp', 'Layout', 'ui/pages/layout.lynp' ] ], 'and the names are said to clash');
+
+    return if system('node --version >/dev/null 2>&1') != 0;
+    (my $here = File::Spec->rel2abs(__FILE__)) =~ s{/[^/]*\z}{};
+    write_files($two, 'graph.json' => JSON::PP->new->encode($graph), 'draw.js' => <<'JS');
+const fs = require('fs');
+const [,, dom, script, data] = process.argv;
+const page = require(dom).open('<!doctype html><html><head></head><body><div id="g"></div></body></html>', { fetch: () => ({}) });
+page.run(fs.readFileSync(script, 'utf8') + '\n;LynGraph.mount(document.getElementById("g"), ' + fs.readFileSync(data, 'utf8') + ')');
+page.all('[data-id]').filter(e => e.getAttribute('transform')).forEach(e => console.log(e.getAttribute('data-id') + '\t' + e.getAttribute('transform')));
+process.exit(0);
+JS
+    open my $node, '-|', 'node', "$two/draw.js", "$here/js/pages/dom.js", "$here/../lib/Lyn/Dev/ui/studio-graph.js", "$two/graph.json" or die $!;
+    my %at = map { chomp; split /\t/ } <$node>;
+    close $node;
+    is_deeply([ sort grep { !/^ctx:/ } keys %at ], [ sort keys %by ], 'the picture has a box for each');
+    my %places = map { $_ => 1 } values %at;
+    is(scalar keys %places, scalar keys %at, 'and no two in one place');
+};
+
 subtest 'Studio: the Components tab, the shared view and the endpoint' => sub {
     my $app = Lyn::Http::App->new(root => $dir, dev => 1, studio => 1);
     my $t   = Lyn::Testing::AppTester->new(app => $app);

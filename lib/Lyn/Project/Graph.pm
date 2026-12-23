@@ -46,15 +46,32 @@ sub build ($class, $project) {
         $files{$path} = { compiled => $analysis };
     }
 
+    # A component is known by its name in the whole app; of two with one name (an error the project reports, so is it here)
+    # the second gets an id of its own, or the page would draw both as one box
+    my (%id_of, %first, %ids_in);
+    for my $path (sort keys %files) {
+        for my $c (@{ $files{$path}{compiled}{components} }) {
+            my $where = $display->($path);
+            my ($id) = grep { !$first{$_} } $c->{name}, "$c->{name} ($where)", "$c->{name} ($where:$c->{line})";
+            next unless defined $id;    # (one line, twice)
+            push @problems, { file => $where, line => $c->{line}, message => "<$c->{name}> is also defined at $first{ $c->{name} }. Give one of them another name" }
+                if $id ne $c->{name};
+            $first{$id} = "$where:$c->{line}";
+            $id_of{$c} = $id;
+            $ids_in{$path}{ $c->{name} } //= $id;
+        }
+    }
+    my %by_id = map { my $path = $_; ($path => { compiled => { components => [ map { { name => $id_of{$_} } } grep { defined $id_of{$_} } @{ $files{$path}{compiled}{components} } ] } }) } keys %files;
+
     # Pages and layouts, found the way Lyn::Project routes them: route('/path'); above a sub, and under ui/pages/ the
     # last component of a file (layout.lynp: the layout of its folder and the folders below; not_found.lynp: the page
     # for any other URL)
     my (%route_of, %layouts_of, %is_layout);
     for my $path (sort keys %files) {
-        my $comps = $files{$path}{compiled}{components};
+        my $comps = [ grep { defined $id_of{$_} } @{ $files{$path}{compiled}{components} } ];
         my $explicit = 0;
         for my $c (grep { defined $_->{route} } @$comps) {
-            $route_of{ $c->{name} } = $c->{route}{path};
+            $route_of{ $id_of{$c} } = $c->{route}{path};
             $explicit = 1;
         }
         next if !@$comps || !defined $pages_dir;
@@ -62,15 +79,14 @@ sub build ($class, $project) {
         next if $rel =~ /\A\.\./;
         my $base = basename($path, '.lynp');
         if ($base eq 'layout') {
-            $is_layout{ $comps->[-1]{name} } = 1;
+            $is_layout{ $id_of{ $comps->[-1] } } = 1;
             next;
         }
         next if $explicit && $base ne 'not_found';
-        $route_of{ $comps->[-1]{name} } = $base eq 'not_found' ? '/*' : Lyn::Project::_page_url($rel);
-        $layouts_of{ $comps->[-1]{name} } = $project->_layouts_for_file($path, \%files);
+        $route_of{ $id_of{ $comps->[-1] } } = $base eq 'not_found' ? '/*' : Lyn::Project::_page_url($rel);
+        $layouts_of{ $id_of{ $comps->[-1] } } = $project->_layouts_for_file($path, \%by_id);
     }
 
-    my %known = map { $_->{name} => 1 } map { @{ $_->{compiled}{components} } } values %files;
     my (@components, %contexts);
     my $use_context = sub ($kind, $key, $who, $access, $default = undef) {
         my $id = "$kind:$key";
@@ -90,14 +106,14 @@ sub build ($class, $project) {
         }
 
         for my $comp (@{ $analysis->{components} }) {
-            my $name = $comp->{name};
+            my $name = $id_of{$comp} // next;
             my @renders;
             my $code = join("\n", $comp->{body}, _jsx_code($comp->{body}, $jsx, sub ($tag) {
                 my @props = map { $_->{name} } grep { $_->{name} ne 'permission' } @{ $tag->{attrs} };    # (a guard, not a prop)
                 push @props, 'children' if @{ $tag->{children} };
                 my %seen;
                 push @renders, {
-                    component => $known{ $tag->{name} } ? $tag->{name} : undef,
+                    component => $ids_in{$path}{ $tag->{name} } // ($first{ $tag->{name} } ? $tag->{name} : undef),
                     tag       => $tag->{name},
                     props     => [ grep { !$seen{$_}++ } @props ],
                     line      => $tag->{line},
@@ -121,7 +137,7 @@ sub build ($class, $project) {
             my $types = $comp->{param_types} // {};
             push @components, {
                 id       => $name,
-                name     => $name,
+                name     => $comp->{name},
                 file     => $display->($path),
                 line     => $comp->{line},
                 kind     => defined $route_of{$name} ? 'page' : $is_layout{$name} ? 'layout' : 'component',

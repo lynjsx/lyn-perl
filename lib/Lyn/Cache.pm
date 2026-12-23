@@ -157,7 +157,19 @@ sub _path ($self, $key) {
     return File::Spec->catfile($self->{dir}, sha1_hex($k) . '.cache');
 }
 
+# The entries that say which sign-ins were ended. One that is there and can't be read counts: the sign-in is refused.
+my $ENDED = qr/\Alyn:revoked(?:-user)?:/;
+
 sub get ($self, $key) {
+    my $val = $self->_value($key);
+    return $val if defined $val || $key !~ $ENDED;
+    my $p = $self->_path($key);
+    return undef if !stat($p) && $!{ENOENT};
+    warn "[lyn] Sign-ins are refused, because $p says which were ended and can't be read\n";
+    return 9_007_199_254_740_991;    # later than any of them was made
+}
+
+sub _value ($self, $key) {
     my $p = $self->_path($key);
     return undef unless -f $p;
     open my $fh, '<:raw', $p or return undef;

@@ -126,6 +126,32 @@ check 'H-53 emptying the cache keeps sign-outs and used nonces' => sub {
     }
 };
 
+check 'a sign-in that was ended stays so when its file can\'t be read' => sub {
+    my $dir = tempdir(CLEANUP => 1);
+    Lyn::Cache->use_store(Lyn::Cache::FileStore->new($dir));
+    my ($one, $all, $other) = map { Lyn::Auth->encode_session({ id => $_ }) } 1 .. 3;
+    Lyn::Auth->revoke_session($one);
+    Lyn::Auth->revoke_user_sessions(2);
+    my @files = glob("$dir/*.cache");
+    is(scalar(@files), 2, 'one file for each');
+    local $SIG{__WARN__} = sub { };
+    my $signed_in = sub { join ' ', map { Lyn::Auth->decode_session($_) ? 1 : 0 } @_ };
+    for my $damage ('', '{', '[]', '{"exp":null}') {
+        for my $f (@files) { open my $fh, '>', $f or die $!; print $fh $damage; close $fh }
+        is($signed_in->($one, $all, $other), '0 0 1', "with '$damage' in it");
+    }
+    if ($>) {
+        chmod 0, @files;
+        is($signed_in->($one, $all, $other), '0 0 1', 'without the right to read it');
+        chmod 0600, $dir;
+        is($signed_in->($one, $all), '0 0', 'nor to enter the folder');
+        chmod 0700, $dir;
+    }
+    Lyn::Auth->revoke_user_sessions(2);
+    sleep 0.01;
+    is($signed_in->(Lyn::Auth->encode_session({ id => 2 })), '1', 'ended anew, the file is whole again');
+};
+
 check 'H-53 "sign out everywhere" outlives a 90 day session' => sub {
     my $tok = Lyn::Auth->encode_session({ id => 2 }, ttl => 90 * 86_400);
     Lyn::Auth->revoke_user_sessions(2);

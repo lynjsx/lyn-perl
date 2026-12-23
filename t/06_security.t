@@ -192,7 +192,8 @@ unlike($st, qr{</script><!--}, '#17 state JSON cannot close or comment the scrip
 like($st, qr/data-pe-state="i1x"/, '#17 island id sanitized');
 
 # --- #15 header injection -------------------------------------------------------------------------
-my $r = Lyn::Http::Response->redirect("/ok\r\nSet-Cookie: pwned=1");
+ok(!eval { Lyn::Http::Response->redirect("/ok\r\nSet-Cookie: pwned=1"); 1 }, '#15 no redirect to an address with CR/LF');
+my $r = Lyn::Http::Response->new(headers => { Location => "/ok\r\nSet-Cookie: pwned=1" });
 unlike($r->header('Location'), qr/[\r\n]/, '#15 CR/LF stripped from header values');
 my $psgi_res = Lyn::Http::Response->new(headers => { "Bad\r\nName" => 'x', 'Good' => "a\nb" })->to_psgi;
 my %h = @{ $psgi_res->[1] };

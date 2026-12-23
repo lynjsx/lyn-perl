@@ -95,9 +95,13 @@ sub run ($class, $root, $id, $alone) {
     my $end = Time::HiRes::time() + ($alone ? $WAIT_ALONE : $WAIT);
     until ($said) {
         my $ended = waitpid($started, POSIX::WNOHANG()) != 0;    # (-1: somebody else waited for it)
-        $said = _read($file);
-        undef $said unless $said && defined $said->{status};
-        last if $said || $ended;
+        $said = _read($file) // {};
+        last if defined $said->{status};
+        if ($ended) {
+            $said = _failed($said->{error} // 'The task ended its process');
+            last;
+        }
+        undef $said;
         if (Time::HiRes::time() >= $end) {
             # (it may not even have read the file yet: an app can take longer to start than Studio waits)
             $GOING{$started} = $file;
@@ -109,7 +113,7 @@ sub run ($class, $root, $id, $alone) {
     $GOING{$started} = $file;
     $class->_reap;
     unlink $file;
-    return _answer($said // _failed('The task ended its process'));
+    return _answer($said);
 }
 
 sub _failed ($error) { return { status => 'failed', durationMs => undef, error => $error } }
@@ -148,7 +152,7 @@ sub _clean ($dir) {
 # file and socket is closed (a restarted server would find its port taken while the task runs), and what the task prints
 # is for the server's log.
 sub _start ($class, $root, $file) {
-    my @command = ($^X, (map { '-I' . File::Spec->rel2abs($_) } grep { !ref } @INC), '-MLyn::Cli', '-e', 'exit Lyn::Cli->main(@ARGV)',
+    my @command = ($^X, (map { '-I' . File::Spec->rel2abs($_) } grep { !ref } @INC), '-e', 'use Lyn::Cli; exit Lyn::Cli->main(@ARGV)',
         'schedule:run', $root, "--studio=$file");
     return system(1, @command) || die "$!\n" if $^O eq 'MSWin32';    # (starts it and goes on)
     my $pid = fork() // die "$!\n";
@@ -201,8 +205,9 @@ sub supervise ($class, $root, $file, $project) {
     return 0 if defined((_read($file) // {})->{status});
     # It ended before the task did
     my $why = 'The task ended its process (' . ($signal ? "signal $signal" : "exit code $code") . ')';
-    _write($file, _failed($why));
-    # It may still have the task's lock against overlapping, and the scheduler would skip the task until that expires
+    _write($file, { error => $why });    # (in case the app ends this process too)
+    # It may still have the task's lock against overlapping, and the scheduler would skip the task until that expires.
+    # Studio is answered when that is done: the page asks for the list at once
     eval {
         $project->();
         my $task  = $class->find($id);
@@ -210,7 +215,8 @@ sub supervise ($class, $root, $file, $project) {
         Lyn::Schedule->give_back_lock($task, $pid) if $task;
         $store->run_died($pid, $why, $store->task_keys(Lyn::Schedule->tasks)) if $store;
         1;
-    } or warn 'schedule: ' . Lyn::Dev::Mask->error($@) . "\n";
+    } or warn Lyn::Text->bytes('schedule: ' . Lyn::Dev::Mask->error($@) . "\n");
+    _write($file, _failed($why));
     return 1;
 }
 

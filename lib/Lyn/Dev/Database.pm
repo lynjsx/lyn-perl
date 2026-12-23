@@ -58,11 +58,11 @@ sub connections ($class) {
     } sort { ($b eq $default) <=> ($a eq $default) || $a cmp $b } _names() ];
 }
 
-# Runs $open, but not for ever: a driver that waits in C code for a server isn't stopped by an ordinary alarm
+# Runs $open, but not for ever: a driver that waits in C code for a server isn't stopped by $SIG{ALRM}, but by a SigAction,
+# whose sub is called at once
 sub _in_time ($open) {
     return $open->() if $^O eq 'MSWin32';
     my $late = POSIX::SigAction->new(sub { die "The database didn't answer within $OPEN_SECONDS seconds\n" }, POSIX::SigSet->new(POSIX::SIGALRM()));
-    $late->safe(0);
     my $was = POSIX::SigAction->new;
     POSIX::sigaction(POSIX::SIGALRM(), $late, $was);
     my $left = alarm $OPEN_SECONDS;

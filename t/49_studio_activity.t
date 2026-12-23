@@ -37,6 +37,7 @@ my ($T, $F) = (JSON::PP::true, JSON::PP::false);
 my $MASK = "\x{2022}" x 8;
 is_deeply([ $Lyn::Dev::TaskRuns::WAIT, $Lyn::Dev::TaskRuns::WAIT_ALONE ], [ 30, 3 ], 'how long Studio waits for a task');
 $Lyn::Dev::TaskRuns::WAIT_ALONE = 60;    # (a perl that measures coverage takes some seconds to start)
+$ENV{PERL5OPT} = $ENV{HARNESS_PERL_SWITCHES} if ($ENV{HARNESS_PERL_SWITCHES} // '') =~ /Devel::Cover/;    # (what runs a task is measured too)
 my %SERVED = (SERVER_SOFTWARE => 'Test/1');    # (a web server says who it is; then the process keeps runs)
 
 sub app (%files) {
@@ -148,6 +149,7 @@ Lyn::Cache->use_store(Lyn::Cache::FileStore->new("$root/cache"));
 sub note { my ($name, @said) = @_; open my $fh, '>>:utf8', "$root/$name" or die $!; print $fh "@said\n"; close $fh }
 select undef, undef, undef, $ENV{T_SLOW} if $ENV{T_SLOW};
 die "bootstrap: redis://:S3cr/et\@1\@h is down\n" if $ENV{T_BROKEN};
+exit 5 if $ENV{T_EXITS};
 return 1 if $ENV{T_NONE};
 Lyn::Schedule->daily_at('fine', '02:30', sub { note('fine', $$, defined(Lyn::Auth->user) ? 'somebody' : 'nobody'); print "printed\n"; warn "warned\n"; });
 Lyn::Schedule->daily_at('Žlu "x" $(y) 🐎', '02:30', sub { note('odd', 1) });
@@ -246,6 +248,11 @@ subtest 'Run now' => sub {
         is(run_task($app, $name)->{status}, 'failed', 'and can run again');
         is(slurp("$dir/$name"), "1\n1\n", 'which it did');
     }
+    {
+        local $ENV{T_SLOW} = 1;    # (the app is loaded once more to put things right: Studio is answered when that is done)
+        run_task($app, 'splits');
+        is(task($app, 'splits')->{running}, $F, 'the list that the page asks for next says so at once');
+    }
     kill 'KILL', split ' ', slurp("$dir/programs");
 };
 
@@ -286,6 +293,11 @@ subtest 'an app that doesn\'t start, and a task it doesn\'t know' => sub {
         my $got = right($app, 'schedules/run', { id => $id });
         is_deeply([ @$got{qw(ok status)} ], [ $F, 'failed' ], 'an app that is broken now');
         like($got->{error}, qr/\AThe app didn't start: .*redis:\/\/$MASK\@h/, 'says why, without the password');
+    }
+    {
+        local $ENV{T_EXITS} = 1;
+        my $got = right($app, 'schedules/run', { id => $id });
+        is_deeply([ @$got{qw(status error)} ], [ 'failed', 'The task ended its process (exit code 5)' ], 'one that ends its process');
     }
     local $ENV{T_NONE} = 1;
     like(right($app, 'schedules/run', { id => $id })->{error}, qr/doesn't know this task/, 'a task registered somewhere else');

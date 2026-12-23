@@ -194,12 +194,12 @@ subtest 'tables of several schemas' => sub {
     my $db = $KINDS{PostgreSQL}->('', 'default');
     my ($a, $b, $c) = map { "s${$}_$_" } qw(a b c);
     $db->execute("CREATE SCHEMA $_") for $a, $b, $c;
-    $db->execute($_) for "CREATE TABLE $a.one (id INT PRIMARY KEY)", "CREATE TABLE $b.two (id INT PRIMARY KEY, x TEXT)", "CREATE TABLE $a.two (y INT PRIMARY KEY)", "CREATE TABLE $c.hidden (id INT)", "INSERT INTO $a.two VALUES (5)";
+    $db->execute($_) for "CREATE TABLE $a.one (id INT PRIMARY KEY)", "CREATE TABLE $b.two (id INT PRIMARY KEY, x TEXT)", "CREATE TABLE $a.two (y INT PRIMARY KEY, id INT)", "CREATE TABLE $c.hidden (id INT)", "INSERT INTO $a.two VALUES (5)";
     $db->{native}->do("SET search_path = $a, $b");
     my %tables = map { $_->{name} => $_ } @{ right($app, 'db/tables')->{tables} };
     is_deeply([ sort keys %tables ], [ 'one', 'two' ], 'those that a statement finds by their name');
-    is_deeply([ map { "$_->{name} $_->{pk}" } @{ $tables{two}{columns} } ], ['y 1'], 'of two with one name, the first');
-    is_deeply([ map { +{%$_} } @{ right($app, 'db/rows?table=two')->{items} } ], [ { y => 5 } ]);
+    is_deeply([ map { "$_->{name} $_->{pk}" } @{ $tables{two}{columns} } ], [ 'y 1', 'id 0' ], 'of two with one name, the first');
+    is_deeply([ map { +{%$_} } @{ right($app, 'db/rows?table=two')->{items} } ], [ { y => 5, id => undef } ]);
     $db->{native}->do("SET search_path = $b, $a");
     is_deeply([ map { $_->{name} } @{ right($app, 'db/rows?table=two')->{columns} } ], [ 'id', 'x' ]);
     # A user who may only read

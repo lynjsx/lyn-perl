@@ -357,7 +357,7 @@ sub discover_in_project {
             return (length($root) && index($abs, $root) == 0) ? substr($abs, length($root)) : $abs;
         };
 
-        # 1. Scan every .lynp file in the project
+        # 1. Scan every source file in the project
         my %seen_files;
         my @file_paths;
         for my $p (sort keys %{ $project->files // {} }) {

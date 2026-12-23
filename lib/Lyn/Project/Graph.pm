@@ -11,8 +11,8 @@ no warnings 'experimental::signatures';
 # Read from the compiler's own parse (Lyn::Compiler::Analyzer and its JSX tree), so a file that doesn't compile is
 # reported and the rest is still drawn; nothing is run.
 
+use Lyn::SourceFile;
 use File::Spec;
-use File::Basename qw(basename);
 use JSON::PP ();
 use Lyn::Errors;
 use Lyn::Compiler::Analyzer;
@@ -77,7 +77,7 @@ sub build ($class, $project) {
         next if !@$comps || !defined $pages_dir;
         my $rel = File::Spec->abs2rel($path, $pages_dir);
         next if $rel =~ /\A\.\./;
-        my $base = basename($path, '.lynp');
+        my $base = Lyn::SourceFile->name($path);
         if ($base eq 'layout') {
             $is_layout{ $id_of{ $comps->[-1] } } = 1;
             next;

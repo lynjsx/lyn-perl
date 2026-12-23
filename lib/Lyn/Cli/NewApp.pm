@@ -12,17 +12,20 @@ use Fcntl ();
 use File::Basename ();
 use File::Path ();
 use File::Spec;
+use Lyn::SourceFile;
 
 # The standard folders. An empty one gets a .gitkeep, so that git has it too.
 my @FOLDERS = ('app', 'ui/pages', 'ui/components', 'public', 'database/migrations');
 
 # Writes the app into $dir and returns { root, name, created => [...], kept => [...] } (paths in the app). A file that
 # is there already stays as it is.
-sub create ($class, $dir) {
+sub create ($class, $dir, $ext = Lyn::SourceFile->default_extension) {
+    die "Unknown extension '$ext': Lyn's source files end in " . join(' or ', map { ".$_" } Lyn::SourceFile->extensions) . "\n"
+        unless Lyn::SourceFile->is_extension($ext);
     my $root = File::Spec->canonpath(File::Spec->rel2abs($dir));
     die "'$dir' is a file, not a folder\n" if -e $root && !-d _;
     my $name  = $class->app_name($root);
-    my %files = $class->files($name);
+    my %files = $class->files($name, $ext);
     my $in    = sub ($path) { File::Spec->catfile($root, split m{/}, $path) };
 
     my (@created, @kept);
@@ -31,9 +34,11 @@ sub create ($class, $dir) {
         die "Can't make the folder $path: " . (values %{ $errors->[0] })[0] . "\n" if @$errors;
     }
     for my $path (sort keys %files) {
-        my $file = $in->($path);
-        if (-e $file || -l $file) {
-            push @kept, $path;
+        # (a page that is there with the other extension is the same page)
+        my @names = Lyn::SourceFile->is($path) ? map { Lyn::SourceFile->without_extension($path) . ".$_" } Lyn::SourceFile->extensions : $path;
+        my $file  = $in->($path);
+        if (my ($there) = grep { -e $in->($_) || -l $in->($_) } @names) {
+            push @kept, $there;
             next;
         }
         # (.env has the app's key: for this user only)
@@ -61,14 +66,15 @@ sub app_name ($class, $root) {
 }
 
 # Every file of the app: path => text
-sub files ($class, $name) {
+sub files ($class, $name, $ext = Lyn::SourceFile->default_extension) {
     require Lyn::Auth;
     my $key = unpack 'H*', Lyn::Auth::_random_bytes(32);
-    (my $lyn_json = <<'JSON') =~ s/__NAME__/$name/;
+    (my $lyn_json = <<'JSON') =~ s/__(NAME|EXT)__/$1 eq 'NAME' ? $name : $ext/ge;
 {
     "name": "__NAME__",
     "pages": "ui/pages",
     "components": "ui/components",
+    "extension": "__EXT__",
     "public": "public",
     "cache": ".lyn-cache",
     "navigation": "spa",
@@ -180,13 +186,13 @@ button { background: #6366f1; color: #fff; border: 0; border-radius: 6px; paddin
 a { color: #93c5fd; }
 CSS
 
-        'ui/pages/layout.lynp' => $layout,
+        "ui/pages/layout.$ext" => $layout,
 
-        'ui/pages/index.lynp' => <<'LYNP',
+        "ui/pages/index.$ext" => <<'LYNP',
 sub Home() {
     return (
         <section class="card">
-            <h1>Hello from Lyn Perl (.lynp)</h1>
+            <h1>Hello from Lyn Perl</h1>
             <Counter start={1} />
             <p><a href="/_lyn/studio" data-reload>Open Lyn Studio &rarr;</a></p>
         </section>
@@ -194,7 +200,7 @@ sub Home() {
 }
 LYNP
 
-        'ui/components/Counter.lynp' => <<'LYNP',
+        "ui/components/Counter.$ext" => <<'LYNP',
 # Runs on the server: the browser calls it like any function
 sub double_on_server($n) {
     return $n * 2;

@@ -7,8 +7,9 @@ no warnings 'experimental::signatures';
 
 use Errno ();
 use Fcntl qw(O_WRONLY O_CREAT O_EXCL O_TRUNC O_NOFOLLOW);
-use File::Basename qw(dirname basename);
+use File::Basename qw(dirname);
 use File::Path qw(make_path);
+use Lyn::SourceFile;
 use File::Spec;
 use JSON::PP ();
 
@@ -79,20 +80,20 @@ sub components_dir ($class, $config) { return $config->components_dir }
 sub add ($class, $component, $dest_dir, %opts) {
     my $found = $class->find($component)
         or die "Unknown UI component '$component'. Available: " . join(', ', map { $_->{name} } @{ $class->catalog }) . "\n";
-    return _write_component($found->{name}, _slurp($found->{file}), $dest_dir, $opts{overwrite});
+    return _write_component($found->{name}, _slurp($found->{file}), $dest_dir, %opts);
 }
 
-# Packages any `.lynp` file into a shareable bundle (compiling it first); writes it to $opts{out} when given. With
+# Packages any source file (.lynp, .lpl) into a shareable bundle (compiling it first); writes it to $opts{out} when given. With
 # `components` (the project's, by name), the bundle says under `requires` which of the others it uses.
 sub export ($class, $file, %opts) {
     die "Component file not found: $file\n" unless defined($file) && -f $file;
-    die "Only .lynp files can be exported: $file\n" unless $file =~ /\.lynp\z/;
+    die "Only .lynp and .lpl files can be exported: $file\n" unless Lyn::SourceFile->is($file);
     my $source   = _slurp($file);
     my $compiled = _compile($source, $file);
     my @names    = map { $_->{name} } @{ $compiled->{components} };
     die "No Lyn components found in $file\n" unless @names;
 
-    my $name = _sanitize_name($opts{name} // basename($file, '.lynp'));
+    my $name = _sanitize_name($opts{name} // Lyn::SourceFile->name($file));
     my $bundle = {
         schema      => $SCHEMA,
         lang        => $LANG,
@@ -154,7 +155,7 @@ sub install ($class, $path_or_json, $dest_dir, %opts) {
     return $class->install_source($bundle->{name}, $source, $dest_dir, %opts, requires => \@requires);
 }
 
-# Checks a component's source and writes it into $dest_dir as <Name>.lynp; returns the path. With `components` (the
+# Checks a component's source and writes it into $dest_dir as <Name>.lynp (or `extension`); returns the path. With `components` (the
 # names a project has), a component that uses others the project doesn't have isn't installed: it couldn't render.
 sub install_source ($class, $name, $source, $dest_dir, %opts) {
     $name = _sanitize_name($name);
@@ -168,7 +169,7 @@ sub install_source ($class, $name, $source, $dest_dir, %opts) {
         my @missing = grep { !$have{$_} && !$seen{$_}++ } @{ $opts{requires} // [] }, $class->uses($source, "$name.lynp");
         die "$name needs " . join(', ', @missing) . ", which this project doesn't have: install that first\n" if @missing;
     }
-    return _write_component($name, $source, $dest_dir, $opts{overwrite});
+    return _write_component($name, $source, $dest_dir, %opts);
 }
 
 # The components a source uses but doesn't declare, in order
@@ -192,10 +193,11 @@ sub _compile ($source, $file) {
     return $c;
 }
 
-sub _write_component ($name, $source, $dest_dir, $overwrite) {
-    my $path = File::Spec->catfile($dest_dir, _sanitize_name($name) . '.lynp');
+# (`extension`: the project's, for a new file; one that is there with the other extension is the component's file)
+sub _write_component ($name, $source, $dest_dir, %opts) {
+    my $path = Lyn::SourceFile->target($dest_dir, _sanitize_name($name), $opts{extension});
     utf8::encode($source);
-    write_new($path, $source, $overwrite, 'Component');
+    write_new($path, $source, $opts{overwrite}, 'Component');
     return $path;
 }
 

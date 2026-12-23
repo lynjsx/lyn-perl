@@ -11,6 +11,7 @@ use Encode ();
 use Fcntl qw(:DEFAULT :flock);
 use File::Basename qw(dirname basename);
 use File::Path qw(make_path);
+use Lyn::SourceFile;
 use File::Spec;
 use File::Temp ();
 use HTTP::Tiny;
@@ -239,11 +240,11 @@ sub resolve_commit ($class, $repo, $branch) {
 }
 
 # Checks a remote component and writes it into $dir. Options: repo, branch, commit (install this commit of the branch,
-# say the one that was looked at), overwrite, components (names the project has, for what a bundle requires), lock_file.
+# say the one that was looked at), overwrite, extension (for a new file), components (names the project has, for what a bundle requires), lock_file.
 # Returns { path, repo, branch, commit, file, url, sourceSha256, sha256, installedAt, lock_file }.
 sub install ($class, $file, $dir, %opts) {
     $file = _text($file) =~ s{\A/+}{}r;
-    die "Only .lynp or .lyn-ui.json component files can be installed: '$file'\n" unless _is_component($file);
+    die "Only .lynp, .lpl or .lyn-ui.json component files can be installed: '$file'\n" unless _is_component($file);
     my $commit = length($opts{commit} // '') ? $opts{commit} : undef;
     die "Not a commit SHA: '$commit'\n" if defined $commit && !_is_commit($commit);
     my $branch = _branch($opts{branch} // DEFAULT_BRANCH);
@@ -256,7 +257,7 @@ sub install ($class, $file, $dir, %opts) {
             if _text($entry->{sourceSha256}) ne $read->{sha256};
     }
 
-    my %how = (overwrite => $opts{overwrite}, components => $opts{components});
+    my %how = (overwrite => $opts{overwrite}, components => $opts{components}, extension => $opts{extension});
     my $path = $read->{kind} eq 'bundle'
         ? Lyn::Ui::UiKit->install(Encode::decode('UTF-8', my $copy = $read->{bytes}), $dir, %how)
         : Lyn::Ui::UiKit->install_source(_name_of($file), $read->{source}, $dir, %how);
@@ -353,15 +354,17 @@ sub _is_commit ($ref) { return $ref =~ /\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/i ? 1 
 
 sub _is_relative ($file) { return length($file) && $file !~ m{\A/|\.\.|\\|[\x00-\x1f]} ? 1 : 0 }
 
-sub _is_component ($file) { return _is_relative($file) && $file =~ /\.(?:lynp|lyn-ui\.json)\z/ ? 1 : 0 }
+# (a file of either extension: the project's says how the installed one is called)
+my $COMPONENT = do { my $any = join '|', Lyn::SourceFile->extensions; qr/\.(?:$any|lyn-ui\.json)/ };
+sub _is_component ($file) { return _is_relative($file) && $file =~ /$COMPONENT\z/ ? 1 : 0 }
 
-sub _is_asset ($file) { return _is_relative($file) && $file =~ /\.(?:lynp|lyn-ui\.json|md)\z/ ? 1 : 0 }
+sub _is_asset ($file) { return _is_relative($file) && $file =~ /(?:$COMPONENT|\.md)\z/ ? 1 : 0 }
 
 sub _is_image ($file) { return _is_relative($file) && $file =~ /\.(?:svg|png|jpe?g|webp)\z/i ? 1 : 0 }
 
 sub _kind_of ($file) { return $file =~ /\.lyn-ui\.json\z/ ? 'bundle' : 'lyn' }
 
-sub _name_of ($file) { return $file =~ s{.*/}{}sr =~ s/\.(?:lynp|lyn-ui\.json)\z//r }
+sub _name_of ($file) { return $file =~ s{.*/}{}sr =~ s/$COMPONENT\z//r }
 
 sub _text ($value) { return defined $value && !ref $value ? "$value" : '' }
 

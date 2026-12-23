@@ -12,6 +12,7 @@ no warnings 'experimental::signatures';
 # Texts are trusted HTML written here (never user data): the pages put them in as they are. t/36_samples.t compiles
 # their code.
 use Lyn;
+use Lyn::SourceFile;
 use Lyn::Dev::Ui;
 use Lyn::Env;
 use Lyn::Json;
@@ -37,17 +38,18 @@ sub studio_features ($class) {
 # Every Admin Console feature; the page hides the tabs of the ones a port leaves out
 sub admin_features ($class) { return [qw(groups login devLogin rbac rbac.inspect docs csv.import csv.export)] }
 
-sub framework ($class) {
+# (fileExt: what the generators call this project's new files)
+sub framework ($class, $config = undef) {
     return {
         name           => 'Lyn Perl',
         id             => 'lyn-perl',
         lang           => 'perl',
         version        => '' . Lyn->version,
-        fileExt        => '.lynp',
+        fileExt        => '.' . ($config ? $config->extension : Lyn::SourceFile->default_extension),
         runtime        => 'Perl',
         runtimeVersion => sprintf('%vd', $^V),
         componentsRepo => COMPONENTS_REPO,
-        keywords       => [qw(cpan cpanm perl lynp)],
+        keywords       => [qw(cpan cpanm perl lynp lpl)],
     };
 }
 

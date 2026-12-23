@@ -6,6 +6,7 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 
 use Cwd ();
+use Lyn::SourceFile;
 use File::Spec;
 use Lyn::Compiler::FileCompiler;
 use Lyn::Ui::UiKit;
@@ -83,7 +84,7 @@ sub generate_crud ($class, $model, %opts) {
         die "Invalid identifier '$n' for a generated CRUD page\n" unless $n =~ $IDENT;
     }
 
-    my $path = File::Spec->catfile($pages_dir, "$file_slug.lynp");
+    my $path = Lyn::SourceFile->target($pages_dir, $file_slug, $opts{extension} // ($opts{project} ? $opts{project}->config->extension : undef));
     die "CRUD page already exists: $path (pass --force to overwrite)\n" if -e $path && !$opts{overwrite};
     _check_free($opts{project}, $path, "/$file_slug", \%names) if $opts{project};
 
@@ -102,7 +103,7 @@ sub generate_crud ($class, $model, %opts) {
         connection => _connection_name(),
     );
 
-    # The page must compile (as .lynp and as Perl) before it is written
+    # The page must compile (as Lyn's source and as Perl) before it is written
     my $compiled = Lyn::Compiler::FileCompiler->compile_source($source, file => $path);
     {
         no strict 'refs';

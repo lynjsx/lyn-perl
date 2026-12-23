@@ -5,9 +5,9 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 
+use Lyn::SourceFile;
 use File::Spec;
 use File::Path qw(make_path);
-use File::Basename qw(basename);
 use Scalar::Util ();
 use JSON::PP qw(encode_json);
 
@@ -75,12 +75,12 @@ sub _cmd_version ($class) {
 
 sub _cmd_help ($class) {
     print <<'HELP';
-lynp — Lyn Perl (.lynp) CLI
+lynp — Lyn Perl (.lynp, .lpl) CLI
 
 Usage:
-  lynp new <dir>                         Scaffold a new zero-dep Lyn Perl app
+  lynp new <dir> [--ext=lpl]             Scaffold a new zero-dep Lyn Perl app
   lynp serve [dir] [--port N] [--host H] [--split=api|ui]  Start DevServer + Lyn Studio + Lyn Admin
-  lynp check [dir] [--format text|json|github]             Compile & check all .lynp files
+  lynp check [dir] [--format text|json|github]             Compile & check all .lynp and .lpl files
   lynp list  [dir] [--json]                                List pages, JSON endpoints, and RPCs
   lynp compile <file.lynp> [--js]                          Inspect compiled Perl or JS output
   lynp cache [dir] / clear [dir]                           Pre-compile or clear .lyn-cache/
@@ -110,13 +110,14 @@ HELP
 }
 
 sub _cmd_new ($class, @argv) {
-    my ($target, @more) = @argv;
+    my ($ext) = map { /\A--ext=(.*)\z/s ? $1 : () } @argv;
+    my ($target, @more) = grep { !/\A--ext=/ } @argv;
     unless (defined $target && length($target) && $target !~ /\A-/ && !@more) {
-        warn "Usage: lynp new <directory>\n";
+        warn "Usage: lynp new <directory> [--ext=lynp|lpl]\n";
         return 1;
     }
     require Lyn::Cli::NewApp;
-    my $app = Lyn::Cli::NewApp->create($target);
+    my $app = Lyn::Cli::NewApp->create($target, $ext // Lyn::SourceFile->default_extension);
     print "Created Lyn Perl app in $app->{root}\n";
     print "  + $_\n" for @{ $app->{created} };
     print "Kept existing $_\n" for @{ $app->{kept} };
@@ -311,7 +312,7 @@ sub _cmd_check ($class, @argv) {
         }
     } else {
         if ($res->{ok}) {
-            print "OK: $res->{files} .lynp file(s) compiled cleanly (0 errors).\n";
+            print "OK: $res->{files} source file(s) compiled cleanly (0 errors).\n";
         } else {
             for my $d (@{ $res->{diagnostics} }) {
                 print "$d->{file}:$d->{line}:$d->{col}: error: $d->{message}\n";
@@ -378,7 +379,7 @@ sub _cmd_cache ($class, @argv) {
     my $proj = Lyn::Project->new(Lyn::Config->load($dir))->load;
     die "nothing was cached: put lyn.json right first\n" if @{ $proj->config->problems };    # (named already)
     my $n    = $proj->write_cache;
-    print "Cached $n compiled .lynp file(s) into " . $proj->config->cache_dir . "\n";
+    print "Cached $n compiled file(s) into " . $proj->config->cache_dir . "\n";
     return 0;
 }
 
@@ -444,6 +445,7 @@ sub _cmd_make_crud ($class, @argv) {
         virtual   => $flags->{virtual},
         auth      => $flags->{auth},
         overwrite => $flags->{force},
+        extension => $config->extension,
         project   => $project,
     );
     print "Generated CRUD page: $res->{path}\n";
@@ -596,8 +598,8 @@ sub _cmd_ui_add ($class, @argv) {
         warn "Usage: lynp ui:add <Component> [dir] [--force]\n";
         return 1;
     }
-    my $dest = Lyn::Ui::UiKit->components_dir(Lyn::Config->load($pos->[1] // '.'));
-    my $path = Lyn::Ui::UiKit->add($name, $dest, overwrite => $flags->{force});
+    my $config = Lyn::Config->load($pos->[1] // '.');
+    my $path = Lyn::Ui::UiKit->add($name, Lyn::Ui::UiKit->components_dir($config), overwrite => $flags->{force}, extension => $config->extension);
     print "Added UI component: $path\n";
     return 0;
 }
@@ -609,7 +611,7 @@ sub _cmd_ui_export ($class, @argv) {
         warn "Usage: lynp ui:export <file.lynp> [--out=path.lyn-ui.json] [--name=N] [--version=1.0.0] [--author=A] [--description=D] [--tags=a,b]\n";
         return 1;
     }
-    my $name = $flags->{name} // basename($file, '.lynp');
+    my $name = $flags->{name} // Lyn::SourceFile->name($file);
     my $out  = $flags->{out} // File::Spec->catfile('dist', 'ui', "$name.lyn-ui.json");
     my %meta = (name => $name, out => $out);
     $meta{$_} = $flags->{$_} for grep { defined $flags->{$_} } qw(version author description license);
@@ -629,7 +631,7 @@ sub _cmd_ui_install ($class, @argv) {
     }
     my $config = Lyn::Config->load($pos->[1] // '.');
     my $path   = Lyn::Ui::UiKit->install($bundle, Lyn::Ui::UiKit->components_dir($config),
-        overwrite => $flags->{force}, components => [ keys %{ _components($config) } ]);
+        overwrite => $flags->{force}, extension => $config->extension, components => [ keys %{ _components($config) } ]);
     print "Installed UI component: $path\n";
     print "Review installed code before running it: bundles from others execute in your app.\n";
     return 0;

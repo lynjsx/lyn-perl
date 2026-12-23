@@ -191,7 +191,7 @@ subtest 'lynp new' => sub {
     my @files = qw(.env .gitignore app.psgi app/boot.pl database/migrations/.gitkeep lyn.json public/style.css ui/components/Counter.lynp ui/pages/index.lynp ui/pages/layout.lynp);
     is_deeply([ sort grep { length } map { s{\A\Q$dir\E/}{}r } split /\n/, qx(find "$dir" -type f) ], [ sort @files ], 'the standard layout');
     is_deeply(JSON::PP->new->decode(slurp("$dir/lyn.json") =~ s/(.*)/Encode::decode('UTF-8', $1)/sre), {
-        name => 'Мой Магазин 2', pages => 'ui/pages', components => 'ui/components', public => 'public', cache => '.lyn-cache', navigation => 'spa',
+        name => 'Мой Магазин 2', pages => 'ui/pages', components => 'ui/components', extension => 'lynp', public => 'public', cache => '.lyn-cache', navigation => 'spa',
         bootstrap => 'app/boot.pl', database => 'database/app.sqlite', migrations => 'database/migrations', port => 8080,
     }, 'the standard keys, named after its folder');
     like($out, qr/Run: lynp serve 'мой магазин-2'/, 'and how to start it');
@@ -218,7 +218,7 @@ subtest 'lynp new' => sub {
     is((lynp('new', "$home/notes"))[0], 0, 'beside other files');
     is(slurp("$home/notes/readme.txt"), 'mine', 'which are left alone');
 
-    is_deeply([ (lynp('new'))[ 0, 2 ] ], [ 1, "Usage: lynp new <directory>\n" ], 'without a name');
+    is_deeply([ (lynp('new'))[ 0, 2 ] ], [ 1, "Usage: lynp new <directory> [--ext=lynp|lpl]\n" ], 'without a name');
     is((lynp('new', '--help'))[0], 1, 'an option is no name');
     spew("$home/file", 'x');
     is_deeply([ (lynp('new', "$home/file"))[ 0, 2 ] ], [ 1, "Error: '$home/file' is a file, not a folder\n" ], 'a file in the way');

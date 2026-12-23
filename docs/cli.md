@@ -6,13 +6,13 @@ The `lynp` executable ships with `lyn-perl` and runs on stock Perl 5.34+ with ze
 
 | Command | Description |
 | --- | --- |
-| `lynp new <dir>` | Create a ready-to-run app in the [standard layout](project-structure.md) (`lyn.json`, `.env`, `app.psgi`, `app/boot.pl`, `ui/`, `public/`, `database/`). Files that are there already stay |
+| `lynp new <dir> [--ext=lpl]` | Create a ready-to-run app in the [standard layout](project-structure.md) (`lyn.json`, `.env`, `app.psgi`, `app/boot.pl`, `ui/`, `public/`, `database/`). Files that are there already stay. `--ext=lpl` gives its source files that [extension](project-structure.md#file-extensions) |
 | `lynp serve [dir] [--port 8080] [--host 127.0.0.1]` | Start the pure-Perl `DevServer` with state-preserving HMR, CSS hot-swap, compile-error overlay, Lyn Studio (`/_lyn/studio`), and Lyn Admin (`/_lyn/admin`) |
 | `lynp serve [dir] --split=api` | Start a microservice role (`api`, `ui`, `worker`) setting `LYN_SPLIT_ROLE` |
-| `lynp check [dir] [--format text\|json\|github]` | Compile and check every `.lynp` file (exit 1 on any error) |
+| `lynp check [dir] [--format text\|json\|github]` | Compile and check every `.lynp` and `.lpl` file (exit 1 on any error) |
 | `lynp list [dir] [--json]` | List all discovered pages, JSON endpoints, and server RPCs |
 | `lynp compile <file.lynp> [--js]` | Inspect generated Perl SSR code or browser JS island code |
-| `lynp cache [dir]` | Pre-compile all `.lynp` files into `.lyn-cache/` |
+| `lynp cache [dir]` | Pre-compile all source files into `.lyn-cache/` |
 | `lynp clear [dir]` | Remove `.lyn-cache/` |
 | `lynp queue:work [dir] [--once]` | Process durable background jobs (`--once` drains queued jobs and exits) |
 | `lynp schedule:run [dir]` | Execute all due cron tasks registered in `Lyn::Schedule` |
@@ -24,7 +24,7 @@ The `lynp` executable ships with `lyn-perl` and runs on stock Perl 5.34+ with ze
 | `lynp make:migration <name> [dir]` | Create `database/migrations/<time>_<name>.pl` (`create_notes`, `add_color_to_notes`) |
 | `lynp make:model <Model> [dir] [--migration] [--force]` | Create `app/<Model>.pm`, and the migration of its table |
 | `lynp lsp` | Start the built-in stdio LSP 3.17 language server |
-| `lynp make:crud <Model> [dir] [--fields=...] [--virtual] [--auth] [--force]` | Generate a database-backed CRUD page (`ui/pages/<models>.lynp`) with search, sort and paging in SQL, a validated create/edit form, and delete. See [Generate a CRUD Page](crud-generator.md) |
+| `lynp make:crud <Model> [dir] [--fields=...] [--virtual] [--auth] [--force]` | Generate a database-backed CRUD page (`ui/pages/<models>.lynp`, or `.lpl` when lyn.json's `extension` says so) with search, sort and paging in SQL, a validated create/edit form, and delete. See [Generate a CRUD Page](crud-generator.md) |
 | `lynp ui:list` | List the built-in UI components (DataTable, Pagination, VirtualList, CrudPanel) |
 | `lynp ui:add <Component> [dir] [--force]` | Copy a built-in component into `ui/components/` |
 | `lynp ui:export <file.lynp> [--out=F] [--name=N] [--version=V] [--author=A] [--description=D] [--tags=a,b]` | Package a component as a shareable `.lyn-ui.json` bundle (default `dist/ui/<Name>.lyn-ui.json`) |

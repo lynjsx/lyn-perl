@@ -211,6 +211,10 @@ sub TodoList() {
 Give rows that move a `key` (`<li key={$item->{id}}>`): when the list is sorted or a row is added above, each row
 keeps its elements, and an input that has the focus keeps it, with its caret, while its row moves.
 
+What a visitor typed or chose in an `<input>` or `<textarea>` before the page's JavaScript ran stays when it starts; the
+next time the browser renders that markup again it shows the state, so give the field a handler that stores what it
+holds. A `<select>` shows the state from the start.
+
 Supported Perl-in-browser helpers (tree-shaken via `runtime/dist/perl.json`): `uc`, `lc`, `ucfirst`, `lcfirst`, `trim`, `chomp`, `length`, `substr`, `index`, `rindex`, `join`, `split`, `sprintf`, `int`, `abs`, `scalar`, `keys`, `values`, `exists`, `defined`, `ref`, `map`, `grep`, `reverse`, `sort`, `min`, `max`, `sum`, `z_index`, `z_index_next`, `z_index_release`, and regexes, loops and the statements in [Perl Functions in the Browser](browser-stdlib.md). Anything else is a compile error.
 
 ### Components inside reactive markup

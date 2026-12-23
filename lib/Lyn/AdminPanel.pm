@@ -302,7 +302,7 @@ sub discover ($self, $filter_by_user = 0, $active_user = undef) {
         };
     }
 
-    # 3. Admin-only `.lynp` functions (annotated with `admin(...)`, NOT routes, NOT called by JSX)
+    # 3. Admin-only functions of source files (annotated with `admin(...)`, NOT routes, NOT called by JSX)
     for my $fname (sort keys %{ $proj->admin_functions // {} }) {
         next if $seen_fn{ lc($fname) }++;
         my $fn = $proj->admin_functions->{$fname};
@@ -901,7 +901,7 @@ sub _api_schema ($self, $req) {
         ok             => JSON::PP::true,
         title          => $self->{title},
         prefix         => $self->{prefix},
-        framework      => Lyn::Dev::PortInfo->framework,
+        framework      => Lyn::Dev::PortInfo->framework($self->{project}->config),
         features       => Lyn::Dev::PortInfo->admin_features,
         text           => Lyn::Dev::PortInfo->admin_text,
         rpcPath        => $self->{rpc_path},

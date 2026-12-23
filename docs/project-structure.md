@@ -26,7 +26,21 @@ my-app/
 ```
 
 Other folders under `ui/` are yours: `ui/api/` for JSON endpoints, `ui/billing/` for a team's feature. Every `.lynp`
-file under a source folder belongs to the project.
+and `.lpl` file under a source folder belongs to the project.
+
+## File extensions
+
+A source file ends in `.lynp` or in `.lpl`: `Card.lynp` and `Card.lpl` are the same kind of file. Use the one you
+prefer, or both side by side: pages, layouts, endpoints and components find each other whatever they end in. You can
+rename files: nothing in them changes, and addresses stay the same (`ui/pages/about.lpl` is still `/about`).
+
+`"extension"` in lyn.json says which one the generators write (`lynp make:crud`, `lynp ui:add`, `lynp ui:install`,
+Studio's buttons); `lynp new my-app --ext=lpl` starts an app with it. A component has one file: two files with a `Card`
+are an error that names both, and so are two layouts of a folder, two `not_found` pages or two pages with one address
+(`about.lynp` and `about.lpl`, or `about.lynp` and `about/index.lynp`). The generators refuse to write over the file that
+is there, or with `--force` replace it, whichever extension it has.
+
+Every Lyn port has two extensions: its own `.lyn...` one, and `l` with the language's (`.lpy`, `.lrs`, `.lgo`).
 
 A file that is there already is never overwritten: `lynp new .` in a project adds only what is missing, and names what it
 kept.
@@ -38,6 +52,7 @@ kept.
     "name": "My app",
     "pages": "ui/pages",
     "components": "ui/components",
+    "extension": "lynp",
     "public": "public",
     "cache": ".lyn-cache",
     "navigation": "spa",
@@ -63,6 +78,7 @@ protection on. Keys Lyn doesn't know are ignored.
 | `sources` | The source folders, a list: `["ui", "modules/billing"]`. (Ports whose folders have a namespace write `{"ui": "App\\Ui"}`: lyn-perl reads the folders of that too) | `["ui"]` |
 | `pages` | The pages folder; `false` for none (`route(...)` endpoints still work) | `pages` in the first source folder |
 | `components` | The components folder: where `lynp ui:add`, Studio's UI kit and the generators put components | `components` in the first source folder |
+| `extension` | What the generators name source files: `"lynp"` or `"lpl"`. Files of both are always read | `"lynp"` |
 | `public` | Static files, served as they are (never dotfiles) | `public` |
 | `cache` | Compiled files, Studio's request history and the cache's data | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"spa"` |
@@ -85,7 +101,7 @@ lyn-perl reads some more keys, for security and for servers: `host`, `dev`, `stu
 The standard folders are lowercase: `ui/pages`, `ui/components`. A port may keep another case only where its language has
 a hard rule that requires it.
 
-**lyn-perl has no such rule** for `.lynp` files, which Lyn loads itself: pages are lowercase because their names are
+**lyn-perl has no such rule** for `.lynp` and `.lpl` files, which Lyn loads itself: pages are lowercase because their names are
 addresses (`ui/pages/about.lynp` is `/about`), and a component's file has its component's name
 (`ui/components/Card.lynp`). Perl's own rule does apply to the modules in `app/`: `app/Shop/Cart.pm` is `Shop::Cart`.
 
@@ -165,6 +181,11 @@ Some rules of the development tools became stricter in the version that brought 
   are still sent.
 - **`Cc` and `Bcc` of a mail are sent.** The SMTP driver left these headers out without a word; now it sends the mail to
   who is in them too.
+- **One file for one address.** Two pages with one address (`about.lynp` and `about/index.lynp`, or `users/[id].lynp` and
+  `users/[name].lynp`) are an error now; before, one of them never showed. So are two layouts of a folder. A file that ends
+  in `.lpl` in a source folder is a source file.
+- **What a visitor typed early stays.** Text typed or a box ticked in an `<input>` or `<textarea>` before the page's
+  JavaScript ran is no longer put back, in markup that the browser renders again ([lists and forms](components.md)).
 - **`<textarea value={...}>`** is written with its value as text, so it shows without JavaScript as well.
 - **The Admin Console with a database that is down** answers `500` instead of opening without a login. (Whether there are
   accounts to sign in with is a question to the database.)

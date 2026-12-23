@@ -223,7 +223,7 @@ ok(!-e File::Spec->catfile($tmp, 'evil.lynp') && !-e File::Spec->catfile($comp_d
     is($dev->json_body->{bundle}{version}, '3.0.0', 'Studio export returns the bundle');
     for my $f ('../../../../etc/passwd', 'lyn.json', File::Spec->catfile($tmp, 'src', 'Badge.lynp')) {
         $dev->post_json('/_lyn/studio/api/ui/export', { file => $f }, headers => $hdr)->assert_status($f =~ /\.\./ ? 400 : 404);
-        like($dev->json_body->{error}, $f =~ /\.\./ ? qr/Valid project \.lynp file/ : qr/Only \.lynp files of this project/, "Studio export refuses $f");
+        like($dev->json_body->{error}, $f =~ /\.\./ ? qr/Valid project \.lynp or \.lpl file/ : qr/Only \.lynp and \.lpl files of this project/, "Studio export refuses $f");
     }
     $dev->post_json('/_lyn/studio/api/ui/install', { bundle => $out_json }, headers => $hdr)->assert_status(400);
     like($dev->json_body->{error}, qr/JSON text/, 'Studio install takes JSON text, never a server path');

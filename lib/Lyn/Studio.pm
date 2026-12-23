@@ -14,6 +14,7 @@ no warnings 'experimental::signatures';
 use B ();
 use Cwd ();
 use Encode ();
+use Lyn::SourceFile;
 use File::Spec;
 use JSON::PP ();
 use Scalar::Util ();
@@ -294,7 +295,7 @@ sub _overview ($self, $req) {
         lastCompile                => $proj->last_compile,
         refreshMs                  => 0 + sprintf('%.2f', $refresh),
         env                        => $self->_env_rows,
-        framework                  => Lyn::Dev::PortInfo->framework,
+        framework                  => Lyn::Dev::PortInfo->framework($self->{project}->config),
         features                   => Lyn::Dev::PortInfo->studio_features,
         text                       => Lyn::Dev::PortInfo->studio_text,
     });
@@ -784,14 +785,17 @@ sub _diagnostics ($self, $req) {
 
 sub _components_dir ($self) { return $self->{project}->config->components_dir }
 
-# (a .lynp file has no namespace: a component is found by its name)
+# (a source file has no namespace: a component is found by its name)
 sub _components_target ($self) {
     return (componentsDir => $self->_rel_path($self->_components_dir), componentsNamespace => 'no namespace');
 }
 
+# What new files are called: "extension" in lyn.json
+sub _extension ($self) { return (extension => $self->{project}->config->extension) }
+
 sub _is_installed ($self, $name) {
     utf8::encode($name) if utf8::is_utf8($name);
-    return _bool(-f File::Spec->catfile($self->_components_dir, "$name.lynp"));
+    return _bool(-f Lyn::SourceFile->target($self->_components_dir, $name));
 }
 
 # Runs what the developer asked for: what it says went wrong is about the request (400), unless it has a status
@@ -850,7 +854,7 @@ sub _ui_remote_demo ($self, $req) {
     my $html = eval {
         my $component = Lyn::Ui::RemoteRegistry->preview($file, $repo, $branch);
         my $page      = Lyn::Ui::RemoteRegistry->preview($demo, $repo, $component->{commit});    # (of the same commit)
-        Lyn::Ui::RemoteDemo->render($component->{source}, $page->{source}, title => ($file =~ s{.*/|\.lynp\z}{}gr) . ' Demo');
+        Lyn::Ui::RemoteDemo->render($component->{source}, $page->{source}, title => Lyn::SourceFile->name($file) . ' Demo');
     };
     return Lyn::Http::Response->text(_message($@), status => 500, headers => $headers) unless defined $html;
     return Lyn::Http::Response->html($html, headers => $headers);
@@ -868,7 +872,7 @@ sub _ui_remote_install ($self, $req) {
     # Installs the commit the user looked at, not whatever the branch points to by now
     return _error('"commit" must be a full commit id (40 or 64 hexadecimal digits)', 422) if length($commit) && $commit !~ /\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/;
     my $done = _attempt(sub {
-        Lyn::Ui::RemoteRegistry->install($file, $self->_components_dir, repo => $repo, branch => $branch, commit => $commit, overwrite => $force,
+        Lyn::Ui::RemoteRegistry->install($file, $self->_components_dir, repo => $repo, branch => $branch, commit => $commit, overwrite => $force, $self->_extension,
             components => [ keys %{ $self->{project}->components } ]);
     });
     return $self->_installed($done->{path}, commit => $done->{commit}, sha256 => $done->{sha256});
@@ -884,7 +888,7 @@ sub _ui_add ($self, $req) {
     my $name  = $body->trimmed('name');
     my $force = $body->flag('force');
     return _error('Component name is required', 400) unless length $name;
-    return $self->_installed(_attempt(sub { Lyn::Ui::UiKit->add($name, $self->_components_dir, overwrite => $force) }));
+    return $self->_installed(_attempt(sub { Lyn::Ui::UiKit->add($name, $self->_components_dir, overwrite => $force, $self->_extension) }));
 }
 
 sub _ui_install ($self, $req) {
@@ -894,20 +898,20 @@ sub _ui_install ($self, $req) {
     return _error('Paste a .lyn-ui.json bundle to install', 400) unless length $bundle;
     return $self->_installed(_attempt(sub {
         die "Paste the bundle's JSON text\n" unless $bundle =~ /\A\{/;
-        Lyn::Ui::UiKit->install($bundle, $self->_components_dir, overwrite => $force, components => [ keys %{ $self->{project}->components } ]);
+        Lyn::Ui::UiKit->install($bundle, $self->_components_dir, overwrite => $force, $self->_extension, components => [ keys %{ $self->{project}->components } ]);
     }));
 }
 
-# Packages a .lynp file the project has loaded (no other path); the bundle is returned, not written
+# Packages a source file the project has loaded (no other path); the bundle is returned, not written
 sub _ui_export ($self, $req) {
     my $body = Lyn::Dev::Body->of($req);
     my $file = $body->trimmed('file') =~ s{\A[/\\]+}{}r;
-    return _error('Valid project .lynp file is required', 400) if !length($file) || $file =~ /\.\./ || $file =~ /\0/;
+    return _error('Valid project .lynp or .lpl file is required', 400) if !length($file) || $file =~ /\.\./ || $file =~ /\0/;
     my %meta = map { my $v = $body->trimmed($_); length($v) ? ($_ => $v) : () } qw(name version author description);
     utf8::encode(my $bytes = $file);
     my $abs   = Cwd::realpath(File::Spec->catfile($self->{project}->config->root, $bytes)) // '';
     my %known = map { (Cwd::realpath($_) // $_) => 1 } keys %{ $self->{project}->files };
-    return _error('Only .lynp files of this project can be exported', 404) unless $known{$abs};
+    return _error('Only .lynp and .lpl files of this project can be exported', 404) unless $known{$abs};
     return _json({ ok => JSON::PP::true, bundle => _attempt(sub { Lyn::Ui::UiKit->export($abs, %meta, components => $self->{project}->components) }) });
 }
 

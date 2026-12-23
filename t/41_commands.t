@@ -57,7 +57,7 @@ sub save($x) { return $x; }
 sub Home() { my $n = state(1); return <h1 onClick={sub { $n = save(2); }}>ü {$n}</h1>; }
 LYNP
     spew("$dir/ui/api/a.lynp", "route('/api/a', methods => ['GET', 'POST']);\nsub a() { return 1; }\n");
-    ran(0, qr/\AOK: 2 \.lynp file\(s\)/, 'check', $dir);
+    ran(0, qr/\AOK: 2 source file\(s\)/, 'check', $dir);
     my ($json) = ran(0, qr/"ok"/, 'check', $dir, '--json');
     is(JSON::PP->new->decode($json)->{files}, 2, 'JSON');
     ran(0, qr/"ok"/, 'check', '--format', 'json', $dir);

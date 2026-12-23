@@ -6,9 +6,10 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 
 use File::Find;
+use Lyn::SourceFile;
 use File::Spec;
 use File::Path qw(make_path remove_tree);
-use File::Basename qw(dirname basename);
+use File::Basename qw(dirname);
 use Digest::SHA qw(sha1_hex);
 use POSIX ();
 use Time::HiRes ();
@@ -31,6 +32,7 @@ use Lyn::Runtime::RawHtml;
 our $ACTIVE_PROJECT;
 our %BOOTSTRAPPED_FILES;
 our $PKG_SEQ = 0;
+my $SOURCES = join '|', map { quotemeta ".$_" } Lyn::SourceFile->extensions;
 
 my %HMR_SKIP_DIRS  = map { $_ => 1 } qw(.git node_modules vendor .lyn-cache blib local);
 my $HMR_MAX_FILES  = 5000;
@@ -224,7 +226,7 @@ sub hmr_fingerprint ($self) {
     my $root = $cfg->root;
 
     my (%seen_code, @code_paths);
-    _scan_dir_files($_, qr/\.(?:lynp|pm|pl)\z/i, \%seen_code, \@code_paths) for $cfg->source_dirs;
+    _scan_dir_files($_, qr/(?:\.(?i:pm|pl)|$SOURCES)\z/, \%seen_code, \@code_paths) for $cfg->source_dirs;
     _scan_dir_files(File::Spec->catdir($root, $_), qr/\.(?:pm|pl)\z/i, \%seen_code, \@code_paths) for qw(app lib);
 
     for my $single (
@@ -301,7 +303,7 @@ sub _discover_files ($self) {
     return [] unless @dirs;
     my %paths;
     find(sub {
-        return unless -f $_ && /\.lynp\z/;
+        return unless -f $_ && Lyn::SourceFile->is($_);
         $paths{ File::Spec->canonpath($File::Find::name) } = 1;
     }, @dirs);
     return [ sort keys %paths ];
@@ -557,7 +559,7 @@ sub _build_file_routes ($self, $paths) {
     for my $path (@$paths) {
         my $rel = File::Spec->abs2rel($path, $pages_dir);
         next if $rel =~ /\A\.\./;
-        my $base = basename($path, '.lynp');
+        my $base = Lyn::SourceFile->name($path);
 
         my $compiled = $self->{files}{$path}{compiled};
         my $comps = $compiled->{components};
@@ -592,9 +594,8 @@ sub _build_file_routes ($self, $paths) {
 
 # The URL of a file under `ui/pages/`, from its path there (`index.lynp` -> `/`, `users/[id].lynp` -> `/users/:id`)
 sub _page_url ($rel) {
-    my $url = '/' . $rel;
+    my $url = '/' . Lyn::SourceFile->without_extension($rel);
     $url =~ s{\\}{/}g;
-    $url =~ s/\.lynp\z//;
     $url =~ s{/index\z}{};
     $url = '/' unless length($url);
     $url =~ s{\[\.\.\.([A-Za-z_]\w*)\]}{*$1}g;
@@ -615,7 +616,7 @@ sub _check_component_guards ($self, $files) {
         $last{ $_->{name} } = $path for @$comps;
         $routed{$path}{ $_->{name} } = 1 for grep { defined $_->{route} } @$comps;
         $routed{$path}{ $comps->[-1]{name} } = 1
-            if @$comps && defined($pages_dir) && index(File::Spec->canonpath($path), "$pages_dir/") == 0 && (!$routed{$path} || basename($path) eq 'layout.lynp');
+            if @$comps && defined($pages_dir) && index(File::Spec->canonpath($path), "$pages_dir/") == 0 && (!$routed{$path} || Lyn::SourceFile->name($path) eq 'layout');
     }
     for my $path (sort keys %$files) {
         for my $comp (@{ $files->{$path}{components} // [] }) {
@@ -633,8 +634,33 @@ sub _check_component_guards ($self, $files) {
                 if ref($comp->{admin}) eq 'HASH' && defined $comp->{admin}{ability};
         }
     }
+    $self->_check_same_addresses($files);
     $self->_check_extern_calls($files);
     return 1;
+}
+
+# Two layouts of a folder, two "not found" pages and two page files of one address (about.lynp and about.lpl, or
+# about.lynp and about/index.lynp): one of them would never show. A compile error that names both.
+sub _check_same_addresses ($self, $files) {
+    my $pages_dir = $self->_pages_dir // return;
+    my %seen;
+    for my $path (sort keys %$files) {
+        my $rel = File::Spec->abs2rel($path, $pages_dir);
+        next if $rel =~ /\A\.\./ || !@{ $files->{$path}{components} // [] };
+        my $name = Lyn::SourceFile->name($path);
+        my $what;
+        if    ($name eq 'layout')    { $what = 'the layout of ' . (dirname($rel) eq '.' ? 'the pages folder' : dirname($rel)) }
+        elsif ($name eq 'not_found') { $what = 'the page for addresses that lead nowhere' }
+        elsif (!grep { defined $_->{route} } @{ $files->{$path}{components} }) { $what = 'the page at ' . _page_url($rel) }
+        else                         { next }
+        # (users/[id].lynp and users/[name].lynp have the same addresses)
+        my $key = $what =~ s/:\w+/:/gr =~ s/\*\w+/*/gr;
+        if (my $first = $seen{$key}) {
+            die Lyn::CompileError->new("$first is $what already: keep one of the two files", file => $path, line => 1, col => 1);
+        }
+        $seen{$key} = $path;
+    }
+    return;
 }
 
 # Components and server functions are known by their name in the whole app: of two with one name, the one of the file
@@ -696,15 +722,14 @@ sub _layouts_for_file ($self, $file, $files = $self->{files}) {
     my $dir = File::Spec->canonpath(dirname($file));
     my @layouts;
 
-    # Walk from pages_dir down to file's dir collecting any layout.lynp
+    # Walk from pages_dir down to file's dir collecting any layout file
     my $rel = File::Spec->abs2rel($dir, $pages_dir);
     my @segs = ($rel eq '.' || $rel =~ /\A\.\./) ? () : File::Spec->splitdir($rel);
 
     my $cur = $pages_dir;
     for my $step ('', @segs) {
         $cur = length($step) ? File::Spec->catdir($cur, $step) : $pages_dir;
-        my $lf = File::Spec->canonpath(File::Spec->catfile($cur, 'layout.lynp'));
-        if (exists $files->{$lf}) {
+        for my $lf (grep { exists $files->{$_} } map { File::Spec->canonpath(File::Spec->catfile($cur, "layout.$_")) } Lyn::SourceFile->extensions) {
             my $comps = $files->{$lf}{compiled}{components};
             push @layouts, $comps->[-1]{name} if @$comps;
         }
@@ -914,7 +939,7 @@ HTML
 sub write_cache ($self) {
     my $dir = $self->{config}->cache_dir;
     make_path($dir);
-    my $count = 0;
+    my ($count, %kept) = (0);
     for my $path (sort keys %{ $self->{files} }) {
         my $c = $self->{files}{$path}{compiled};
         my $out_pm = File::Spec->catfile($dir, "$c->{package}.pm");
@@ -923,6 +948,12 @@ sub write_cache ($self) {
         print $fh $c->{perl_code};
         close $fh;
         $count++;
+        $kept{$out_pm} = 1;
+    }
+    # (what the last run wrote for a file that is gone, renamed or changed since)
+    opendir my $dh, $dir or return $count;
+    for my $old (map { File::Spec->catfile($dir, $_) } grep { /\ALyn_Compiled_M_[0-9]+_[0-9a-f]+\.pm\z/ } readdir $dh) {
+        unlink $old unless $kept{$old};
     }
     return $count;
 }

@@ -10,6 +10,7 @@ use File::Spec;
 use JSON::PP ();
 use Scalar::Util qw(blessed);
 use Lyn::Env;
+use Lyn::SourceFile;
 
 # lyn.json's keys are the same in every Lyn port (docs/project-structure.md). Each has what reads it: the reader gives
 # the value to use, or dies with what the value must be. A key with a wrong value is named once, and its default (or
@@ -19,6 +20,7 @@ my %KEYS = (
     sources    => [ \&_sources ],
     pages      => [ \&_pages ],
     components => [ \&_path ],
+    extension  => [ \&_extension ],
     public     => [ \&_path ],
     cache      => [ \&_path ],
     navigation => [ \&_navigation ],
@@ -83,6 +85,7 @@ sub new ($class, %opts) {
         migrations_dir => $at->($opts{migrations_dir} // $opts{migrations} // File::Spec->catdir('database', 'migrations')),
         database   => defined($opts{database}) && length($opts{database}) ? $at->($opts{database}) : undef,
         bootstrap  => undef,
+        extension  => $opts{extension}  // Lyn::SourceFile->default_extension,
         navigation => $opts{navigation} // 'spa',
         dev        => $dev,
         # Studio exposes app internals: on by default only in dev, and only to loopback clients unless studio_remote
@@ -276,6 +279,11 @@ sub _navigation ($v) {
     die "\"spa\" or \"mpa\"\n";
 }
 
+sub _extension ($v) {
+    die join(' or ', map { "\"$_\"" } Lyn::SourceFile->extensions) . "\n" unless _is_text($v) && Lyn::SourceFile->is_extension($v);
+    return $v;
+}
+
 sub _is_bool ($v) { return blessed($v) && $v->isa('JSON::PP::Boolean') }
 
 sub _flag ($v) {
@@ -322,7 +330,7 @@ sub notices ($self)  { $self->{notices} }
 
 sub root ($self)       { $self->{root} }
 sub name ($self)       { $self->{name} }
-# The folders whose .lynp files are the app's: "sources", and the pages and components folders wherever they are
+# The folders whose source files (Lyn::SourceFile) are the app's: "sources", and the pages and components folders wherever they are
 sub source_dirs ($self) {
     my @dirs;
     for my $dir (@{ $self->{sources} }, grep { defined } @$self{qw(pages_dir components_dir)}) {
@@ -333,6 +341,8 @@ sub source_dirs ($self) {
 sub ui_dir ($self)     { $self->{ui_dir} }
 sub pages_dir ($self)  { $self->{pages_dir} }
 sub components_dir ($self) { $self->{components_dir} }
+# What the generators call a new source file (without the dot)
+sub extension ($self)  { $self->{extension} }
 sub migrations_dir ($self) { $self->{migrations_dir} }
 sub database ($self)   { $self->{database} }
 sub public_dir ($self) { $self->{public_dir} }

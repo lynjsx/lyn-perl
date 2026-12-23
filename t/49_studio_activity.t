@@ -345,9 +345,17 @@ subtest 'every message Studio shows is without passwords' => sub {
         '("u:S3cr/et@1@h")' => qq{("$MASK\@h")}, "tcp://h\@" => "tcp://$MASK\@", 'plain' => 'plain', '' => '', 'has hunter-22 in it' => "has $MASK in it", 'Žlu' => 'Žlu',
     );
     is($M->message($_), $is{$_}, "[$_]") for sort keys %is;
+    {
+        package T::Traced;
+        use Carp ();
+        sub connect { Carp::confess("No answer") }
+    }
+    my $trace = eval { T::Traced->connect('u', 'swordfish-1', "a\nb) called at x"); 1 } ? '' : $@;
+    like($trace, qr/swordfish-1/, "(Carp's trace has every argument)");
+    like($M->error($trace), qr/\ANo answer at [^\n]+\n\tT::Traced::connect\(\.\.\.\) called at [^\n]+49_studio_activity\.t line [0-9]+\n\teval \{\.\.\.\} called at /, 'what is shown of it has the calls alone');
     is(length $M->message('x' x 5000), 1001, 'at most 1,000 characters');
     my $began = Time::HiRes::time();
-    $M->message($_ x 1_000_000) for 'a@', 'a:b@', '://', 'password=', ' at x line 1', "\xff";
+    $M->message($_ x 1_000_000) for 'a@', 'a:b@', '://', 'password=', ' at x line 1', "\xff", "\ta(", ' called at ', "\ta(x) called at \n";
     cmp_ok(Time::HiRes::time() - $began, '<', 3, 'a message made to be slow is not');
     is($M->error("x at /a/b.pl line 3.\n"), 'x', 'no place in the code');
     is($M->error("x at noon\n"), 'x at noon', 'but what only looks like one stays');

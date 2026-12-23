@@ -44,9 +44,10 @@ sub _without_place ($text) {
 }
 
 # The message without the user and password of an address (also one that can't be parsed, or without a scheme), the values
-# of password= and the like, and the values of secret settings
+# of password= and the like, the values of secret settings, and the arguments of the calls in a trace (Carp's confess)
 sub secrets ($class, $message, $settings = $class->settings) {
     my $text = Lyn::Text->chars($message) // '';
+    $text =~ s/^(\t[\w:]++\()[^\n]+(\) called at )/$1...$2/gm if index($text, ' called at ') >= 0;
     $text =~ s/$settings/TEXT/ge if $settings;
     $text =~ s/(\S++)/_address($1)/ge if index($text, '@') >= 0;
     $text =~ s/\b(password|passwd|pwd)(\s*=\s*)(?:"[^"]*+"?|'[^']*+'?|[^\s;,&)]++)/$1 . $2 . TEXT/gie;

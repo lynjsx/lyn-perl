@@ -48,6 +48,7 @@ sub app (%files) {
 sub right ($app, $action, $body = undef) {
     my ($status, $data, $res) = studio($app, $action, $body);
     is($status, 200, "$action answers") or diag $res->{body};
+    delete $_->{fromFile} for @{ $data->{env} // [] };    # (Lyn Perl's own)
     is_deeply(LynTest::Shapes->problems($action =~ s/\?.*//r, $data), [], 'with the names and types of the contract');
     return $data;
 }
@@ -202,6 +203,40 @@ subtest 'tables of several schemas' => sub {
     is_deeply([ map { "$_->{name} $_->{pk}" } @{ right($app, 'db/tables')->{tables}[0]{columns} } ], ['id 1'], 'the primary key for a user who may only read');
     refused($app, 'db/rows?table=two', undef, 404, qr/Unknown table/);
     $db->{native}->do($_) for 'RESET ROLE', "DROP OWNED BY $reader", "DROP ROLE $reader";
+};
+
+# Every action that only reads, with a database that has nothing and with one that can't be read
+subtest 'an empty database, and one that fails' => sub {
+    my @reads = qw(overview routes graph services middlewares impersonation db/connections db/tables migrations queue cache profiler ui/catalog diagnostics live schedules mail);
+    for my $kind ('empty', 'broken', 'refused') {
+        my ($app, $dir) = app();
+        spew("$dir/a.sqlite", 'this is no database ' x 100) if $kind eq 'broken';
+        $kind eq 'refused' ? Lyn::Db->register('default', sub { die "connect to pg://me:S3cr/et\@1\@db.example failed\n" }) : Lyn::Db->connect("$dir/a.sqlite");
+        for my $action (@reads) {
+            if ($kind ne 'empty' && $action =~ /\A(?:db\/tables|migrations)\z/) {
+                refused($app, $action, undef, 500, $kind eq 'broken' ? qr/not a database/ : qr/connect to pg:\/\/$MASK\@db\.example failed/);
+                next;
+            }
+            right($app, $action);
+        }
+        my $o = right($app, 'overview');
+        is_deeply([ @$o{qw(dbConnected dbDriver tablesCount)} ], $kind eq 'empty' ? [ $T, 'sqlite', 0 ] : [ $F, $kind eq 'broken' ? 'sqlite' : undef, 0 ], "$kind: what the overview says of it");
+        refused($app, 'db/rows?table=notes', undef, $kind eq 'empty' ? (404, qr/Unknown table/) : (500, qr/not a database|connect to/));
+        for my $action (qw(rbac docs)) {
+            my ($status, $data, $res) = LynTest::App::admin($app, $action);
+            is($status, $kind eq 'empty' || $action eq 'docs' ? 200 : 500, "$kind: the Admin Console's $action");
+            unlike($res->{body}, qr/S3cr/, 'without a password');
+        }
+        is((studio($app, 'migrations/run', {}))[0], 500, "$kind: nothing is migrated") if $kind ne 'empty';
+    }
+    # What failed once is tried again
+    my ($app, $dir) = app();
+    my $up = 0;
+    Lyn::Db->register('default', sub { die "down\n" unless $up; return Lyn::Db->connect("$dir/b.sqlite") });
+    is(right($app, 'overview')->{dbConnected}, $F, 'a database that is down');
+    $up = 1;
+    is(right($app, 'overview')->{dbConnected}, $T, 'and up again');
+    Lyn::Db->reset;
 };
 
 done_testing;

@@ -272,8 +272,10 @@ sub _overview ($self, $req) {
     my @comps       = values %{ $proj->components };
     my $interactive = grep { $_->{meta}{interactive} } @comps;
     my $entries     = $self->{profiler}->entries;
-    # (a database that can't be opened or read doesn't hide the rest: its own tab says why)
-    my $db = eval { Lyn::Dev::Database->open };
+    # A database that can't be opened or read isn't connected and doesn't hide the rest: its own tab says why
+    my $db     = eval { Lyn::Dev::Database->open };
+    my $tables = $db && eval { $db->tables };
+    my ($name) = @{ Lyn::Dev::Database->connections };
     return _json({
         root                       => _chars($proj->config->root),
         navigation                 => $proj->config->navigation,
@@ -284,9 +286,9 @@ sub _overview ($self, $req) {
         pagesCount                 => scalar @{ $proj->page_routes },
         endpointsCount             => scalar @{ $proj->endpoints },
         serverFunctionsCount       => scalar @{ $proj->server_registry->callable },
-        dbConnected                => _bool(defined Lyn::Dev::Database->connection_name),
-        dbDriver                   => $db ? $db->driver : undef,
-        tablesCount                => $db ? scalar @{ (eval { $db->tables }) // [] } : 0,
+        dbConnected                => _bool($tables),
+        dbDriver                   => $db ? $db->driver : defined Lyn::Dev::Database->connection_name ? $name->{driver} : undef,
+        tablesCount                => scalar @{ $tables || [] },
         recentRequests             => scalar @$entries,
         recentErrors               => scalar(grep { ($_->{status} // 0) >= 500 || defined $_->{error} } @$entries),
         lastCompile                => $proj->last_compile,

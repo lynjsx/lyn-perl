@@ -50,7 +50,7 @@ sub list ($class, $store) {
     my $runs  = $store->runs;
     return [ map {
         my $task    = $tasks->[$_];
-        my $problem = Lyn::Schedule->problem($task->{expression});
+        my $problem = Lyn::Schedule->problem_of($task);
         my $run     = $runs->{ $keys->[$_] };
         +{
             id          => $class->id($_, $task),
@@ -138,12 +138,13 @@ sub _reap ($class) {
     return;
 }
 
-# The files of servers that ended before their tasks did
+# The files of servers that ended before their tasks did: nobody reads them any more. A server waits half a minute, and a
+# process reads its request before it starts the app.
 sub _clean ($dir) {
     opendir(my $dh, $dir) or return;
     for my $name (grep { /\A[0-9a-f]{24}\.json\z/ } readdir $dh) {
         my @st = stat("$dir/$name") or next;    # (somebody else may clean up too)
-        unlink "$dir/$name" if $st[9] < time() - 86_400;
+        unlink "$dir/$name" if $st[9] < time() - 3600;
     }
     return;
 }

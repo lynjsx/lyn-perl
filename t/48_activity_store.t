@@ -392,7 +392,7 @@ subtest 'the scheduler goes on' => sub {
     my (undef, undef, $said) = quietly(sub { Lyn::Schedule->cron('odd', '61 * * * *', $note->('odd')) });
     like($said, qr/\Aschedule: odd will not run: Invalid cron expression "61 \* \* \* \*": "61" isn't/, 'an expression that means nothing is reported when it is registered');
     my ($ran, undef, $err) = quietly(sub { my $names = Lyn::Schedule->run_due(time(), failed => \my @failed); return [ $names, \@failed ] });
-    is_deeply($ran, [ [ 'one', 'Žlu' ], ['breaks'] ], 'after one that fails the others run');
+    is_deeply($ran, [ [ 'one', 'Žlu' ], [ 'odd', 'breaks' ] ], 'after one that fails the others run, and one that never can counts as failed');
     is_deeply(\@ran, [ 'one', 'three' ], 'each once');
     like($err, qr/^schedule: breaks failed: redis/m, 'and the failure is reported');
 

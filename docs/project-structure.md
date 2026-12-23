@@ -175,7 +175,9 @@ Some rules of the development tools became stricter in the version that brought 
   console's tab is opened.
 - **The scheduler.** A task that dies no longer ends the run: the others of that minute run, and `lynp schedule:run`
   ends with `1`. Weekday `7` is Sunday (it never matched). An expression that can't be read (`MON`, `61 * * * *`, `5/15`)
-  is reported when it is registered.
+  is reported when it is registered, and `lynp schedule:run` ends with `1`. So is a time that is none: `daily_at('x', 'noon', ...)`
+  ran at midnight and `weekly(..., day => 'monday')` on Sundays. With both a day of the month and a weekday, a task runs on
+  the days that fit either, as in cron (`0 0 1 * 1`: the 1st and every Monday); before, only on days that fit both.
 - **Queued mail.** Attachments arrive as they are; before, bytes beyond ASCII in `content` were changed on the way through a
   queue in files. A file given by `path` keeps its name and is read when `deliver` is called. Mails queued by the old version
   are still sent.

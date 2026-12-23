@@ -230,9 +230,10 @@ sub _cmd_schedule_list ($class, @argv) {
     my $tasks = Lyn::Schedule->tasks;
     print "Scheduled tasks (" . scalar(@$tasks) . "):\n";
     for my $t (@$tasks) {
-        my $next = Lyn::Schedule->next_run($t->{expression});
-        printf "  %-14s %-24s next %s%s\n", $t->{expression}, $t->{name},
-            defined($next) ? POSIX::strftime('%Y-%m-%d %H:%M', localtime($next)) : '-',
+        my $why  = Lyn::Schedule->problem_of($t);
+        my $next = defined($why) ? undef : Lyn::Schedule->next_run($t->{expression});
+        printf "  %-14s %-24s %s%s\n", $t->{expression}, $t->{name},
+            defined($why) ? "never runs: $why" : 'next ' . (defined($next) ? POSIX::strftime('%Y-%m-%d %H:%M', localtime($next)) : '-'),
             $t->{without_overlapping} ? '  (without overlapping)' : '';
     }
     return 0;

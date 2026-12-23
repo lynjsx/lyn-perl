@@ -14,36 +14,49 @@ sub tasks ($class) { \@TASKS }
 
 # %opts: without_overlapping => 1 (or the seconds the lock lasts, 24 hours by default): a run that starts while the
 # last one goes on, in any process sharing Lyn::Cache's store, is skipped
+#
+# An expression or a time that can't be read doesn't stop the app, which registers its tasks when it starts: that task
+# never runs, and says why in `lynp schedule:list`, `lynp schedule:run`, the log and Lyn Studio. The others run.
 sub cron ($class, $name, $expr, $cb, %opts) {
-    my $why = $class->problem($expr);
+    my $task = { name => "$name", expression => $expr // '', code => $cb, without_overlapping => $opts{without_overlapping}, problem => $opts{problem} };
+    my $why  = $class->problem_of($task);
     _say("$name will not run: $why") if defined $why;
-    push @TASKS, { name => "$name", expression => "$expr", code => $cb,
-        without_overlapping => $opts{without_overlapping} };
+    push @TASKS, $task;
     return 1;
 }
+
+# Why it can't be told when a task runs, or undef
+sub problem_of ($class, $task) { return $task->{problem} // $class->problem($task->{expression}) }
 
 sub every_minute ($class, $name, $cb, %o)       { $class->cron($name, '* * * * *', $cb, %o) }
 sub every_five_minutes ($class, $name, $cb, %o) { $class->cron($name, '*/5 * * * *', $cb, %o) }
 sub hourly ($class, $name, $cb, %opts) {
     my $min = delete($opts{minute}) // 0;
-    return $class->cron($name, int($min) . ' * * * *', $cb, %opts);
+    return $class->cron($name, "$min * * * *", $cb, %opts);
 }
 
-sub daily_at ($class, $name, $hhmm, $cb, %opts) {
-    my ($h, $m) = split /:/, ($hhmm // '00:00'), 2;
-    return $class->cron($name, int($m // 0) . ' ' . int($h // 0) . ' * * *', $cb, %opts);
-}
+sub daily_at ($class, $name, $hhmm, $cb, %opts) { return $class->_at($name, $hhmm, '* * *', $cb, %opts) }
 
 sub weekly ($class, $name, $cb, %opts) {
-    my ($h, $m) = split /:/, (delete($opts{hhmm}) // '00:00'), 2;
-    my $day = int(delete($opts{day}) // 0);
-    return $class->cron($name, int($m // 0) . ' ' . int($h // 0) . " * * $day", $cb, %opts);
+    my ($hhmm, $day) = (delete $opts{hhmm}, delete($opts{day}) // 0);
+    return $class->_at($name, $hhmm, "* * $day", $cb, %opts);
+}
+
+# (a time is 9:30, 09:30 or 9)
+sub _at ($class, $name, $hhmm, $days, $cb, %opts) {
+    $hhmm //= '00:00';
+    my ($h, $m) = $hhmm =~ /\A\s*([0-9]{1,2})(?::([0-9]{1,2}))?\s*\z/;
+    return $class->cron($name, ($m // 0) + 0 . ' ' . ($h + 0) . " $days", $cb, %opts) if defined $h && $h < 24 && ($m // 0) < 60;
+    return $class->cron($name, "$hhmm $days", $cb, %opts, problem => "\"$hhmm\" isn't a time of the day (00:00 to 23:59)");
 }
 
 # True if the entry should run in the minute containing `$epoch`, read as wall-clock time in the local zone
 # (the TZ environment variable; call POSIX::tzset() after changing it at run time).
 #
-# Daylight saving follows Vixie cron, and only affects fixed-time entries (minute and hour both not starting
+# As in Vixie cron, a day matches with either of the two day fields when both are restricted (neither starts with `*`):
+# `0 0 1 * 1` runs on the 1st and on every Monday.
+#
+# Daylight saving follows it too, and only affects fixed-time entries (minute and hour both not starting
 # with `*`): when the clocks go back, the repeated hour doesn't run them a second time; when they go forward,
 # entries whose time fell in the skipped hour run in the first minute after the change. Entries whose minute or
 # hour starts with `*` (every few minutes, hourly) follow the real clock, so they run in both copies of a
@@ -62,10 +75,14 @@ sub matches ($class, $expr, $epoch = time()) {
 }
 
 sub _wall_matches ($fields, @vals) {
-    for my $i (0 .. 4) {
-        return 0 unless _field_matches($fields->[$i], $vals[$i], $i);
-    }
-    return 1;
+    return 0 if grep { !_field_matches($fields->[$_], $vals[$_], $_) } 0, 1, 3;
+    return _day_matches($fields, @vals[ 2, 4 ]);
+}
+
+sub _day_matches ($fields, $mday, $wday) {
+    my @match = (_field_matches($fields->[2], $mday, 2), _field_matches($fields->[4], $wday, 4));
+    my $star  = grep { /\A\*/ } @$fields[ 2, 4 ];
+    return ($star ? $match[0] && $match[1] : $match[0] || $match[1]) ? 1 : 0;
 }
 
 # The local zone's UTC offset at an instant, in seconds. Computed from localtime() itself, so it is right for
@@ -114,13 +131,14 @@ sub _matches_skipped_time ($fields, $ts) {
 }
 
 sub due_tasks ($class, $epoch = time()) {
-    return [ grep { $class->matches($_->{expression}, $epoch) } @TASKS ];
+    return [ grep { !defined $_->{problem} && $class->matches($_->{expression}, $epoch) } @TASKS ];
 }
 
 # Runs every due task and returns the names of those that ran. One that fails is reported on STDERR, and the others still
-# run (`failed => \my @names` gets the names of those).
+# run (`failed => \my @names` gets the names of those, and of the tasks whose time can't be read: cron() said why).
 sub run_due ($class, $epoch = time(), %opts) {
     my @ran;
+    push @{ $opts{failed} }, map { $_->{name} } grep { defined $class->problem_of($_) } @TASKS if $opts{failed};
     for my $task (@{ $class->due_tasks($epoch) }) {
         my $status = $class->run_now($task, $epoch)->{status};
         push @ran, $task->{name} if $status eq 'ran';
@@ -156,8 +174,9 @@ sub run_now ($class, $task, $epoch = time()) {
         $err = 'The task failed' unless ref($err) || $err =~ /\S/;
         _say("$task->{name} failed: $err");
     }
-    $store->run_ended($run, $ran ? 'ran' : 'failed', $ms, $ran ? undef : $err, $keys) if $store;
+    # (the lock first: who sees that it ended may start it again)
     $class->give_back_lock($task, $$);
+    $store->run_ended($run, $ran ? 'ran' : 'failed', $ms, $ran ? undef : $err, $keys) if $store;
     return $result->($ran ? 'ran' : 'failed', $ms, $ran ? undef : $err);
 }
 
@@ -206,24 +225,28 @@ sub _roll_back (%before) {
 }
 
 # The next minute (after `$from`) in which an entry runs, or undef within four years (29 February). It asks matches(),
-# minute by minute, so it is what the scheduler does; a day that can't match is skipped whole.
+# so it is what the scheduler does. What can't match is skipped by the day or the hour, counted in instants and never
+# past a change of the clocks: the hours and days after one begin at other instants.
 sub next_run ($class, $expr, $from = time()) {
     return undef if defined $class->problem($expr);
     my @fields = split ' ', $expr;
     my $t   = (int($from / 60) + 1) * 60;
     my $end = $t + 4 * 366 * 86_400;
     while ($t <= $end) {
+        return $t if $class->matches($expr, $t);
         my (undef, $min, $hour, $mday, $mon, undef, $wday) = localtime($t);
-        if (_field_matches($fields[2], $mday, 2) && _field_matches($fields[3], $mon + 1, 3) && _field_matches($fields[4], $wday, 4)) {
-            return $t if $class->matches($expr, $t);
-            $t += 60;
-            next;
+        my $minutes = !_field_matches($fields[3], $mon + 1, 3) || !_day_matches(\@fields, $mday, $wday) ? 1440 - 60 * $hour - $min
+            : !_field_matches($fields[1], $hour, 1) ? 60 - $min
+            :                                         1;
+        my ($next, $offset) = ($t + 60 * $minutes, _offset_at($t));
+        if (_offset_at($next) != $offset) {
+            my $lo = $t;
+            while ($next - $lo > 1) {
+                my $mid = int(($lo + $next) / 2);
+                if (_offset_at($mid) == $offset) { $lo = $mid } else { $next = $mid }
+            }
         }
-        # The first minute of the next day (that day may have had 23 or 25 hours)
-        my $ahead = $t + 86_400 - $hour * 3600 - $min * 60;
-        my (undef, $late_min, $late_hour, $late_mday) = localtime($ahead);
-        $ahead -= $late_hour * 3600 + $late_min * 60 if $late_mday != $mday && $late_hour < 12;
-        $t = $ahead > $t ? $ahead : $t + 60;
+        $t = $next;
     }
     return undef;
 }

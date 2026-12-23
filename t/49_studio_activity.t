@@ -165,6 +165,7 @@ Lyn::Schedule->daily_at('files', '02:30', sub { note('files', join ',', grep { -
 Lyn::Schedule->daily_at('stays', '02:30', sub { my $pid = fork; if (!$pid) { sleep 30; POSIX::_exit(0) } note('child', $pid) });
 Lyn::Schedule->daily_at('crashes', '02:30', sub { note('crashes', 1); system('sleep 20 >/dev/null 2>&1 & echo $! >> ' . "$root/programs"); exit 4 }, without_overlapping => 1);
 Lyn::Schedule->daily_at('splits', '02:30', sub { note('splits', 1); my $pid = fork; if (!$pid) { sleep 20; POSIX::_exit(0) } note('programs', $pid); exit 4 }, without_overlapping => 1);
+Lyn::Schedule->daily_at('clears', '02:30', sub { require File::Path; File::Path::remove_tree("$ENV{TMPDIR}/lyn-perl-$>"); die "no luck\n" if -e "$root/unlucky" });
 Lyn::Schedule->cron('never', 'every day', sub { note('never', 1) });
 PERLX
 
@@ -183,7 +184,7 @@ subtest 'the list of tasks' => sub {
     my ($app, $dir) = scheduled();
     my $all = right($app, 'schedules');
     is($all->{scope}, 'shared', 'runs of every process');
-    is_deeply([ map { $_->{name} } @{ $all->{tasks} } ], [ 'fine', 'Žlu "x" $(y) 🐎', qw(fails exits leaves killed long locked mails files stays crashes splits never) ], 'in the order they were registered');
+    is_deeply([ map { $_->{name} } @{ $all->{tasks} } ], [ 'fine', 'Žlu "x" $(y) 🐎', qw(fails exits leaves killed long locked mails files stays crashes splits clears never) ], 'in the order they were registered');
     my $fine = $all->{tasks}[0];
     cmp_ok($fine->{nextRun}, '>', time(), 'when it runs next');
     is_deeply([ @$fine{qw(expression problem running lastRun description)} ], [ '30 2 * * *', undef, $F, undef, undef ], 'not run yet');
@@ -232,6 +233,10 @@ subtest 'Run now' => sub {
         local $ENV{T_LATE} = 1;    # (its process takes a while to end, though the task is done)
         is_deeply([ map { run_task($app, 'locked')->{status} } 1, 2 ], [ 'ran', 'ran' ], 'and again as soon as it is answered');
     }
+
+    is_deeply([ @{ run_task($app, 'clears') }{qw(status error)} ], [ 'ran', undef ], 'one that clears the folder for temporary files, with its answer');
+    spew("$dir/unlucky", '');
+    is_deeply([ @{ run_task($app, 'clears') }{qw(status error)} ], [ 'failed', 'no luck' ], 'or fails after that');
 
     run_task($app, 'mails');
     is(right($app, 'mail')->{messages}[0]{subject}, 'From a task', 'a mail that a task sends is in Sent Mail');

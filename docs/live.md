@@ -42,6 +42,8 @@ Lyn::Runtime::LiveHub->global->use_directory('storage/live');
 
 Events go to `storage/live/events.log` (numbered under a lock, mode 0600), and every process's `/_lyn/live` reads the ones it hasn't seen. Without it, a page only gets the events of the process that serves it; one host only (no Redis or Mercure transport yet).
 
+An event's id is the time in milliseconds, or one more than the last id if that is higher. So ids keep growing when the server restarts, and an open page hears the next event.
+
 ## Seeing the Events
 
 [Lyn Studio](studio-lsp-testing.md#activity) → **Activity → Live Hub** lists the channels and the last 50 events, and sends one to try a page. With `use_directory` it shows those of every process.

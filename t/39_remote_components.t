@@ -27,6 +27,8 @@ use Lyn::Ui::RemoteDemo;
 use Lyn::Ui::RemoteRegistry;
 use Lyn::Ui::UiKit;
 
+$ENV{TMPDIR} = tempdir(CLEANUP => 1);    # (the locks of demos are kept there)
+
 is($Lyn::Ui::RemoteDemo::SECONDS, 10, 'how long a demo may take');
 # (Devel::Cover writes all it has measured before each exec, which takes some seconds on a slow computer)
 $Lyn::Ui::RemoteDemo::SECONDS = 120 if ($ENV{HARNESS_PERL_SWITCHES} // '') =~ /Devel::Cover/;

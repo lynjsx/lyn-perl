@@ -148,7 +148,13 @@ sub dispatch ($self, $name, $payload = {}, %opts) {
     };
     $self->{jobs}{$id} = $rec;
     push @{ $self->{order} }, $id;
-    $self->_persist($rec);
+    if (!eval { $self->_persist($rec); 1 }) {
+        # (the caller hears that it wasn't dispatched: then it isn't here either)
+        my $err = $@;
+        delete $self->{jobs}{$id};
+        @{ $self->{order} } = grep { $_ ne $id } @{ $self->{order} };
+        die $err;
+    }
     $self->_publish($rec);
     return $id;
 }
@@ -450,7 +456,10 @@ sub _persist ($self, $rec) {
 }
 
 sub _load_persisted ($self) {
-    opendir my $dh, $self->{storage_dir} or return;
+    opendir my $dh, $self->{storage_dir} or do {
+        return if $!{ENOENT};    # (nothing was dispatched yet)
+        die "Can't read the queue's folder $self->{storage_dir}: $!\n";
+    };
     my @new = map { $self->_read_job($_) // () } grep { /\Ajob_[A-Za-z0-9]+\.json\z/ && !exists $self->{jobs}{ substr($_, 0, -5) } } readdir($dh);
     closedir $dh;
     # (in the order they were dispatched: their ids are random)

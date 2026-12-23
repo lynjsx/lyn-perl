@@ -61,8 +61,9 @@ sub smoke ($data, $dom = undef) {
     return ($? >> 8, $said =~ /^([0-9]+) views, nothing wrong$/m ? $1 : 0, $said);
 }
 
-# What the pages can show and Lyn Perl has no way to say: a channel's {id}, an event's name, a task's description and time
-# zone, a mail's copies. The cases look for them, so they are put in, as the API's document describes them.
+# What the pages can show and Lyn Perl has no way to say (a channel's {id}, an event's name, a task's description and time
+# zone) or this app doesn't do (a mail with copies). The cases look for them, so they are put in, as the API's document
+# describes them.
 sub complete ($all) {
     my $studio = copy($all)->{studio};
     $_->{name} = 'orders:{id}' for grep { $_->{name} eq 'orders:*' } @{ $studio->{live}{channels} };

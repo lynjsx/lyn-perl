@@ -78,6 +78,7 @@ sub run ($class, $root, $id, $alone) {
     $class->_reap;
     # The id goes in a file and the result comes back in it: a name can have characters that a command line can't
     my ($file, $said);
+    my $began   = int time;
     my $started = eval {
         my $dir = Lyn::Dev::PrivateDir->temp('task-runs');
         _clean($dir);
@@ -98,7 +99,8 @@ sub run ($class, $root, $id, $alone) {
         $said = _read($file) // {};
         last if defined $said->{status};
         if ($ended) {
-            $said = _failed($said->{error} // 'The task ended its process');
+            # (a task may clear the folder for temporary files, and its answer with it: then what is kept of the run counts)
+            $said = (-e $file ? undef : $class->_kept($id, $began)) // _failed($said->{error} // 'The task ended its process');
             last;
         }
         undef $said;
@@ -114,6 +116,15 @@ sub run ($class, $root, $id, $alone) {
     $class->_reap;
     unlink $file;
     return _answer($said);
+}
+
+# The task's last run as Lyn::Dev::ActivityStore has it, when it began at $since or later
+sub _kept ($class, $id, $since) {
+    my $store = Lyn::Dev::ActivityStore->keeping // return undef;
+    my $tasks = Lyn::Schedule->tasks;
+    my ($at)  = grep { $class->id($_, $tasks->[$_]) eq $id } 0 .. $#$tasks;
+    my $last  = defined($at) ? ($store->runs->{ $store->task_keys($tasks)->[$at] } // {})->{last} : undef;
+    return $last && $last->{startedAt} >= $since ? $last : undef;
 }
 
 sub _failed ($error) { return { status => 'failed', durationMs => undef, error => $error } }

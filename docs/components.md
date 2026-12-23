@@ -213,7 +213,7 @@ keeps its elements, and an input that has the focus keeps it, with its caret, wh
 
 What a visitor typed or chose in an `<input>` or `<textarea>` before the page's JavaScript ran stays when it starts; the
 next time the browser renders that markup again it shows the state, so give the field a handler that stores what it
-holds. A `<select>` shows the state from the start.
+holds. A `<select value={$x}>` shows the state from the start: the server marks the matching `<option>`.
 
 Supported Perl-in-browser helpers (tree-shaken via `runtime/dist/perl.json`): `uc`, `lc`, `ucfirst`, `lcfirst`, `trim`, `chomp`, `length`, `substr`, `index`, `rindex`, `join`, `split`, `sprintf`, `int`, `abs`, `scalar`, `keys`, `values`, `exists`, `defined`, `ref`, `map`, `grep`, `reverse`, `sort`, `min`, `max`, `sum`, `z_index`, `z_index_next`, `z_index_release`, and regexes, loops and the statements in [Perl Functions in the Browser](browser-stdlib.md). Anything else is a compile error.
 
@@ -245,7 +245,7 @@ component whose code fails is reported (`navigating`, `hot reload`) and the isla
 
 ## HTML5 Drag-and-Drop (Zero JavaScript)
 
-Every DOM event handler receives `$e` (even inside dynamically rendered `map`/`grep` blocks) and can mutate `dataTransfer` directly:
+A handler is a `sub { ... }`, or a variable that holds one; anything else, such as `onclick={save()}`, is a compile error. Every DOM event handler receives `$e` (even inside dynamically rendered `map`/`grep` blocks) and can mutate `dataTransfer` directly:
 
 ```perl
 <div class="col"

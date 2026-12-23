@@ -416,8 +416,9 @@ sub pipeline ($self, @commands) {
         Proto    => 'tcp',
         Timeout  => $self->{timeout},
     );
-    # (with a Timeout, macOS gives a socket for a refused connection too)
-    die "Redis connect failed ($self->{host}:$self->{port}): " . ($! || 'no answer') . "\n" unless $sock && $sock->connected;
+    require Lyn::Errors;
+    my $why = Lyn::Errors::connect_problem($sock);
+    die "Redis connect failed ($self->{host}:$self->{port}): $why\n" if defined $why;
     local $SIG{PIPE} = 'IGNORE';    # (a server that goes away is an error here, not the end of the app)
     binmode($sock, ':raw');
     # Connect timeout alone is not enough: a stalled server would block reads forever

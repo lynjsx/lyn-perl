@@ -27,18 +27,22 @@ sub use_driver ($class, $drv)   { $DRIVER = $drv; return $drv; }
 sub default_from ($class, $v = undef) { $DEFAULT_FROM = $v if defined $v; $DEFAULT_FROM }
 sub reset ($class)              { $DRIVER = Lyn::Mail::ArrayDriver->new; $DEFAULT_FROM = 'noreply@localhost'; return 1; }
 
-# %opts: to, from, subject, html and/or text (both: multipart/alternative), headers (Reply-To, List-Unsubscribe...; Cc
-# and Bcc get it too, and only Bcc isn't in the mail), attachments ([ { filename => 'a.pdf', content => $bytes | path => $file,
+# %opts: to, cc, bcc, from, subject, html and/or text (both: multipart/alternative), headers (Reply-To, List-Unsubscribe...; who is
+# in Cc and Bcc here gets it too, and only Bcc isn't in the mail), attachments ([ { filename => 'a.pdf', content => $bytes | path => $file,
 # type => 'application/pdf' } ]), and queue => 1 to send it from a `lynp queue:work` worker (the `lyn.mail` job) instead
 # of now
 sub deliver ($class, %opts) {
+    my $headers = $opts{headers} // {};
+    for my $name (grep { defined $opts{ lc $_ } } 'Cc', 'Bcc') {
+        $headers = { %$headers, $name => [ map { ref($_) eq 'ARRAY' ? @$_ : $_ // () } $headers->{$name}, $opts{ lc $name } ] };
+    }
     my $msg = {
         to      => $opts{to},
         from    => $opts{from}    // $DEFAULT_FROM,
         subject => $opts{subject} // '',
         html    => $opts{html},
         text    => $opts{text},
-        headers => $opts{headers} // {},
+        headers => $headers,
         (defined $opts{attachments} ? (attachments => $opts{attachments}) : ()),
     };
     if ($opts{queue}) {
@@ -159,12 +163,8 @@ sub deliver_component ($class, %opts) {
     my $proj = $opts{project}   // die('deliver_component requires project => $proj');
     my $comp = $opts{component} // die('deliver_component requires component => $name');
     my ($html) = $proj->render_component_fragment($comp, $opts{props} // {});
-    return $class->deliver(
-        to      => $opts{to},
-        from    => $opts{from},
-        subject => $opts{subject},
-        html    => $html,
-    );
+    delete @opts{qw(project component props)};
+    return $class->deliver(%opts, html => $html);
 }
 
 package Lyn::Mail::ArrayDriver;
@@ -390,7 +390,10 @@ sub deliver ($self, $m) {
     my %conn = (PeerHost => $self->{host}, PeerPort => $self->{port}, Proto => 'tcp', Timeout => 10);
     my $sock = $self->{encryption} eq 'tls'
         ? IO::Socket::SSL->new(%conn, $self->_ssl_opts) || die('SMTP TLS connect failed: ' . IO::Socket::SSL::errstr() . "\n")
-        : IO::Socket::INET->new(%conn) || die("SMTP connect failed: $!");
+        : IO::Socket::INET->new(%conn);
+    require Lyn::Errors;
+    my $why = Lyn::Errors::connect_problem($sock);
+    die "SMTP connect failed: $why\n" if defined $why;
     binmode($sock, ':raw');
     my $tv = pack('l!l!', int($self->{timeout}) || 30, 0);
     setsockopt($sock, Socket::SOL_SOCKET(), Socket::SO_RCVTIMEO(), $tv);

@@ -55,6 +55,8 @@ my $secret  = Lyn::Env->require_key('LYN_APP_SECRET');
 my $db_path = Lyn::Env->get('DB_PATH', 'database/app.sqlite');
 ```
 
+No `.env` is fine (a server may set the variables itself). One that can't be read stops the app.
+
 Example `.env`:
 
 ```dotenv

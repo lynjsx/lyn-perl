@@ -94,7 +94,7 @@ sub _tokens ($sql, $dialect) {
         }
         my $char = substr($sql, $at, 1);
         return 'it has a # comment; use -- instead' if $char eq '#' && $dialect eq 'mysql';
-        return 'it has a dollar-quoted string' if $dialect eq 'pg' && $sql =~ /\G\$(?:[A-Za-z_\x80-\xff][\w\x80-\xff]*)?\$/a;
+        return 'it has a dollar-quoted string' if $dialect eq 'pg' && $char eq '$' && $sql =~ /\G\$(?:[A-Za-z_\x80-\xff][\w\x80-\xff]*)?\$/a;
         if ($char eq "'" || $char eq '"' || ($char eq '`' && $dialect ne 'pg') || ($char eq '[' && $dialect !~ /\A(?:pg|mysql)\z/)) {
             my $close = $char eq '[' ? ']' : $char;
             my $end = $at;

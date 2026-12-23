@@ -51,7 +51,7 @@ Lyn::Mail->deliver(
 );
 ```
 
-- **Who gets it** is in `to` (one address or a list), and in the headers `Cc` and `Bcc` (one address, a list, or a text with
+- **Who gets it** is in `to` (one address or a list), and in `cc` and `bcc`, or the headers `Cc` and `Bcc` (one address, a list, or a text with
   commas; `"B, C" <b@example.com>` works there). The SMTP driver sends the mail to all of them; who is in `Bcc` isn't named in it.
 - **Attachments** are sent byte for byte. A `path` is read when you call `deliver`, also with `queue => 1`: the worker may run
   elsewhere, and later. The content of a queued one is kept in the job (base64) until it is sent.

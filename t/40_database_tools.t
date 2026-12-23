@@ -50,6 +50,11 @@ subtest 'reading, or not' => sub {
         other  => [ 'SELECT [a]]b] FROM t' ],
     );
     for my $dialect (sort keys %fine) { is(Lyn::Dev::SqlGuard->problem($_, $dialect), undef, "$dialect, a read: $_") for @{ $fine{$dialect} } }
+    # A long query with many texts: each is read once (a look through the rest at each one took two minutes for this query)
+    my $long = 'SELECT ' . join(', ', ("'a'") x 1_000_000);
+    my $from = time;
+    is(Lyn::Dev::SqlGuard->problem($long, 'pg'), undef, 'pg, a read: many texts');
+    cmp_ok(time - $from, '<', 40, 'in a time that grows with the length only');
 };
 
 my @SETUP = (

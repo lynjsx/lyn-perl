@@ -55,6 +55,21 @@ for my $case (
     [ 'SELECT * FROM t WHERE token || a = ? AND n = ?',                    's-' ],
     [ 'SELECT * FROM t WHERE token = ?2 AND n = ?1',                       '-s' ],
     [ 'SELECT * FROM a JOIN b ON b.token = ? AND b.id = a.id WHERE n = ?', 's-' ],
+    # Under another name
+    [ 'SELECT token AS k, COUNT(*) FROM t GROUP BY token HAVING k = ? AND n = ?', 's-' ],
+    [ 'SELECT token k FROM t HAVING k = ?',                                's' ],
+    [ 'SELECT LOWER(token) k, id FROM t HAVING K = ? AND id = ?',          's-' ],
+    [ 'SELECT id AS k, token FROM t HAVING k = ?',                         '-' ],
+    [ 'WITH x AS (SELECT token AS k, id AS i FROM t) SELECT * FROM x WHERE k = ? AND i = ?', 's-' ],
+    [ 'SELECT * FROM t WHERE k = ? AND EXISTS (SELECT token AS k FROM u)', 's', 'also before it gets the name' ],
+    [ 'SELECT c AS d FROM (SELECT b AS c FROM (SELECT token AS b FROM t) x) y WHERE d = ? AND n = ?', 's-', 'and by several steps' ],
+    [ 'SELECT CAST(token AS TEXT) FROM t WHERE CAST(id AS TEXT) = ?',      '-', 'a type is no name' ],
+    [ 'SELECT h AS i, g AS h, f AS g, e AS f, d AS e, c AS d, b AS c, a AS b, token AS a FROM t WHERE n = ?', 'u', 'too many steps to be sure' ],
+    # Given to a function
+    [ 'SELECT set_password(?), other(?)',                                  's-' ],
+    [ 'SELECT set_password(id, ?, lower(?)) FROM t WHERE n = ?',           'ss-' ],
+    [ 'SELECT * FROM find_by_token(?) WHERE n = ?',                        's-' ],
+    [ 'WITH tokens (n) AS (SELECT ?) SELECT * FROM tokens WHERE n = ?',    'u-', 'the name of a query is no function' ],
     # Stored
     [ 'UPDATE t SET token = ?, n = ? WHERE id = ?',                        's--' ],
     [ 'UPDATE t SET (n, token) = (?, ?) WHERE id = ?',                     'ss-' ],

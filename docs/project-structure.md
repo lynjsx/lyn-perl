@@ -189,11 +189,38 @@ Some rules of the development tools became stricter in the version that brought 
 - **What a visitor typed early stays.** Text typed or a box ticked in an `<input>` or `<textarea>` before the page's
   JavaScript ran is no longer put back, in markup that the browser renders again ([lists and forms](components.md)).
 - **`<textarea value={...}>`** is written with its value as text, so it shows without JavaScript as well.
-- **The Admin Console with a database that is down** answers `500` instead of opening without a login. (Whether there are
-  accounts to sign in with is a question to the database.)
+- **The Admin Console with a database that is down** lets nobody in: pages answer `403`, its API `503`, and the server's log
+  has the reason. (Whether there are accounts to sign in with is a question to the database.) Before, it could open
+  without a login. A `guard`, `authenticate` or `LYN_ADMIN_PASSWORD` doesn't need the accounts.
+- **Permissions with a database that is down.** `Lyn::Auth->allows`, `can` and the functions of `Lyn::Permissions` die when
+  the tables can't be read, so the request is an error; before, they answered as if there were no roles. Tables that
+  don't exist yet still mean "no roles".
+- **Sign-in attempts at the console** are limited to 20 in 5 minutes per account (30 in 15 minutes before).
 - **Another id column.** With `Lyn::Auth->configure(id_column => 'uid')`, a user whose `uid` is empty has no roles; before,
   a column `id` stood in for it.
 - **Studio's address for sending an event** is `POST /_lyn/studio/api/live/send` with `{"channel": "orders", "payload": "{\"id\": 1}"}`
   (the payload is JSON text). `api/live/notify` is gone.
 - **Kept while you develop.** With Studio on, the last 50 mails and each task's last run stay for a day in
   `.lyn-cache/studio`; in production nothing does ([what is kept](studio-lsp-testing.md#activity)).
+- **Details of errors stay on your computer.** In development too, the text of an unexpected error goes only to a
+  browser or program on the developer's own computer. Somebody who opens the development server from elsewhere (a phone,
+  a tunnel) gets `Something went wrong` or `Internal server error`. On your computer the page shows the code around the
+  line, JSON has `exception`, `file` and `line` beside `error`, and each such error is a line in the terminal as well.
+- **`.env` that can't be read** stops the app at start with `Could not read the env file ...`. It started without the
+  settings before. No `.env` at all is still fine.
+- **`Lyn::Cache->flush` with Redis** deletes the keys that start with the store's `prefix`. It did nothing before. A
+  store without a prefix can't be flushed: that dies, because it would empty the whole Redis database.
+- **Live events have larger ids.** An event's id starts from the clock (milliseconds), so a page that was open while the
+  server restarted hears the next event. Don't expect the first event to be number 1.
+- **Letters in headers.** `Location` goes out with characters outside ASCII percent-encoded (`/café` is `/caf%C3%A9`), other
+  headers as UTF-8.
+- **A handler must be a sub.** `onclick={save()}` or `onclick={42}` is a compile error now. It compiled before, and the
+  click did nothing, or ran the code. Write `onclick={sub { ... }}`, or a variable that holds a sub.
+- **`<select value={...}>`** marks the matching `<option>` as `selected` in the server's HTML, and no longer writes a `value`
+  attribute on the `<select>`, which browsers ignore.
+- **A job that couldn't be saved** isn't in the queue: `dispatch` dies, as before, and the job doesn't run later. A queue
+  folder that exists and can't be read is an error instead of an empty queue.
+- **Studio's API** has the fields of the pages all Lyn ports share. A script that reads it needs a look: `queue.completed`,
+  the `ok` of `api/diagnostics` and `GET api/ui` are gone.
+- **`lynp serve` listens on port 8080** unless `--port` or the key `port` says otherwise. It was 8083: put `"port": 8083` in
+  lyn.json to keep it.

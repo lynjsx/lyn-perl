@@ -286,7 +286,7 @@ When a `table` panel and an `import` panel share the same `group`, the table too
 
 ## 7. Built-in Login, Localhost Picker & Production Security
 
-`/_lyn/admin` includes a zero-dependency, Studio-styled login page (`/_lyn/admin/login`, `POST /_lyn/admin/api/login`, `POST /_lyn/admin/api/logout`) with brute-force rate limiting (`10` attempts / `60s` per address, `30` failed ones / `15` minutes per account), signed `HttpOnly` `SameSite=Lax` session cookies (`lyn_admin_session`), and a Sign Out button in the topbar.
+`/_lyn/admin` includes a zero-dependency, Studio-styled login page (`/_lyn/admin/login`, `POST /_lyn/admin/api/login`, `POST /_lyn/admin/api/logout`) with brute-force rate limiting (`10` attempts / `60s` per address, `20` / `5` minutes per account), signed `HttpOnly` `SameSite=Lax` session cookies (`lyn_admin_session`), and a Sign Out button in the topbar.
 
 Credentials are verified automatically in this priority order:
 1. **Custom verifier**: `$app->admin(authenticate => sub ($email, $password, $req) { ... })`
@@ -343,8 +343,9 @@ $app->admin(
 - With `ability`, whoever holds it. With `guard`, whoever it accepts. With `authenticate` and no `ability`, whoever it verifies.
 - With none of them, the `LYN_ADMIN_PASSWORD` account and **administrators** of the `users` table: accounts whose `role` is `admin`, `super`, `superadmin`, `super_admin` or `owner`, or that hold the `admin` ability. Other accounts get `403`, also with the right password.
 - A console session ends when its account is removed or its password changes (for the environment login: when `LYN_ADMIN_*` changes), and roles are read again on every request. Accounts from `authenticate` are yours to end, with `Lyn::Auth->revoke_user_sessions($id)`.
+- While the database can't be reached, Lyn can't tell who may come in, so nobody does: pages answer `403`, the API `503`, and the reason is in the server's log. A `guard`, `authenticate` or `LYN_ADMIN_PASSWORD` works without it.
 - Signing in to the console isn't signing in to your app, and the other way round. An item of the console runs with the console's user as `$req->user` and `Lyn::Auth->user`; a request outside the console doesn't. With `include_all => 1`, functions and endpoints that say nothing of the console themselves (no `admin(...)`, and not by name or path) keep the app's own user: one with `auth()` answers 401 there unless you are signed in to the app too.
-- Sign-in attempts are limited to 10 a minute per client address (an IPv6 /64 counts as one) and 30 per 15 minutes per account, across processes when they share a `Lyn::Cache` store.
+- Sign-in attempts are limited to 10 a minute per client address (an IPv6 /64 counts as one) and 20 in 5 minutes per account (not counted at an address where that account signed in before), across processes when they share a `Lyn::Cache` store.
 
 Security guarantees enforced on every request:
 - Every `/_lyn/admin/api/*` call requires `X-Lyn-Admin: 1`, same-origin `Origin`/`Host`, and non-`cross-site` `Sec-Fetch-Site`.

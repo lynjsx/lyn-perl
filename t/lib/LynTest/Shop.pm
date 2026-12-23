@@ -50,7 +50,7 @@ sub Index() {
 LYNP
     'ui/components/Card.lynp' => <<'LYNP',
 sub Card($title, $count = 0, $children = '') {
-    my $locale = Lyn::Context->get('locale');
+    my $locale = context('locale');
     return <div permission="cards.view"><h2>{$title}</h2>{$children}</div>;
 }
 

@@ -14,6 +14,7 @@ no warnings 'experimental::signatures';
 use constant {
     LONGEST => 200_000,    # characters; what comes later isn't read: a request must not wait for its profile
     DEEPEST => 500,        # brackets in one another
+    ROUNDS  => 6,
 };
 
 # Words that begin another expression. In brackets that hold no query only AND and OR do: EXTRACT(YEAR FROM token)
@@ -28,11 +29,19 @@ my %BEFORE_TABLE = map { $_ => 1 } qw(OR REPLACE IGNORE ROLLBACK ABORT FAIL LOW_
 sub of ($class, $sql, $count, $is_secret) {
     return [] if $count < 1;
     my %asked;
-    my $secret = sub ($name) { return $asked{$name} //= $is_secret->($name) ? 1 : 0 };
     my $cut = length($sql) > LONGEST;
     for my $backslash (0, 1) {    # (MySQL reads 'it\'s' as one text, the others don't)
         my $tokens = _tokens($cut ? substr($sql, 0, LONGEST) : $sql, $backslash);
-        my ($found, $all) = _read($tokens, $secret);
+        # (token AS k: k = ? is a comparison with token. The name may be used before it is given, so it is read again
+        # with the names found; after some rounds nothing is sure)
+        my (%renamed, $found, $all);
+        my $secret = sub ($name) { return $renamed{ uc $name } || ($asked{$name} //= $is_secret->($name) ? 1 : 0) };
+        for my $round (1 .. ROUNDS) {
+            my $names = keys %renamed;
+            ($found, $all) = _read([ map { [@$_] } @$tokens ], $secret, \%renamed);
+            last if keys %renamed == $names;
+            $found = [ ('unknown') x @$found ] if $round == ROUNDS;
+        }
         next if !$cut && $all && @$found != $count;
         return [ map { $_ < @$found ? $found->[$_] : 'unknown' } 0 .. $count - 1 ];
     }
@@ -100,8 +109,11 @@ sub _end_of_quoted ($sql, $quote, $at, $backslash) {
 #   logic    it has an AND or OR, so what is in it is no part of the expression around it
 #   list     a SELECT's list is read now; `rows`: the rows of VALUES; `tables`: what comes after FROM and the like
 #   into     the columns an INSERT names for its rows, or 'unknown'; `item`: which of them comes now
+#   with     what comes after WITH is read: names of queries, not of functions
 #   fresh    whether brackets here hold the query an INSERT takes its rows from
-sub _read ($tokens, $secret) {
+#
+# The names that a SELECT's list gives to secret columns are added to %$renamed.
+sub _read ($tokens, $secret, $renamed) {
     my (@known, @roots, %number);
     my $end = sub ($bracket) {
         my $now   = $bracket->{now};
@@ -127,6 +139,7 @@ sub _read ($tokens, $secret) {
     $begin->($top);
     my $depth = 0;
     my $all   = 1;
+    my $of_function = 0;
     my $open  = sub (%bracket) {
         $top = { %bracket, outer => $top, item => 0 };
         $begin->($top);
@@ -166,8 +179,8 @@ sub _read ($tokens, $secret) {
                     $end->($top);
                 } else {
                     $end->($top);
-                    @$top{qw(list rows tables item fresh)}
-                        = ($word eq 'SELECT', $word eq 'VALUES', $TABLES{$word}, 0, $word =~ /\A(?:UNION|INTERSECT|EXCEPT|MINUS|INSERT|REPLACE)\z/);
+                    @$top{qw(list rows tables with item fresh)}
+                        = ($word eq 'SELECT', $word eq 'VALUES', $TABLES{$word}, $word eq 'WITH', 0, $word =~ /\A(?:UNION|INTERSECT|EXCEPT|MINUS|INSERT|REPLACE)\z/);
                     if ($word eq 'INSERT' || $word eq 'REPLACE') {
                         ($i, $top->{into}) = _insert($tokens, $i);
                         $tokens->[ $i + 1 ][1] = 'VALUES' if ($tokens->[ $i + 1 ] // [ '', '' ])->[0] eq 'w' && uc $tokens->[ $i + 1 ][1] eq 'VALUE';    # (MySQL's)
@@ -175,14 +188,23 @@ sub _read ($tokens, $secret) {
                 }
                 $begin->($top);
             } elsif (!($next_kind eq 's' && $next eq '.') && !$calls) {    # (not the table of table.column)
+                # token AS k, and token k
+                my $renames = $top->{list} && $i && ($before eq 'AS' || $tokens->[ $i - 1 ][0] =~ /[wqt]/ && $before !~ /\A(?:SELECT|DISTINCT|ALL)\z/ || $before eq ')')
+                    && ($next_kind eq '' || $next eq ',' || $next eq ')' || uc $next eq 'FROM');
+                $renamed->{ uc $text } = 1 if $renames && $top->{now}{secret};
                 $top->{now}{secret} = 1 if $secret->($text);
+            } elsif ($calls && !$top->{with} && $secret->($text)) {
+                $of_function = 1;    # set_password(?)
             }
         } elsif ($text eq '*' && $top->{list} && !$top->{into} && ($next_kind eq '' || $next eq ',' || $next eq ')' || uc $next eq 'FROM')) {
             $top->{now}{star} = 1;    # (every column; `a * ?` goes on with a value)
         } elsif ($text eq '(' || $text eq '[') {
             # (brackets around the brackets of a query, as in INSERT INTO t (a) ((SELECT ?)))
             my $query = $top->{rows} || ($next_kind eq 'w' && $QUERY{ uc $next }) || ($calls && $top->{fresh});
+            my $said = $of_function;
             $open->(query => $query, row => $top->{rows}, fresh => $query && $top->{fresh}, into => $top->{rows} || ($query && $top->{fresh}) ? $top->{into} : undef);
+            $top->{now}{secret} = 1 if $said;
+            $of_function = 0;
         } elsif ($text eq ')' || $text eq ']') {
             $close->() while $top->{case};
             $close->() if $top->{outer};

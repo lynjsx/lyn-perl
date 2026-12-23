@@ -463,7 +463,14 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 
-my %ALLOWED_OPS = map { $_ => 1 } ('=', '!=', '<>', '<', '<=', '>', '>=', 'LIKE', 'IN');
+my @COMPARISONS = ('=', '!=', '<>', '<', '<=', '>', '>=');
+
+# The operator as SQL has it. One that isn't there is an error: read as "=", a delete would remove other rows than meant
+sub _op ($self, $op, @allowed) {
+    my $sql = uc(($op // '') =~ s/\A\s+|\s+\z//gr) =~ s/\s+/ /gr;
+    return $sql if grep { $sql eq $_ } @allowed;
+    die 'Lyn::Db: unknown operator "' . substr($op // '', 0, 20) . '", use one of: ' . CORE::join(' ', @allowed) . "\n";
+}
 
 sub new ($class, $conn, $table) {
     return bless {
@@ -505,7 +512,7 @@ sub where_not_null ($self, $col) { push @{ $self->{wheres} }, $self->_qi($col) .
 
 # CORE::join('users', 'notes.user_id', '=', 'users.id'), left_join(...): columns on both sides, never values
 sub join ($self, $table, $left, $op, $right, $type = 'INNER') {
-    $op = '=' unless $op =~ /\A(?:=|!=|<>|<|<=|>|>=)\z/;
+    $op = $self->_op($op, @COMPARISONS);
     push @{ $self->{joins} }, "$type JOIN " . $self->{conn}->quote_ident($table) . ' ON ' . $self->_qi($left) . " $op " . $self->_qi($right);
     return $self;
 }
@@ -515,8 +522,7 @@ sub group_by ($self, @cols) { push @{ $self->{groups} }, map { $self->_qi($_) } 
 
 # having('COUNT(*)', '>', 2), having('SUM(total)', '>=', 100), or having('alias', '>', 1)
 sub having ($self, $expr, $op, $val) {
-    $op = uc($op);
-    $op = '=' unless $ALLOWED_OPS{$op} && $op ne 'IN';
+    $op = $self->_op($op, @COMPARISONS, 'LIKE', 'NOT LIKE');
     my $lhs = $expr =~ /\A\s*(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[\w.]+)\s*\)\s*\z/i ? uc($1) . '(' . ($2 eq '*' ? '*' : $self->_qi($2)) . ')'
             : $self->_qi($expr);
     push @{ $self->{havings} }, "$lhs $op ?";
@@ -544,15 +550,15 @@ sub where ($self, $col, $op_or_val, @rest) {
         push @{ $self->{wheres} }, $self->_qi($col) . ' = ?';
         push @{ $self->{params} }, $op_or_val;
     } else {
-        my $op  = uc($op_or_val);
-        $op     = '=' unless $ALLOWED_OPS{$op};
+        my $op  = $self->_op($op_or_val, @COMPARISONS, 'LIKE', 'NOT LIKE', 'IN', 'NOT IN');
         my $val = $rest[0];
-        if ($op eq 'IN' && ref($val) eq 'ARRAY') {
+        if ($op =~ /IN\z/) {
+            $val = [$val] if ref($val) ne 'ARRAY';
             if (!@$val) {
-                push @{ $self->{wheres} }, '1 = 0';
+                push @{ $self->{wheres} }, $op eq 'IN' ? '1 = 0' : '1 = 1';
             } else {
                 my $qs = CORE::join(', ', map { '?' } @$val);
-                push @{ $self->{wheres} }, $self->_qi($col) . " IN ($qs)";
+                push @{ $self->{wheres} }, $self->_qi($col) . " $op ($qs)";
                 push @{ $self->{params} }, @$val;
             }
         } else {

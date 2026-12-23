@@ -76,6 +76,7 @@ sub settings ($class) {
     for my $pair ((map { [ $_, Lyn::Env->loaded($_) ] } @{ Lyn::Env->loaded_keys }), (map { [ $_, $ENV{$_} ] } keys %ENV)) {
         my ($name, $value) = @$pair;
         next unless defined($value) && length($value) >= 4 && $class->is_secret_name($name);
+        next if $value =~ m{\A/} && -d $value;    # (a folder's path isn't secret, and the app's own is in many messages)
         my $text = Lyn::Text->chars($value);
         my $sent = Lyn::Text->bytes($text) =~ s/([^A-Za-z0-9._~-])/sprintf '%%%02X', ord $1/ger;
         $seen{$_} = 1 for $text, $sent;

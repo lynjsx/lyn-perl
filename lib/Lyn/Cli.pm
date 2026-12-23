@@ -275,7 +275,7 @@ sub _cmd_schedule_run ($class, @argv) {
     # (Studio's Run now: one task, and where to write how it ended)
     if (defined $flags->{studio}) {
         require Lyn::Dev::TaskRuns;
-        return Lyn::Dev::TaskRuns->supervise($flags->{studio}, sub { _scheduled_project($dir) });
+        return Lyn::Dev::TaskRuns->supervise($dir, $flags->{studio}, sub { _scheduled_project($dir) });
     }
     _scheduled_project($dir);
     my $ran = Lyn::Schedule->run_due(time(), failed => \my @failed);

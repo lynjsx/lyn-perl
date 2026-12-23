@@ -42,6 +42,7 @@ use constant {
 our $KEEP_IN;    # the store of this process, once it keeps
 
 my $JSON = JSON::PP->new->utf8(1)->canonical(1)->allow_nonref(1);
+my $MARK = qr/\A([0-9]{16}-[0-9a-f]{8})-([0-9a-f]{40})\.run\z/;    # the file of a run that goes on: when it began, of which task
 
 # From now on this process keeps mails and runs in $cache_dir, as long as keeping() finds that it may
 sub keep_in ($class, $cache_dir) {
@@ -218,7 +219,7 @@ sub run_started ($self, $task) {
         my $file = "$self->{dir}/runs/$at-$task.run";
         sysopen(my $lock, $file, Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_EXCL(), 0600) or return undef;
         flock($lock, Fcntl::LOCK_EX());
-        syswrite($lock, '1');    # (empty: not locked yet)
+        syswrite($lock, $$);     # (empty: not locked yet)
         return { lock => $lock, file => $file, task => $task, at => $at };
     };
 }
@@ -238,6 +239,22 @@ sub run_ended ($self, $run, $status, $duration_ms, $error, $tasks) {
     unlink $run->{file};
     flock($run->{lock}, Fcntl::LOCK_UN());    # (a process that the task left running may have the file open too)
     close $run->{lock};
+    return;
+}
+
+# Notes how the run of the process $pid ended, for the one that waited for it and knows that it died: a process that the
+# task left behind may still hold the lock
+sub run_died ($self, $pid, $error, $tasks) {
+    eval {
+        local $SIG{__DIE__};
+        for my $name ($self->_names('runs', '.run')) {
+            my ($at, $task) = $name =~ $MARK or next;
+            open(my $file, '<', "$self->{dir}/runs/$name") or next;
+            next unless (<$file> // '') eq $pid;
+            $self->_delete("runs/$name");
+            $self->_remember({ $task => { at => $at, status => 'failed', durationMs => undef, error => ref($self)->reason($error) } }, $tasks);
+        }
+    };
     return;
 }
 
@@ -285,7 +302,7 @@ sub _last_runs ($self) {
 sub _marks ($self) {
     my (@going, %dead, @files);
     for my $name ($self->_names('runs', '.run')) {
-        my ($at, $task) = $name =~ /\A([0-9]{16}-[0-9a-f]{8})-([0-9a-f]{40})\.run\z/ or next;
+        my ($at, $task) = $name =~ $MARK or next;
         open(my $file, '<', "$self->{dir}/runs/$name") or next;
         if (!flock($file, Fcntl::LOCK_SH() | Fcntl::LOCK_NB())) {
             push @going, $task;

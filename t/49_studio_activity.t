@@ -143,6 +143,8 @@ Lyn::Schedule->daily_at('locked', '02:30', sub { note('locked', 1) }, without_ov
 Lyn::Schedule->daily_at('mails', '02:30', sub { Lyn::Mail->deliver(to => 'a@x.example', subject => 'From a task', text => 'Ž') });
 Lyn::Schedule->daily_at('files', '02:30', sub { note('files', join ',', grep { -S "/dev/fd/$_" } 3 .. 40) });
 Lyn::Schedule->daily_at('stays', '02:30', sub { my $pid = fork; if (!$pid) { sleep 30; POSIX::_exit(0) } note('child', $pid) });
+Lyn::Schedule->daily_at('crashes', '02:30', sub { note('crashes', 1); system('sleep 20 >/dev/null 2>&1 & echo $! >> ' . "$root/programs"); exit 4 }, without_overlapping => 1);
+Lyn::Schedule->daily_at('splits', '02:30', sub { note('splits', 1); my $pid = fork; if (!$pid) { sleep 20; POSIX::_exit(0) } note('programs', $pid); exit 4 }, without_overlapping => 1);
 Lyn::Schedule->cron('never', 'every day', sub { note('never', 1) });
 PERLX
 
@@ -161,7 +163,7 @@ subtest 'the list of tasks' => sub {
     my ($app, $dir) = scheduled();
     my $all = right($app, 'schedules');
     is($all->{scope}, 'shared', 'runs of every process');
-    is_deeply([ map { $_->{name} } @{ $all->{tasks} } ], [ 'fine', 'Žlu "x" $(y) 🐎', qw(fails exits leaves killed long locked mails files stays never) ], 'in the order they were registered');
+    is_deeply([ map { $_->{name} } @{ $all->{tasks} } ], [ 'fine', 'Žlu "x" $(y) 🐎', qw(fails exits leaves killed long locked mails files stays crashes splits never) ], 'in the order they were registered');
     my $fine = $all->{tasks}[0];
     cmp_ok($fine->{nextRun}, '>', time(), 'when it runs next');
     is_deeply([ @$fine{qw(expression problem running lastRun description)} ], [ '30 2 * * *', undef, $F, undef, undef ], 'not run yet');
@@ -220,6 +222,14 @@ subtest 'Run now' => sub {
     is(task($app, 'stays')->{running}, $F, 'has ended all the same');
     is(run_task($app, 'stays')->{status}, 'ran', 'and can run again');
     kill 'KILL', split ' ', slurp("$dir/child");
+    for my $name ('crashes', 'splits') {
+        $got = run_task($app, $name);
+        is($got->{error}, 'The task ended its process (exit code 4)', "one that $name, and leaves a process behind");
+        is(task($app, $name)->{running}, $F, 'has ended');
+        is(run_task($app, $name)->{status}, 'failed', 'and can run again');
+        is(slurp("$dir/$name"), "1\n1\n", 'which it did');
+    }
+    kill 'KILL', split ' ', slurp("$dir/programs");
 };
 
 subtest 'a task that takes longer than Studio waits' => sub {
@@ -354,6 +364,11 @@ subtest 'every message Studio shows is without passwords' => sub {
     like($trace, qr/swordfish-1/, "(Carp's trace has every argument)");
     like($M->error($trace), qr/\ANo answer at [^\n]+\n\tT::Traced::connect\(\.\.\.\) called at [^\n]+49_studio_activity\.t line [0-9]+\n\teval \{\.\.\.\} called at /, 'what is shown of it has the calls alone');
     is(length $M->message('x' x 5000), 1001, 'at most 1,000 characters');
+    {
+        local @ENV{qw(DEPLOY_KEY_DIR DEPLOY_KEY)} = ('/usr', 'abcd-1');
+        is($M->message('/usr/x abcd-1'), "/usr/x $MASK", 'the path of a folder is no secret, whatever its setting is called');
+    }
+    is($M->message('{"url":"app:s3cret@host"}'), qq({"url":"$MASK\@host"}), 'a user and a password in JSON');
     my $began = Time::HiRes::time();
     $M->message($_ x 1_000_000) for 'a@', 'a:b@', '://', 'password=', ' at x line 1', "\xff", "\ta(", ' called at ', "\ta(x) called at \n";
     cmp_ok(Time::HiRes::time() - $began, '<', 3, 'a message made to be slow is not');

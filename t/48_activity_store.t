@@ -159,6 +159,11 @@ subtest 'how much it keeps' => sub {
         ok(!$store->mails->[0]{cut}, 'exactly 256 KiB is whole');
 
         $store->clear_mails;
+        my $began = Time::HiRes::time();
+        Lyn::Mail->deliver(to => 'a@x.example', subject => "\xff" x 2000, text => "\xff" x 12_000_000, html => "\xc3" x 12_000_000);
+        cmp_ok(Time::HiRes::time() - $began, '<', 3, '24 MB that are no UTF-8 cost no more than what is kept');
+        is(length $store->mails->[0]{text}, 256 * 1024 / 2 + 1, 'the start of them') or diag length $store->mails->[0]{text};
+        $store->clear_mails;
         my $long = 'ж' x 1500;
         $store->add_mail(mail(subject => $long, to => [ map { "u$_\@x.example" } 1 .. 130 ], cc => ['c@x.example'], bcc => ['d@x.example'],
             headers => [ [ 'reply-to' => 'r@x.example' ], [ To => 'never' ], map { [ "X-$_" => $long ] } 1 .. 120 ],

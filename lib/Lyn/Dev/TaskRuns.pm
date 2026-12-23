@@ -177,38 +177,50 @@ sub _open_files () {
     return 3 .. 255;
 }
 
-# What the process of run() does. $project: a sub that loads the app, which registers its tasks
-sub supervise ($class, $file, $project) {
-    my $id  = (_read($file) // {})->{id} // '';
+# What the process of run() does. $root: the app's folder; $project: a sub that loads the app, which registers its tasks
+sub supervise ($class, $root, $file, $project) {
+    my $id = (_read($file) // {})->{id} // '';
+    # One Run now of a task at a time, also of a task that may overlap: a second click is a mistake. The lock is this
+    # process's, which can give it back when the task left a process behind that has its files open too.
+    my $name = Digest::SHA::sha1_hex(Lyn::Text->bytes($root) . "\n" . Lyn::Text->bytes($id));
+    my $path = Lyn::Dev::PrivateDir->temp('task-runs') . "/$name.lock";
+    sysopen(my $lock, $path, Fcntl::O_WRONLY() | Fcntl::O_CREAT(), 0600) or die "Can't write $path: $!\n";
+    if (!flock($lock, Fcntl::LOCK_EX() | Fcntl::LOCK_NB())) {
+        _write($file, _skipped());
+        return 0;
+    }
     my $pid = fork() // die "Can't start a process for the task: $!\n";
     if (!$pid) {
         my $loaded = eval { $project->() };
-        _write($file, $loaded ? $class->_run_here($id, $loaded) : _failed(q{The app didn't start: } . Lyn::Dev::Mask->error($@)));
+        _write($file, $loaded ? $class->_run_here($id) : _failed(q{The app didn't start: } . Lyn::Dev::Mask->error($@)));
         return 0;
     }
     waitpid($pid, 0);
     my ($signal, $code) = ($? & 127, $? >> 8);
+    flock($lock, Fcntl::LOCK_UN());
     return 0 if defined((_read($file) // {})->{status});
     # It ended before the task did
-    _write($file, _failed('The task ended its process (' . ($signal ? "signal $signal" : "exit code $code") . ')'));
+    my $why = 'The task ended its process (' . ($signal ? "signal $signal" : "exit code $code") . ')';
+    _write($file, _failed($why));
     # It may still have the task's lock against overlapping, and the scheduler would skip the task until that expires
-    eval { $project->(); my $task = $class->find($id); Lyn::Schedule->give_back_lock($task, $pid) if $task; 1 }
-        or warn 'schedule: ' . Lyn::Dev::Mask->error($@) . "\n";
+    eval {
+        $project->();
+        my $task  = $class->find($id);
+        my $store = Lyn::Dev::ActivityStore->keeping;
+        Lyn::Schedule->give_back_lock($task, $pid) if $task;
+        $store->run_died($pid, $why, $store->task_keys(Lyn::Schedule->tasks)) if $store;
+        1;
+    } or warn 'schedule: ' . Lyn::Dev::Mask->error($@) . "\n";
     return 1;
 }
 
-sub _run_here ($class, $id, $project) {
+sub _skipped () { return { status => 'skipped', durationMs => undef, error => STILL_RUNNING } }
+
+sub _run_here ($class, $id) {
     my $task = $class->find($id)
         // return _failed(q{`lynp schedule:run` doesn't know this task: register it in the file that "bootstrap" in lyn.json names});
-    # One Run now of a task at a time, also of a task that may overlap: a second click is a mistake
-    my $name = Digest::SHA::sha1_hex($project->config->root . "\n" . Lyn::Text->bytes($id));
-    my $path = Lyn::Dev::PrivateDir->temp('task-runs') . "/$name.lock";
-    sysopen(my $lock, $path, Fcntl::O_WRONLY() | Fcntl::O_CREAT(), 0600) or die "Can't write $path: $!\n";
-    my $skipped = { status => 'skipped', durationMs => undef, error => STILL_RUNNING };
-    return $skipped unless flock($lock, Fcntl::LOCK_EX() | Fcntl::LOCK_NB());
     my $result = Lyn::Schedule->run_now($task);
-    flock($lock, Fcntl::LOCK_UN());    # (a process that the task left running may have the file open too)
-    return $skipped if $result->{status} eq 'skipped';
+    return _skipped() if $result->{status} eq 'skipped';
     return { %$result, error => $result->{status} eq 'ran' ? undef : Lyn::Dev::ActivityStore->reason($result->{error}) };
 }
 

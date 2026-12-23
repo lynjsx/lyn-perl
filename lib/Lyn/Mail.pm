@@ -115,8 +115,8 @@ sub _kept ($msg, $drv, $sent, $err, $at) {
     my $own     = $TRANSPORTS{ ref $drv };
     my %headers = %{ ref($msg->{headers}) eq 'HASH' ? $msg->{headers} : {} };
     my @headers = map { [ $_, $headers{$_} ] } sort keys %headers;
+    my $copies = sub ($name) { return [ map { _addresses($_->[1]) } grep { lc($_->[0]) eq $name } @headers ] };
     # (a driver of the app's own gets every header, and may send copies; Lyn's don't)
-    my $copies = sub ($name) { return $own ? [] : [ map { _addresses($_->[1]) } grep { lc($_->[0]) eq $name } @headers ] };
     @headers = grep { $_->[0] =~ $OWN_HEADERS || $_->[0] !~ $HEADER_NAME ? 0 : 1 } @headers if $own;
     return {
         from        => $msg->{from},

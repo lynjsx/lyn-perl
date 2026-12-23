@@ -139,7 +139,11 @@ subtest 'how much it keeps' => sub {
         is_deeply([ map { $_->{subject} } @kept[ 0, 49 ] ], [ 'n53', 'n4' ], 'the newest, first');
         is(scalar(() = glob "$dir/mail/*"), 50, 'and no more files');
         $store->add_mail(mail(subject => 'old', at => $now - 86_500));
-        ok(!grep({ $_->{subject} eq 'old' } @{ $store->mails }), 'none older than a day');
+        ok(!grep({ $_->{subject} eq 'old' } @{ $store->mails }), 'an old one doesn\'t take the place of a new one');
+        $store->clear_mails;
+        $store->add_mail(mail(subject => 'old', at => $now - 86_500));
+        $store->add_mail(mail(subject => 'yesterday', at => $now - 86_000));
+        is_deeply([ map { $_->{subject} } @{ $store->mails } ], ['yesterday'], 'none older than a day');
         $store->clear_mails;
         is_deeply([ glob "$dir/mail/*" ], [], 'cleared');
 
@@ -487,6 +491,15 @@ subtest 'runs of tasks' => sub {
         is($store->runs->{ $keys->[1] }{last}{status}, 'failed', 'but it is still known');
         $store->run_ended($store->run_started($keys->[1]), 'ran', 1, undef, $keys);
         is_deeply([ @{ $store->runs->{ $keys->[1] }{last} }{qw(status error)} ], [ 'ran', undef ], 'until the task runs again');
+
+        # One that somebody waited for and that left a process behind, which still holds the lock
+        my ($mine, $other) = map { $store->run_started($keys->[$_]) } 3, 4;
+        my ($file) = map { $_->{file} } $other;
+        spew($file, '1');
+        $store->run_died($$, 'it broke', $keys);
+        is_deeply([ map { my $r = $store->runs->{ $keys->[$_] }; ($r->{running}, $r->{last} && $r->{last}{error}) } 3, 4 ], [ 0, 'it broke', 1, undef ], 'is over, and another process\'s run isn\'t');
+        $store->run_ended($other, 'ran', 1, undef, $keys);
+        close $mine->{lock};
 
         # Tasks that are gone are forgotten; two that end at once are both kept
         $store->run_ended($store->run_started($keys->[0]), 'ran', 1, undef, [ @$keys[ 0, 1 ] ]);

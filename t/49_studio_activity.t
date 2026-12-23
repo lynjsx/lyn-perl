@@ -63,6 +63,21 @@ sub wait_for ($check, $seconds = 60) {
     return 1;
 }
 
+subtest 'which processes keep mails and runs' => sub {
+    my $keeps = sub ($files, $env, %o) {
+        my ($app, $dir) = app(%$files);
+        $app = Lyn::Http::App->from_dir($dir, dev => $o{dev} // 1);
+        ask($app, 'GET', '/', env => $env);
+        return $Lyn::Dev::ActivityStore::KEEP_IN ? 1 : 0;
+    };
+    is($keeps->({}, \%SERVED), 1, 'a web server with Studio');
+    is($keeps->({}, {}), 0, 'not an app that a program asks by itself');
+    is($keeps->({ 'lyn.json' => '{"studio": false}' }, \%SERVED), 0, 'not without Studio');
+    is($keeps->({}, \%SERVED, dev => 0), 0, 'nor outside of development');
+    local $ENV{HARNESS_ACTIVE} = 1;
+    is($keeps->({}, \%SERVED), 0, 'nor in a test run');
+};
+
 subtest 'live events' => sub {
     my ($app) = app();
     my $live = right($app, 'live');

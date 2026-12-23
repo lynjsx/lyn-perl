@@ -369,6 +369,13 @@ __AUTH__sub __LIST_FN__($search = '', $sort_by = 'id', $sort_dir = 'desc', $page
         "SELECT $shown FROM $table$where ORDER BY " . $db->quote_ident($col) . " $dir LIMIT $per_page OFFSET $offset",
         \@params,
     );
+    # Whole numbers that JavaScript would round go to the browser as text, digit by digit
+    for my $row (@{$items}) {
+        for my $name (keys %{$row}) {
+            my $text = $row->{$name};
+            $row->{$name} = "$text" if defined($text) && $text =~ /\A-?\d{16,}\z/ && abs($text) > 9007199254740991;
+        }
+    }
     return { items => $items, total => $total, page => $current, last_page => $last_page };
 }
 
@@ -376,7 +383,7 @@ __AUTH__rate_limit(max => 60, per => 60);
 sub __SAVE_FN__($input = {}) {
     $input = {} unless ref($input) eq 'HASH';
     my %labels = (__LABELS__);
-    # Only the fields below are written: `id` and any other key in $input are ignored
+    # Only the fields below are written: any other key in $input is ignored
     my $clean = eval {
         validate($input, {
 __RULES__
@@ -395,20 +402,31 @@ __RULES__
     }
 __BOOL_LOOP__
 __OPTIONAL_LOOP__
-    my $id = ($input->{id} // '') =~ /\A\d+\z/ ? int($input->{id}) : 0;
-    if ($id > 0) {
-        Db->table('__TABLE__'__TABLE_CONN__)->where('id', $id)->update($clean);
+    # The id is a number or text, as __LIST_FN__() gave it; a new row has none
+    my $id = $input->{id};
+    die Lyn::RpcError->new('The id must be a number or text', 422) if ref($id);
+    if (defined($id) && length($id)) {
+        my $row = Db->table('__TABLE__'__TABLE_CONN__)->select(__COLS_Q__)->where('id', $id)->first;
+        die Lyn::RpcError->new("Not saved: there is no #$id any more", 409) unless $row;
+        # What nobody changed stays as it is in the table
+        my %changed = map { $_ => $clean->{$_} }
+            grep { defined($clean->{$_}) != defined($row->{$_}) || ($clean->{$_} // '') ne ($row->{$_} // '') } keys %{$clean};
+        if (%changed) {
+            my $rows = Db->table('__TABLE__'__TABLE_CONN__)->where('id', $id)->update_count(\%changed);
+            die Lyn::RpcError->new("Not saved: the database left #$id as it was", 409) if defined($rows) && $rows == 0;
+        }
         return { %{$clean}, id => $id };
     }
     my $new_id = Db->table('__TABLE__'__TABLE_CONN__)->insert($clean);
+    die Lyn::RpcError->new("Not saved: the database didn't take the new row", 409) unless defined $new_id;
     return { %{$clean}, id => $new_id };
 }
 
 __AUTH__rate_limit(max => 30, per => 60);
-sub __DELETE_FN__($id = 0) {
-    $id = ($id // '') =~ /\A\d+\z/ ? int($id) : 0;
-    return 0 if $id <= 0;
-    Db->table('__TABLE__'__TABLE_CONN__)->where('id', $id)->delete_rows;
+sub __DELETE_FN__($id = undef) {
+    die Lyn::RpcError->new('Not deleted: which row?', 422) if !defined($id) || ref($id);
+    my $rows = Db->table('__TABLE__'__TABLE_CONN__)->where('id', $id)->delete_count;
+    die Lyn::RpcError->new("Not deleted: there is no #$id any more, or the database keeps it", 409) if defined($rows) && $rows == 0;
     return 1;
 }
 
@@ -431,10 +449,10 @@ __COLUMNS__
     my $sort_by    = state('id');
     my $sort_dir   = state('desc');
     my $show_form  = state(0);
-    my $editing_id = state(0);
+    my $editing_id = state(undef);   # the row being changed, or undef for a new one
     my $draft      = state({});
     my $error      = state('');
-    my $confirm_id = state(0);   # the row whose Delete button asks "Really delete?"
+    my $confirm_id = state(undef);  # the row whose Delete button asks "Really delete?"
 __V_STATE__
     my $reload = sub ($to_page) {
         my $res = __LIST_FN__($search, $sort_by, $sort_dir, $to_page, $per_page);
@@ -455,18 +473,18 @@ __V_STATE__
                                placeholder="Search __NOUNS__..."
                                onInput={sub ($e) { $search = $e->target->value; $reload->(1); }}
                                style="padding:6px 10px;border:1px solid #cbd5e1;border-radius:6px;font:13px inherit;min-width:200px" />
-                        <button onClick={sub { $editing_id = 0; $draft = {}; $error = ''; $show_form = 1; }}
+                        <button onClick={sub { $editing_id = undef; $draft = {}; $error = ''; $show_form = 1; }}
                                 style="padding:7px 13px;border:none;border-radius:6px;background:#10b981;color:#fff;font-weight:600;cursor:pointer">+ New __NOUN__</button>
                     </div>
                 </div>
 
+                {length($error) ? <p style="color:#dc2626;margin:0;padding:10px 16px;font-size:13px">{$error}</p> : ''}
                 {$show_form ? (
                     <div style="padding:14px 16px;border-bottom:1px solid #e2e8f0;background:#f0fdf4">
                         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-                            <strong>{$editing_id > 0 ? 'Edit __NOUN__ #' . $editing_id : 'New __NOUN__'}</strong>
+                            <strong>{defined($editing_id) ? 'Edit __NOUN__ #' . $editing_id : 'New __NOUN__'}</strong>
                             <button onClick={sub { $show_form = 0; }} aria-label="Close" style="background:none;border:none;cursor:pointer;color:#64748b">✕</button>
                         </div>
-                        {length($error) ? <p style="color:#dc2626;margin:0 0 8px;font-size:13px">{$error}</p> : ''}
                         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-bottom:12px">
                             {map {
                                 my $col = $_;
@@ -499,7 +517,7 @@ __V_STATE__
                         <div style="display:flex;gap:8px">
                             <button onClick={sub {
                                         my $payload = { %{$draft} };
-                                        $payload->{id} = $editing_id if $editing_id > 0;
+                                        $payload->{id} = $editing_id if defined($editing_id);
                                         eval { __SAVE_FN__($payload); };
                                         if ($@) {
                                             $error = $@;
@@ -523,20 +541,21 @@ __BODY__
 LYNP
 
     my $actions = <<'JSX';
-<button onClick={sub { $editing_id = int($row->{id} // 0); $draft = { %{$row} }; $error = ''; $show_form = 1; }}
+<button onClick={sub { $editing_id = $row->{id}; $draft = { %{$row} }; $error = ''; $show_form = 1; }}
                                                 style="padding:4px 9px;border:1px solid #cbd5e1;border-radius:5px;background:#fff;cursor:pointer;margin-right:6px">Edit</button>
                                         <button onClick={sub {
-                                                    my $id = int($row->{id} // 0);
+                                                    my $id = $row->{id};
                                                     # First click asks, second click deletes
-                                                    if ($confirm_id != $id) {
+                                                    if (($confirm_id // '') ne $id) {
                                                         $confirm_id = $id;
                                                         return;
                                                     }
-                                                    $confirm_id = 0;
-                                                    __DELETE_FN__($id);
+                                                    $confirm_id = undef;
+                                                    eval { __DELETE_FN__($id); };
+                                                    $error = $@ ? $@ : '';
                                                     $reload->($page);
                                                 }}
-                                                style="padding:4px 9px;border:1px solid #fecdd3;border-radius:5px;background:#fff1f2;color:#be123c;cursor:pointer">{$confirm_id == int($row->{id} // 0) ? 'Really delete?' : 'Delete'}</button>
+                                                style="padding:4px 9px;border:1px solid #fecdd3;border-radius:5px;background:#fff1f2;color:#be123c;cursor:pointer">{($confirm_id // '') eq $row->{id} ? 'Really delete?' : 'Delete'}</button>
 JSX
 
     my $body;

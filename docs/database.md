@@ -87,6 +87,8 @@ Lyn::Db->table('users')->upsert([ { email => 'ada@x.io', name => 'Ada' } ], uniq
 # Update & Delete
 Lyn::Db->table('tasks')->where('id', $id)->update({ col => 'done' });
 Lyn::Db->table('tasks')->where('id', $id)->delete_rows;
+# ... and how many rows that changed
+my $n = Lyn::Db->table('tasks')->where('id', $id)->update_count({ col => 'done' });    # delete_count for a delete
 ```
 
 ## Lightweight Models with Automatic `live()` Sync

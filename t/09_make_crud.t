@@ -14,6 +14,7 @@ use Lyn::Ui::Scaffold;
 use Lyn::Runtime::Helpers ();
 use Lyn::Compiler::FileCompiler;
 use Lyn::Testing::AppTester;
+use JSON::PP ();
 
 # The sqlite3 CLI driver talks to a child process, so run lynp as one too (not with STDOUT tied to a string)
 sub run_cli (@args) {
@@ -189,6 +190,10 @@ SKIP: {
             'done BOOLEAN NOT NULL DEFAULT 0, notes TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);',
             (map { "INSERT INTO tasks (title, priority, done) VALUES ('Task $_', " . ($_ % 4) . ', ' . ($_ % 2) . ');' } 1 .. 23),
             'CREATE TABLE secrets (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);',
+            'CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT, password_hash TEXT NOT NULL, remember_token TEXT, otp_code TEXT,',
+            "role TEXT NOT NULL DEFAULT 'member', is_admin BOOLEAN NOT NULL DEFAULT 0, permissions TEXT);",
+            "INSERT INTO users VALUES (1, 'Ann', 'ann\@x.example', 'HASH-1', 'TOKEN-1', 'OTP-1', 'owner', 1, 'all.of.it');",
+            'CREATE TABLE vaults (id INTEGER PRIMARY KEY, secret TEXT, salt TEXT);',
         )) == 0 or die 'sqlite3 failed';
         spew("$dir/bootstrap.pl", "use Lyn::Db;\nLyn::Db->register(sub { Lyn::Db->connect('$db') });\n1;\n");
         spew("$dir/ui/pages/index.lynp", "sub Home() { return <h1>Home</h1>; }\n");
@@ -209,6 +214,18 @@ SKIP: {
         ($rc, $out, $err) = run_cli('make:crud', 'Secret', $dir, '--auth', '--virtual');
         is($rc, 0, 'make:crud Secret --auth --virtual') or diag $err;
         like($out, qr/signed-in users only/, 'access line');
+
+        ($rc, $out, $err) = run_cli('make:crud', 'User', $dir);
+        is($rc, 0, 'make:crud User') or diag $err;
+        like(slurp("$dir/ui/pages/users.lynp"), qr/# Left out, as they hold secrets or rights: password_hash \(can't be empty\), remember_token, otp_code, role, is_admin, permissions\.\n    # A new row needs .* save_user\(\)/, 'says what it leaves out');
+        unlike($out, qr/password_hash|role/, 'and takes none of them as a field');
+        ($rc, $out, $err) = run_cli('make:crud', 'Vault', $dir);
+        is($rc, 1, 'a table of nothing else is refused');
+        like($err, qr/hold secrets or rights by their names \(secret, salt\): name the ones/, 'with the way out');
+        ok(!-e "$dir/ui/pages/vaults.lynp", 'and no page');
+        ($rc, $out, $err) = run_cli('make:crud', 'Vault', $dir, '--fields=salt:string');
+        is($rc, 0, 'what --fields names is taken') or diag $err;
+        like(slurp("$dir/ui/pages/vaults.lynp"), qr/\@columns = \('id', 'salt'\);/, 'as named');
 
         ($rc, $out) = run_cli('check', $dir);
         is($rc, 0, 'lynp check passes on generated pages');
@@ -235,7 +252,7 @@ SKIP: {
         is($r->{total}, 0, 'search text is a bound parameter');
 
         $t->rpc('save_task', [ { priority => 'high' } ])->assert_status(422)->assert_see('Title is required. Priority must be an integer.');
-        my $new = $t->rpc('save_task', [ { title => 'Write docs', priority => 2, done => 'true', notes => '', id => 'x' } ])->assert_ok->json_body->{result};
+        my $new = $t->rpc('save_task', [ { title => 'Write docs', priority => 2, done => 'true', notes => '' } ])->assert_ok->json_body->{result};
         ok($new->{id} > 23, 'insert returns the new id');
         my $row = Lyn::Db->table('tasks')->where('id', $new->{id})->first;
         is($row->{done}, 1, 'checkbox "true" stored as 1');
@@ -248,7 +265,17 @@ SKIP: {
 
         $t->rpc('delete_task', [ $new->{id} ])->assert_ok->assert_json_path('result', 1);
         ok(!Lyn::Db->table('tasks')->where('id', $new->{id})->first, 'deleted');
-        $t->rpc('delete_task', [ 'abc' ])->assert_ok->assert_json_path('result', 0);
+        $t->rpc('delete_task', [ 'abc' ])->assert_status(409)->assert_see('Not deleted: there is no #abc any more');
+
+        # Secrets, and columns that decide who may do what, are neither shown nor sent nor written
+        my $hidden = qr/HASH-1|TOKEN-1|OTP-1|owner|all\.of\.it/;
+        unlike($t->get('/users')->assert_ok->assert_see('Ann')->body, $hidden, 'not in the page');
+        unlike($t->rpc('list_users', $_)->assert_ok->assert_see('Ann')->body, $hidden, 'nor in the answers') for [], [ '', 'password_hash', 'asc', 1, 500 ];
+        is($t->rpc('list_users', ['HASH'])->assert_ok->json_body->{result}{total}, 0, 'nor found by a search');
+        my $saved = $t->rpc('save_user', [ { id => 1, name => 'Ann B', role => 'admin', is_admin => 0, password_hash => 'mine', permissions => 'x' } ])->assert_ok;
+        unlike($saved->body, $hidden, 'nor given back');
+        $row = Lyn::Db->table('users')->where('id', 1)->first;
+        is_deeply([ @$row{qw(name role is_admin password_hash permissions)} ], [ 'Ann B', 'owner', 1, 'HASH-1', 'all.of.it' ], 'only the page\'s own columns are written');
 
         $t->get('/secrets')->assert_status(401);
         $t->rpc('list_secrets', [])->assert_status(401);
@@ -260,6 +287,119 @@ SKIP: {
         is(Lyn::Db->table('secrets')->count, 1, 'signed-in user can save');
         $t->rpc('whoami', [])->assert_ok->assert_json_path('result', 7);
         $t->get('/me')->assert_ok->assert_see('User 7');
+        Lyn::Db->reset;
+    };
+}
+
+# ---------------------------------------------------------------- ids that JavaScript has no number for
+# The page in the small DOM of t/js: Edit and Save, then Delete twice, on that row. Gives the calls it made.
+sub click_through ($dir, $page) {
+    my $json = JSON::PP->new->utf8(1);
+    spew("$dir/click.cjs", 'const IN = ' . $json->encode({ lib => File::Spec->rel2abs('t/js/fake-browser.cjs'), dist => File::Spec->rel2abs('runtime/dist'), page => "$dir/page.html" })
+        . ";\n" . <<'JS');
+const fs = require('fs');
+const { installBrowser, settle } = require(IN.lib);
+const errors = [];
+console.error = (...a) => errors.push(a.map(String).join(' '));
+(async () => {
+  const b = installBrowser({ '/': { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' }, body: fs.readFileSync(IN.page, 'utf8') } }, '/');
+  b.start(IN.dist);
+  await settle();
+  const calls = [];
+  const rows = [{ id: '9007199254740993', name: ' odd ', stamp: '9223372036854775807' }];
+  global.fetch = async (url, options) => {
+    const { fn, args } = JSON.parse(options.body);
+    if (!fn.startsWith('list_')) calls.push([fn, args]);
+    const answer = fn.startsWith('delete_') ? { ok: false, error: 'Not deleted: gone' } : { ok: true, result: { items: rows, total: 1, page: 1, last_page: 1 } };
+    return { ok: answer.ok, status: answer.ok ? 200 : 409, headers: { get: () => 'application/json' }, text: async () => JSON.stringify(answer), json: async () => answer };
+  };
+  const press = async (label) => {
+    const all = b.$$('button').filter((e) => e.textContent.trim() === label);
+    (all.find((e) => e.parentNode.parentNode.textContent.includes('9007199254740993')) || all[0]).click();
+    await settle(20);
+  };
+  await press('Edit');
+  const title = /Edit \w+ #9007199254740993/.test(document.body.textContent);
+  await press('Save');
+  await press('Delete');
+  await press('Really delete?');
+  fs.writeSync(1, JSON.stringify([title ? 1 : 0, calls, document.body.textContent.includes('Not deleted: gone') ? 1 : 0, errors]));
+  process.exit(0);
+})().catch((e) => { fs.writeSync(1, JSON.stringify(String(e.stack))); process.exit(1); });
+JS
+    spew("$dir/page.html", $page);
+    my $out = `node "$dir/click.cjs" 2>&1`;
+    return eval { $json->decode($out) } // $out;
+}
+
+for my $driver ('the sqlite3 program', 'DBD::SQLite') {
+    subtest "an id that JavaScript has no number for, with $driver" => sub {
+        my $native = $driver eq 'DBD::SQLite';
+        plan skip_all => "$driver is not available" if $native ? !eval { require DBI; require DBD::SQLite; 1 } : system('sqlite3 -version >/dev/null 2>&1') != 0;
+        my $dir = tempdir(CLEANUP => 1);
+        spew("$dir/ui/pages/index.lynp", "sub Home() { return <h1>Home</h1>; }\n");
+        for my $virtual (0, 1) {
+            Lyn::Db->reset;
+            my $file = "$dir/app-$virtual.sqlite3";
+            my $db = $native
+                ? Lyn::Db::Connection->new(driver => 'dbi', native => DBI->connect("dbi:SQLite:dbname=$file", '', '', { RaiseError => 1, PrintError => 0 }))
+                : Lyn::Db->connect($file);
+            Lyn::Db->register(sub { $db });
+            $db->execute('CREATE TABLE orders (id INTEGER PRIMARY KEY, name TEXT, stamp INTEGER)');
+            $db->execute(q{INSERT INTO orders VALUES (-3, 'below', NULL), (7, 'small', -9007199254740991), (9007199254740992, 'even', 5), (9007199254740993, ' odd ', 9223372036854775807)});
+            my $rows = sub { return [ map { "$_->{id}|$_->{name}|" . ($_->{stamp} // 'null') } @{ $db->query('SELECT * FROM orders ORDER BY id') } ] };
+            my $made = Lyn::Ui::Scaffold->generate_crud('Order', pages_dir => "$dir/ui/pages", virtual => $virtual, overwrite => 1);
+            my $t = Lyn::Testing::AppTester->from_dir($dir, dev => 0);
+            my $body = $t->get($made->{route})->assert_ok->body;
+            unlike($body =~ s/&quot;/"/gr, qr/[:,\[]\s*900719925474099[23]\b/, 'never a number in the page');
+            my $listed = $t->rpc('list_orders', [ '', 'id', 'asc', 1, 15 ])->assert_ok;
+            is_deeply($listed->json_body->{result}{items}, [
+                { id => -3, name => 'below', stamp => undef }, { id => 7, name => 'small', stamp => '-9007199254740991' },
+                { id => '9007199254740992', name => 'even', stamp => 5 }, { id => '9007199254740993', name => ' odd ', stamp => '9223372036854775807' },
+            ], 'the rows');
+            like($listed->body, qr/"id":$_\b/, "$_ stays a number") for -3, 7;
+            like($listed->body, qr/"stamp":-9007199254740991\b/, 'the last whole number that fits too');
+            like($listed->body, qr/"id":"$_"/, "$_ is text") for '9007199254740992', '9007199254740993';
+
+            my $odd = { id => '9007199254740993', name => ' odd ', stamp => '9223372036854775807' };
+            SKIP: {
+                skip 'node is not available', 1 if system('node --version >/dev/null 2>&1') != 0;
+                is_deeply(click_through($dir, $body), [ 1, [ [ 'save_order', [$odd] ], [ 'delete_order', ['9007199254740993'] ] ], 1, [] ], 'what Edit, Save and Delete send');
+            }
+            my $before = $rows->();
+            $t->rpc('save_order', [$odd])->assert_ok;
+            is_deeply($rows->(), $before, 'saved unchanged, the row is what it was');
+            $t->rpc('save_order', [ { %$odd, name => 'changed' } ])->assert_ok->assert_see('changed');
+            $t->rpc('save_order', [ { id => -3, name => 'below 0', stamp => 1 } ])->assert_ok;
+            is_deeply($rows->(), [ '-3|below 0|1', '7|small|-9007199254740991', '9007199254740992|even|5', '9007199254740993|changed|9223372036854775807' ], 'the row that was meant, also below 0');
+            $t->rpc('delete_order', ['9007199254740993'])->assert_ok->assert_json_path('result', 1);
+            $t->rpc('delete_order', [7])->assert_ok->assert_json_path('result', 1);
+            is_deeply($rows->(), [ '-3|below 0|1', '9007199254740992|even|5' ], 'its neighbour stays');
+
+            # "Saved" and "deleted" only when a row was
+            my $says = sub ($fn, $arg) { return $t->rpc($fn, [$arg])->json_body->{error} };
+            is($says->('delete_order', 7), 'Not deleted: there is no #7 any more, or the database keeps it', 'Delete: the row is gone');
+            is($says->('delete_order', undef), 'Not deleted: which row?', 'Delete: no id');
+            is($says->('save_order', { id => 7, name => 'x', stamp => 1 }), 'Not saved: there is no #7 any more', 'Save: the row is gone');
+            is($says->('save_order', { id => [7], name => 'x', stamp => 1 }), 'The id must be a number or text', 'Save: no id');
+            for my $event (qw(INSERT UPDATE DELETE)) {
+                my $row = $event eq 'DELETE' ? 'OLD' : 'NEW';
+                $db->execute("CREATE TRIGGER keep_$event BEFORE $event ON orders WHEN $row.name IN ('skip', 'even') BEGIN SELECT RAISE(IGNORE); END");
+            }
+            is($says->('save_order', { name => 'skip', stamp => 1 }), "Not saved: the database didn't take the new row", 'a trigger leaves the new row out');
+            is($says->('save_order', { id => -3, name => 'skip', stamp => 1 }), 'Not saved: the database left #-3 as it was', '... or the change');
+            like($says->('delete_order', '9007199254740992'), qr/Not deleted/, '... or keeps the row');
+            ok($t->rpc('save_order', [ { name => 'new', stamp => 2 } ])->assert_ok->json_body->{result}{id}, 'a new row');
+            is($db->table('orders')->where('id', -3)->update_count({ name => 'n' }), 1, 'update_count');
+            is($db->table('orders')->where('id', 99)->delete_count, 0, 'delete_count');
+        }
+        {
+            package CrudModel::Order;
+            our @ISA = ('Lyn::Db::Model');
+            sub table_name { 'orders' }
+            sub hidden { 'stamp' }
+        }
+        is_deeply([ map { $_->{name} } @{ (Lyn::Ui::Scaffold->introspect('CrudModel::Order'))[2] } ], ['name'], 'what a model hides is no field either');
         Lyn::Db->reset;
     };
 }

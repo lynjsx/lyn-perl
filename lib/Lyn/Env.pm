@@ -15,6 +15,7 @@ sub load ($class, $path = '.env', %opts) {
     open my $fh, '<:encoding(UTF-8)', $path or return {};
     my %loaded;
     while (my $raw = <$fh>) {
+        $raw =~ s/\A\x{feff}// if $. == 1;    # (a byte order mark is no part of the first name)
         $raw =~ s/^\s+|\s+$//g;
         next if $raw eq '' || $raw =~ /\A#/;
         $raw =~ s/\Aexport\s+//;
@@ -25,13 +26,15 @@ sub load ($class, $path = '.env', %opts) {
         next unless length($k);
 
         $v =~ s/^\s+|\s+$//g;
-        if ($v =~ /\A"(.*)"\z/s) {
+        # A quoted value ends at its closing quote: a comment may follow. (The second form: quotes in it that nobody escaped)
+        my $end = qr/\s*(?:#.*)?\z/;
+        if ($v =~ /\A"((?:[^"\\]|\\.)*+)"$end/ || $v =~ /\A"(.*)"$end/) {
             $v = $1;
             $v =~ s/\\n/\n/g;
             $v =~ s/\\r/\r/g;
             $v =~ s/\\t/\t/g;
             $v =~ s/\\"/"/g;
-        } elsif ($v =~ /\A'(.*)'\z/s) {
+        } elsif ($v =~ /\A'([^']*+)'$end/ || $v =~ /\A'(.*)'$end/) {
             $v = $1;
         } else {
             $v =~ s/\s+#.*\z//;

@@ -175,6 +175,8 @@ sub list_tasks($search = '', $sort_by = 'id', $sort_dir = 'desc', $page = 1, $pe
 }
 ```
 
+The query asks for `id` and `@columns` only, so nothing else of the table reaches the browser: a column you want in the page has to be in `@columns`. Whole numbers beyond 9007199254740991, which JavaScript would round, go there as text and come back digit by digit, so Edit and Delete find the row they were clicked on.
+
 The browser sends the arguments, so the function treats them as untrusted input. A sort column outside `@columns` falls back to `id`, the direction is either `ASC` or `DESC`, `$per_page` stays between 1 and 500, and the search text is passed as a bound `?` parameter, never pasted into the SQL.
 
 ### `save_task`: validate, then insert or update
@@ -199,7 +201,8 @@ sub save_task($input = {}) {
 - Failed rules become one readable message, `Title is required. Priority must be an integer.`, which the form shows in red.
 - Checkboxes are stored as `1` or `0`. An unticked checkbox is `0`.
 - Optional fields left empty are stored as `NULL`, not as an empty string.
-- With an `id` greater than 0 the row is updated; otherwise a new row is inserted and its new `id` returned.
+- With an `id` the row is updated, and only what differs is written; without one a new row is inserted and its new `id` returned.
+- When no row was saved, because it is gone or a trigger keeps it as it was, the form says so: `Not saved: there is no #7 any more`. Delete does the same.
 
 ### `Tasks()`: the page
 
@@ -225,7 +228,7 @@ sub Tasks() {
 | --- | --- |
 | `$items`, `$total`, `$page`, `$last_page` | The current page of rows and the paging numbers |
 | `$search`, `$sort_by`, `$sort_dir` | What the user typed and clicked |
-| `$show_form`, `$editing_id`, `$draft`, `$error` | The form: open or closed, which row (0 = new), the values being typed, the error message |
+| `$show_form`, `$editing_id`, `$draft`, `$error` | The form: open or closed, which row (`undef` = new), the values being typed, the error message |
 | `$confirm_id` | The row whose Delete button currently says "Really delete?" |
 
 `$reload->($page_number)` asks `list_tasks` for fresh rows using the current search and sort. Every button that changes something calls it afterwards.
@@ -279,6 +282,8 @@ Names may only use letters, digits and `_`, and must start with a letter. `Bad N
 | `BOOLEAN`, `BOOL` | `bool` | checkbox |
 | `TEXT` named like `notes`, `description`, `body`, `content`, `bio`, `summary`, `comment`, `message`, `details` | `text` | textarea |
 | any other `TEXT`, `VARCHAR`, `CHAR` | `string` | text input |
+
+Columns that hold secrets by their names (`password_hash`, `remember_token`) or decide who may do what (`role`, `is_admin`, `permissions`) are left out, and a comment in the page names them. `--fields` can name them.
 
 `NOT NULL` columns are required. Other databases only report column names, so their fields all become optional strings. Pass `--fields` there instead.
 
@@ -504,7 +509,7 @@ Generate with `--auth`, then change each `auth();` line to require an ability:
 
 ```perl
 auth('admin');
-sub delete_task($id = 0) { ... }
+sub delete_task($id = undef) { ... }
 ```
 
 You can mix them: everyone signed in may list and save, but only admins may delete.

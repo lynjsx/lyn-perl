@@ -541,7 +541,25 @@ subtest 'runs of tasks' => sub {
         spew("$dir/runs/nonsense.run", '1');
         spew("$dir/runs/" . sprintf('%016d-%s-%s.run', 1, '0' x 8, $keys->[0]), '');
         is_deeply($store->runs, {}, 'or one that is about to be locked');
-        # Its lock is taken for longer than a task waits
+
+        # Its lock is taken for a moment, as on a busy computer: it is waited for
+        pipe my $held, my $holds or die $!;
+        my $holder = fork() // die $!;
+        if (!$holder) {
+            open my $lock, '>', "$dir/schedule.lock" or POSIX::_exit(1);
+            flock $lock, 2;
+            syswrite $holds, "held\n";
+            Time::HiRes::sleep(0.2);
+            POSIX::_exit(0);
+        }
+        close $holds;
+        is(readline($held), "held\n", 'another process has the lock');
+        $store->run_ended($store->run_started($keys->[1]), 'ran', 1, undef, $keys);
+        waitpid $holder, 0;
+        is(($store->runs->{ $keys->[1] } // {})->{last}{status}, 'ran', 'a run is noted when the lock was taken for a fifth of a second');
+        spew("$dir/schedule.json", '{}');
+
+        # It is taken for longer than a task waits
         open my $lock, '>', "$dir/schedule.lock" or die $!;
         flock $lock, 2;
         my $began = Time::HiRes::time();

@@ -17,7 +17,8 @@ no warnings 'experimental::signatures';
 #   copied to a server would go on collecting mail there;
 # - the process is a web server or one of the `lynp` commands (keep_in), not a test run.
 #
-# Keeping never changes what the app does: every failure here is silent, and no lock is waited for longer than 100 ms.
+# Keeping never changes what the app does: every failure here is silent, and no lock is waited for longer than
+# half a second.
 use Digest::SHA ();
 use Fcntl ();
 use File::Spec;
@@ -269,11 +270,15 @@ sub runs ($self) {
     return \%out;
 }
 
+sub _clock { return Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) }
+
 sub _remember ($self, $runs, $tasks) {
     sysopen(my $lock, "$self->{dir}/schedule.lock", Fcntl::O_WRONLY() | Fcntl::O_CREAT(), 0600) or return;
-    my $tries = 0;
+
+    # By the clock: half a second is enough on a busy computer too, and the task isn't held up for longer
+    my $till = _clock() + 0.5;
     until (flock($lock, Fcntl::LOCK_EX() | Fcntl::LOCK_NB())) {
-        return if ++$tries > 20;    # (the task isn't held up for this)
+        return if _clock() >= $till;
         Time::HiRes::sleep(0.005);
     }
     my (undef, $dead, $files) = $self->_marks;

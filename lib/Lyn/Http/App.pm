@@ -317,6 +317,8 @@ sub _respond ($self, $req) {
     my $max  = $cfg->max_body_size;
     if ($req->body_too_large || ($max && length($req->raw_body // '') > $max)) {
         $res = Lyn::Http::Response->json({ error => 'Request body too large' }, status => 413);
+    } elsif ($req->body_cut_short) {
+        $res = Lyn::Http::Response->json({ error => 'The request body ended early' }, status => 400);
     } else {
         my $chain = sub ($r) { $self->_dispatch($r) };
         for my $mw (reverse @{ $self->{middlewares} }) {

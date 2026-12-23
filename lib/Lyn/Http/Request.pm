@@ -38,6 +38,7 @@ sub new ($class, %opts) {
         user         => $opts{user},
         route_params => $opts{route_params} // {},
         body_too_large => $opts{body_too_large} ? 1 : 0,
+        body_cut_short => $opts{body_cut_short} ? 1 : 0,
         secure       => $opts{secure} ? 1 : 0,
         concurrent   => $opts{concurrent} ? 1 : 0,
         _parsed_q    => undef,
@@ -68,6 +69,7 @@ sub from_psgi ($class, $env, %opts) {
 
     my $body = '';
     my $too_large = 0;
+    my $cut_short = 0;
     if (my $fh = $env->{'psgi.input'}) {
         my $cl = $env->{CONTENT_LENGTH};
         if (defined $cl && $cl =~ /\A\d+\z/ && $cl > 0) {
@@ -82,6 +84,7 @@ sub from_psgi ($class, $env, %opts) {
                     $body .= $buf;
                     $rem -= $n;
                 }
+                $cut_short = $rem > 0 ? 1 : 0; # (the visitor went away in the middle)
             }
         } elsif (!defined($cl) || $cl eq '') {
             while (1) {
@@ -108,6 +111,7 @@ sub from_psgi ($class, $env, %opts) {
         remote_addr  => $env->{REMOTE_ADDR}    // '',
         user         => $env->{'lyn.user'},
         body_too_large => $too_large,
+        body_cut_short => $cut_short,
         secure       => (lc($env->{'psgi.url_scheme'} // '') eq 'https') ? 1 : 0,
         concurrent   => $env->{'psgi.multiprocess'} || $env->{'psgi.multithread'} ? 1 : 0,
     );
@@ -124,6 +128,8 @@ sub peer_addr ($self)    { $self->{peer_addr} // $self->{remote_addr} }
 sub headers ($self)      { $self->{headers} }
 sub other_headers ($self) { $self->{other_headers} }
 sub body_too_large ($self) { $self->{body_too_large} }
+# Less of the body came than its Content-Length says: the app never sees such a request
+sub body_cut_short ($self) { $self->{body_cut_short} }
 
 # True when a header says that a reverse proxy or tunnel relays the request for somebody elsewhere (see
 # Lyn::Http::LocalVisitor). Anyone can send such headers, so they may only ever take access away.

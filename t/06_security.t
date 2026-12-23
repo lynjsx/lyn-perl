@@ -160,6 +160,15 @@ $t->post_json('/_lyn/rpc', { batch => [ map { { fn => 'ping' } } 1 .. 26 ] }, he
     my $res = $psgi->({ REQUEST_METHOD => 'POST', PATH_INFO => '/_lyn/rpc', CONTENT_LENGTH => 1000,
                         CONTENT_TYPE => 'application/json', 'psgi.input' => $in, HTTP_X_LYN_RPC => '1' });
     is($res->[0], 413, '#19 oversized body -> 413 without reading it');
+
+    # The visitor went away in the middle: half a request is not the request
+    for ([ '{"fn":"ping"}', 13, 200 ], [ '{"fn":"ping"}', 14, 400 ], [ '', 14, 400 ]) {
+        my ($came, $length, $status) = @$_;
+        open my $part, '<', \$came;
+        my $r = $small->to_psgi->({ REQUEST_METHOD => 'POST', PATH_INFO => '/_lyn/rpc', CONTENT_LENGTH => $length,
+                                   CONTENT_TYPE => 'application/json', 'psgi.input' => $part, HTTP_X_LYN_RPC => '1' });
+        is($r->[0], $status, length($came) . " of $length bytes of a body came");
+    }
 }
 
 # --- #4 / #5 live channels -------------------------------------------------------------------------

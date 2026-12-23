@@ -606,7 +606,10 @@ sub with ($self, @names) {
     push @{ $self->{eager} }, @names;
     return $self;
 }
-sub first ($self) { $self->limit(1)->get->[0] }
+sub first ($self) {
+    my $q = bless { %$self, limit => 1 }, ref($self);    # on a copy: the query itself can still update or delete
+    return $q->get->[0];
+}
 
 sub count ($self) {
     my $sql = @{ $self->{groups} } ? 'SELECT COUNT(*) AS cnt FROM (SELECT 1 AS x' . $self->_from_sql . ') lyn_groups'
@@ -680,11 +683,21 @@ sub insert ($self, $attrs) {
     return defined($id) && length($id) ? ($id =~ /\A\d+\z/ ? int($id) : $id) : undef;
 }
 
-sub update ($self, $attrs) {
-    return $self->{conn}->execute($self->_update_sql($attrs));
+# An UPDATE or DELETE has only the where conditions: a limit, offset, join or group left out without a word would
+# change every matching row.
+sub _only_wheres ($self, $method) {
+    my $part = @{ $self->{joins} } ? 'join' : @{ $self->{groups} } ? 'group_by' : @{ $self->{havings} } ? 'having'
+        : defined $self->{limit} ? 'limit' : defined $self->{offset} ? 'offset' : return;
+    die "Lyn::Db: $method() can't follow $part(), which it would leave out: pick the rows first, for example "
+        . "my \$ids = \$query->pluck('id'), then where_in('id', \$ids)->$method\n";
 }
 
-sub _update_sql ($self, $attrs) {
+sub update ($self, $attrs) {
+    return $self->{conn}->execute($self->_update_sql($attrs, 'update'));
+}
+
+sub _update_sql ($self, $attrs, $method) {
+    $self->_only_wheres($method);
     my @keys = sort keys %$attrs;
     my $sets = CORE::join(', ', map { $self->{conn}->quote_ident($_) . ' = ?' } @keys);
     my @vals = map { $attrs->{$_} } @keys;
@@ -694,16 +707,18 @@ sub _update_sql ($self, $attrs) {
 
 # update(), and how many rows it changed (undef: the driver doesn't say)
 sub update_count ($self, $attrs) {
-    return $self->{conn}->affect($self->_update_sql($attrs));
+    return $self->{conn}->affect($self->_update_sql($attrs, 'update_count'));
 }
 
 sub delete_rows ($self) {
+    $self->_only_wheres('delete_rows');
     my $sql = 'DELETE FROM ' . $self->{conn}->quote_ident($self->{table}) . $self->_where_sql;
     return $self->{conn}->execute($sql, $self->{params});
 }
 
 # delete_rows(), and how many rows it deleted (undef: the driver doesn't say)
 sub delete_count ($self) {
+    $self->_only_wheres('delete_count');
     my $sql = 'DELETE FROM ' . $self->{conn}->quote_ident($self->{table}) . $self->_where_sql;
     return $self->{conn}->affect($sql, $self->{params});
 }

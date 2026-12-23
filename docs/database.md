@@ -91,6 +91,8 @@ Lyn::Db->table('tasks')->where('id', $id)->delete_rows;
 my $n = Lyn::Db->table('tasks')->where('id', $id)->update_count({ col => 'done' });    # delete_count for a delete
 ```
 
+An update or a delete changes every row that the `where` conditions match. After `limit`, `offset`, `join`, `group_by` or `having` it dies and changes nothing: pick the ids first (`my $ids = $query->pluck('id')`), then `where_in('id', $ids)->delete_rows`.
+
 ## Lightweight Models with Automatic `live()` Sync
 
 Subclass `Lyn::Db::Model` and set `live_channel` so `create`, `update_by_id`, and `destroy` broadcast to `live()` browser subscribers: at once outside a transaction, after the COMMIT inside one, and not at all if it rolls back.

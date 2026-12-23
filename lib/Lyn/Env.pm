@@ -21,9 +21,10 @@ sub load ($class, $path = '.env', %opts) {
         return {} if $none || -e $path;    # (or a folder)
         die "Could not read the env file $path: $why\n";
     }
-    open my $fh, '<:encoding(UTF-8)', $path or die "Could not read the env file $path: $!\n";
+    open my $fh, '<:raw', $path or die "Could not read the env file $path: $!\n";
     my %loaded;
     while (my $raw = <$fh>) {
+        utf8::decode($raw);    # (a line that isn't UTF-8 is read as Latin-1: a letter of a password isn't lost)
         $raw =~ s/\A\x{feff}// if $. == 1;
         $raw =~ s/^\s+|\s+$//g;
         next if $raw eq '' || $raw =~ /\A#/;

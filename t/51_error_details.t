@@ -153,7 +153,7 @@ subtest '.env' => sub {
     my $dir = tempdir(CLEANUP => 1);
     my $load = sub ($text) { local %ENV = %ENV; Lyn::Env->reset_loaded; my $got = Lyn::Env->load(spew("$dir/.env", $text)); return ($got, Lyn::Env->is_production) };
     for my $line ('APP_ENV=production', 'APP_ENV="production"', 'APP_ENV="production"   # live', "APP_ENV='production' # live", 'APP_ENV="production"#live', "\x{feff}APP_ENV=production",
-        "\x{feff}export APP_ENV=\"production\"\r\nX=1\r\n", 'APP_ENV = production # live', 'APP_ENV="production', "APP_ENV='prod") {
+        "\x{feff}export APP_ENV=\"production\"\r\nX=1\r\n", 'APP_ENV = production # live', "APP_ENV=production\t# live", "APP_ENV=\"production\"\t# live", 'APP_ENV="production', "APP_ENV='prod") {
         my ($got, $production) = $load->($line);
         is($production, 1, $line =~ s/\x{feff}/(BOM)/r =~ s/\r?\n/ /gr) or diag explain $got;
     }
@@ -171,6 +171,14 @@ I="C:\dir\"
 J="it's"
 ENVX
     is_deeply($got, { A => 'abc', B => 'a # b', C => "say \"hi\"\n", D => '{"a":1}', E => '{"b": "x#y"}', F => 'plain#1', G => '', H => '', I => 'C:\dir\\', J => "it's" }, 'quotes and comments');
+    {   # A file saved as Latin-1: each line is read as what it is, and nothing of a value is lost
+        my @said;
+        local $SIG{__WARN__} = sub { push @said, @_ };
+        my ($old, $production) = $load->("# caf\xe9\nMAIL_NAME=\"Ren\xe9\" # caf\xe9\nCITY=Orl\xc3\xa9ans\nAPP_ENV=production\nDB_PASSWORD=caf\xe9");
+        is_deeply($old, { MAIL_NAME => "Ren\x{e9}", CITY => "Orl\x{e9}ans", APP_ENV => 'production', DB_PASSWORD => "caf\x{e9}" }, 'letters in Latin-1 and in UTF-8');
+        is($production, 1);
+        is_deeply(\@said, []);
+    }
     is_deeply(Lyn::Env->load("$dir/none"), {}, 'no file: nothing');
     is_deeply(Lyn::Env->load("$dir/.env/x"), {}, 'nor below a file');
     is_deeply(Lyn::Env->load($dir), {}, 'a folder');

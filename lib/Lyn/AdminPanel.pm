@@ -251,6 +251,17 @@ sub discover ($self, $filter_by_user = 0, $active_user = undef) {
     $proj->reload_if_changed if $proj->config->dev;
 
     my (@items, %handlers, %seen_fn);
+    # An item whose permission can't be looked up (the database is down) is left out, and the others are listed
+    my $unread;
+    my $listed = sub ($item) {
+        return 1 unless $filter_by_user && length($item->{ability} // '');
+        return 0 if $unread;
+        my $may = eval { $self->_can_user_access_item($item, $active_user) };
+        return $may if defined $may;
+        $unread = 1;
+        Lyn::Dev::ErrorPage->log('admin console', $@);
+        return 0;
+    };
 
     # 1. HTTP Endpoints (`route(...)` on lowercase subs)
     for my $ep (@{ $proj->endpoints // [] }) {
@@ -265,7 +276,7 @@ sub discover ($self, $filter_by_user = 0, $active_user = undef) {
             fn_params    => $ep->{fn_params} // [],
         );
         next unless defined $built;
-        next if $filter_by_user && !$self->_can_user_access_item($built, $active_user);
+        next unless $listed->($built);
         push @items, $built;
         $handlers{ $built->{id} } = {
             sub         => $ep->{sub},
@@ -288,7 +299,7 @@ sub discover ($self, $filter_by_user = 0, $active_user = undef) {
             fn_params => $fn->{params} // [],
         );
         next unless defined $built;
-        next if $filter_by_user && !$self->_can_user_access_item($built, $active_user);
+        next unless $listed->($built);
         push @items, $built;
         $handlers{ $built->{id} } = {
             sub         => $fn->{code},
@@ -314,7 +325,7 @@ sub discover ($self, $filter_by_user = 0, $active_user = undef) {
             fn_params => $fn->{params} // [],
         );
         next unless defined $built;
-        next if $filter_by_user && !$self->_can_user_access_item($built, $active_user);
+        next unless $listed->($built);
         push @items, $built;
         $handlers{ $built->{id} } = {
             sub         => $fn->{sub},
@@ -350,7 +361,7 @@ sub discover ($self, $filter_by_user = 0, $active_user = undef) {
             source       => $self->_rel_source($entry->{file}, $entry->{line}),
             discovery    => 'registered',
         );
-        next if $filter_by_user && !$self->_can_user_access_item($item, $active_user);
+        next unless $listed->($item);
         push @items, $item;
         $handlers{ $item->{id} } = {
             sub         => $entry->{handler},
@@ -1350,7 +1361,15 @@ sub _can_user_access_item ($self, $item, $user) {
 sub _access_error ($self, $req, $is_api) {
     if (ref($self->{guard}) eq 'CODE') {
         # Exactly 1 (or a JSON true): a guard that returns a user, or a list, must not let everybody in
-        if (!Lyn::Dev::Body->is_true(scalar $self->{guard}->($req))) {
+        my $says = eval { \scalar $self->{guard}->($req) };
+        if (!$says) {
+            my $err = $@;
+            die $err if blessed($err) && $err->isa('Lyn::RpcError');    # (what the guard answers this visitor)
+            # One that dies lets nobody in. It may have asked for a permission, which can't be told without the database
+            return $self->_accounts_unreachable($err, $is_api || _expects_json($req)) unless eval { $self->_find_users_table; 1 };
+            Lyn::Dev::ErrorPage->log("admin console, its guard", $err);
+        }
+        if (!$says || !Lyn::Dev::Body->is_true($$says)) {
             return $is_api
                 ? Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Forbidden' }, status => 403)
                 : Lyn::Http::Response->html($self->_render_forbidden_html('Your request was rejected by the configured admin guard.'), status => 403);
@@ -1367,7 +1386,8 @@ sub _access_error ($self, $req, $is_api) {
 }
 
 # Whether the console asks for a sign-in, and who has which permission, can't be told without the accounts: nobody comes in
-# until the database answers. (A guard, `authenticate`, LYN_ADMIN_PASSWORD and `require_login => 0` don't need them.)
+# until the database answers. (`authenticate`, LYN_ADMIN_PASSWORD, `require_login => 0` and a guard that asks for no
+# permission don't need them.)
 sub _accounts_unreachable ($self, $err, $is_api) {
     Lyn::Dev::ErrorPage->log('admin console', $err);
     my $reason = "The database can't be reached, so Lyn can't check who may use this console. The server's terminal or log has the details.";

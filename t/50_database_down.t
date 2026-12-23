@@ -37,6 +37,7 @@ sub app (%admin) {
     Lyn::AdminPanel->reset_rate_limits;
     my $dir = app_dir(
         'ui/pages/index.lynp'  => "sub Home() { return <p>Hello</p>; }\n",
+        'ui/api/admin.lynp'    => "route('/api/admin/open');\nsub open_item() { return { n => 1 }; }\n\nadmin(ability => 'reports.see');\nroute('/api/admin/report');\nsub report() { return { n => 2 }; }\n\nadmin(ability => 'audit.see');\nroute('/api/admin/audit');\nsub audit() { return { n => 3 }; }\n",
         'ui/pages/secret.lynp' => "permission('notes.read');\nsub Secret() { return <p>the secret page</p>; }\n",
         'ui/pages/asks.lynp'   => "sub Asks() { my \$n = state(0); return <main><button onClick={sub { \$n = \$n + 1 }}>{\$n}</button>{isAllowed('notes.read') ? <b>shown</b> : ''}</main>; }\n",
     );
@@ -83,6 +84,9 @@ subtest 'the app\'s pages' => sub {
     is($page->{status}, 200, 'one that asks for no permission');
     like($page->{body}, qr/Hello/);
     like($page->{body}, qr/<meta name="lyn-permissions" content="\[\]">/, 'its browser code has none');
+    like($said, qr{\A\[lyn\] pages are sent without the visitor's permissions, .*: connect to pg://\S+ failed: no route to host\n\z}, 'the terminal says why');
+    unlike($said, qr/S3cr/, 'without the password');
+    is((hushed(sub { ask($app, GET => '/') }))[1], '', 'once a minute');
     ($page) = hushed(sub { ask($app, GET => '/secret', @as) });
     isnt($page->{status}, 200, 'a guarded one isn\'t shown');
     unlike($page->{body}, qr/the secret page/);
@@ -166,6 +170,42 @@ subtest 'what doesn\'t need the accounts goes on' => sub {
     ($status, $data) = hushed(sub { admin($app, 'rbac/roles', { name => 'Ghost', permissions => [] }, @session) });
     is($status, 500, 'and makes no role');
     is((hushed(sub { admin($app, 'rbac/inspect?userId=1', undef, @session) }))[0], 500, 'nor says that nobody has an id');
+};
+
+subtest 'a guard of the app\'s own' => sub {
+    my @as  = (env => { 'lyn.user' => { id => 7, name => 'Kai' } });
+    my $yes = app(guard => sub { 1 });
+    my $ids = sub ($data) { return [ sort map { $_->{id} } @{ $data->{items} // [] } ] };
+    is_deeply($ids->((admin($yes, 'schema', undef, @as))[1]), ['endpoint:GET:/api/admin/open'], 'an item whose ability the user lacks isn\'t listed');
+    down();
+    my ($status, $data, $res, $said) = hushed(sub { admin($yes, 'schema', undef, @as) });
+    is($status, 200, 'one that asks for no permission opens the console') or diag $res->{body};
+    is_deeply($ids->($data), ['endpoint:GET:/api/admin/open'], 'with what can be told without the database');
+    is(scalar(() = $said =~ /no route to host/g), 1, 'and one line in the terminal');
+    is((hushed(sub { admin($yes, 'invoke', { id => 'endpoint:GET:/api/admin/open' }, @as) }))[1]{result}{n}, 1, 'which runs');
+    is((hushed(sub { admin($yes, 'invoke', { id => 'endpoint:GET:/api/admin/report' }, @as) }))[0], 500, 'the other one doesn\'t');
+
+    my $asks = app(guard => sub ($req) { Lyn::Auth->allows('console.open', $req->user) });
+    is((admin($asks, 'schema', undef, @as))[0], 403, 'one that asks for a permission');
+    down();
+    for my $action ('schema', 'docs') {
+        ($status, $data, $res) = hushed(sub { admin($asks, $action, undef, @as) });
+        is($status, 503, "can't be answered: $action");
+        like($data->{error}, qr/\AThe database can't be reached/);
+        unlike($res->{body}, qr/no route|db\.example/);
+    }
+    my ($page) = hushed(sub { ask($asks, GET => '/_lyn/admin', @as) });
+    is($page->{status}, 403, 'nor does its page open');
+    like($page->{body}, qr/The database can&#39;t be reached/);
+
+    # One that dies for another reason
+    my $dies = app(guard => sub { die "no such team\n" });
+    ($status, $data, $res, $said) = hushed(sub { admin($dies, 'schema') });
+    is($status, 403, 'a guard that dies lets nobody in');
+    is_deeply($data, { ok => JSON::PP::false, error => 'Forbidden' });
+    like($said, qr/admin console, its guard: no such team/, 'and the terminal says why');
+    my $answers = app(guard => sub { die Lyn::HttpError->new('Come back at nine', status => 423) });
+    is((hushed(sub { admin($answers, 'schema') }))[0], 423, 'an answer of its own is given');
 };
 
 subtest 'Studio and its accounts' => sub {

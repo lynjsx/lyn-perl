@@ -191,7 +191,7 @@ Some rules of the development tools became stricter in the version that brought 
 - **`<textarea value={...}>`** is written with its value as text, so it shows without JavaScript as well.
 - **The Admin Console with a database that is down** lets nobody in: pages answer `403`, its API `503`, and the server's log
   has the reason. (Whether there are accounts to sign in with is a question to the database.) Before, it could open
-  without a login. A `guard`, `authenticate` or `LYN_ADMIN_PASSWORD` doesn't need the accounts.
+  without a login. `authenticate`, `LYN_ADMIN_PASSWORD` and a `guard` that asks for no permission don't need the accounts.
 - **Permissions with a database that is down.** `Lyn::Auth->allows`, `can` and the functions of `Lyn::Permissions` die when
   the tables can't be read, so the request is an error; before, they answered as if there were no roles. Tables that
   don't exist yet still mean "no roles".

@@ -866,6 +866,17 @@ sub runtime_scripts_for_ctx ($self, $ctx, %opts) {
     );
 }
 
+# Why pages are sent without the visitor's permissions: every page would say the same while the database is down
+sub _say_once_a_minute ($err) {
+    state $said = 0;
+    my $now = time;
+    return if abs($now - $said) < 60;
+    $said = $now;
+    require Lyn::Dev::ErrorPage;
+    Lyn::Dev::ErrorPage->log("pages are sent without the visitor's permissions, which can't be read", $err);
+    return;
+}
+
 sub _inject_document_head_and_scripts ($self, $html, $ctx, $page_snap, $layouts) {
     my $is_full_doc = ($html =~ /<html\b/i) ? 1 : 0;
     my $spa = ($self->{config}->navigation eq 'spa') ? 1 : 0;
@@ -880,9 +891,15 @@ sub _inject_document_head_and_scripts ($self, $html, $ctx, $page_snap, $layouts)
         push @metas, qq{<meta name="lyn-layouts" content="} . join(',', @$layouts) . qq{">};
     }
     # (a page that asks for no permission doesn't fail with the database: its browser code then has none)
-    my $active = eval { Lyn::Permissions->is_active } // 1;
-    if ($active || grep { $_ eq 'is_allowed' } @{ $ctx->used_pl }) {
-        my $eff = eval { Lyn::Permissions::effective_permissions($ctx->user) } // [];
+    my $eff = eval {
+        Lyn::Permissions->is_active || (grep { $_ eq 'is_allowed' } @{ $ctx->used_pl })
+            ? Lyn::Permissions::effective_permissions($ctx->user) : 0;
+    };
+    if (!defined $eff) {
+        _say_once_a_minute($@);
+        $eff = [];
+    }
+    if ($eff) {
         my $pjson = Lyn::Runtime::Helpers::_lyn_attr(encode_json($eff));
         push @metas, qq{<meta name="lyn-permissions" content="$pjson">};
     }

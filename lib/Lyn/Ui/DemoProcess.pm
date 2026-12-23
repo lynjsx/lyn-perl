@@ -115,7 +115,7 @@ sub document ($dir, $lock_down) {
 sub lock_down ($by) {
     die "Nothing keeps this demo in\n" unless $by eq 'sandbox' || $by eq 'filter';
     my $held = hold_descriptors();
-    # What it prints itself would come before the page
+    Lyn::Ui::DemoFilter->apply if $by eq 'filter';
     my $mask    = \&Opcode::opmask_add;
     my $denied  = Opcode::invert_opset(Opcode::opset(allowed_ops()));
     my %opens   = map { $_ => 1 } grep { $_ ne 'require' } Opcode::opset_to_ops($denied);
@@ -133,7 +133,6 @@ sub lock_down ($by) {
     $_   = 'lib' for values %INC;
     @ARGV = ();
     ($0, $^X) = ('demo', 'perl');
-    Lyn::Ui::DemoFilter->apply if $by eq 'filter';
     $mask->($denied);
     return $held;
 }

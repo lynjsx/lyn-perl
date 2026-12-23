@@ -75,8 +75,8 @@ sub apply ($class, $machine = machine()) {
     my $filter = pack 'S x6 P', scalar @ops, $code;
     syscall($prctl, 38, 1, 0, 0, 0) == 0 or die "The system can't keep a demo in: $!\n";      # PR_SET_NO_NEW_PRIVS
     syscall($seccomp, 1, 1, $filter) == 0 or die "The system can't keep a demo in: $!\n";    # SECCOMP_SET_MODE_FILTER, for all threads
-    # A last look: whether opening what everybody may open is refused now
-    die "The system doesn't keep a demo in\n" if open(my $file, '<', '/dev/null') || !$!{EPERM};
+    # A last look: whether asking for what everybody may see is refused now
+    die "The system doesn't keep a demo in\n" if stat('/') || !$!{EPERM};
     return 1;
 }
 

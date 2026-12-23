@@ -157,7 +157,7 @@ sub run_now ($class, $task, $epoch = time()) {
         _say("$task->{name} failed: $err");
     }
     $store->run_ended($run, $ran ? 'ran' : 'failed', $ms, $ran ? undef : $err, $keys) if $store;
-    $class->give_back_lock($task);
+    $class->give_back_lock($task, $$);
     return $result->($ran ? 'ran' : 'failed', $ms, $ran ? undef : $err);
 }
 
@@ -173,15 +173,19 @@ sub _lock_name ($task) { return 'schedule:running:' . Lyn::Text->bytes($task->{n
 sub _take_lock ($class, $task) {
     my $ttl = $task->{without_overlapping} or return 1;
     require Lyn::Cache;
-    return Lyn::Cache->add(_lock_name($task), $$, ttl => $ttl > 1 ? int($ttl) : 86_400) ? 1 : 0;
+    return Lyn::Cache->add(_lock_name($task), _holder($$), ttl => $ttl > 1 ? int($ttl) : 86_400) ? 1 : 0;
 }
 
-# Gives back the lock that the process $holder has of a task (it ended without doing so), or this process its own
-sub give_back_lock ($class, $task, $holder = undef) {
+# What a lock says of who has it (several computers may share the cache)
+sub _holder ($pid) { require Sys::Hostname; return Lyn::Text->chars(eval { Sys::Hostname::hostname() } // '') . ":$pid" }
+
+# Gives back the lock that the process $pid of this computer has of a task. Not another's: a run can take longer than its
+# lock lasts, and then the next one has it.
+sub give_back_lock ($class, $task, $pid) {
     return unless $task->{without_overlapping};
     require Lyn::Cache;
     eval {
-        Lyn::Cache->forget(_lock_name($task)) if !defined($holder) || (Lyn::Cache->get(_lock_name($task)) // '') eq $holder;
+        Lyn::Cache->forget(_lock_name($task)) if (Lyn::Cache->get(_lock_name($task)) // '') eq _holder($pid);
         1;
     } or _say("$task->{name}: the lock against overlapping stays until it expires: $@");
     return;

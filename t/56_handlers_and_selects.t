@@ -68,6 +68,8 @@ subtest 'a select shows the option of its value' => sub {
     is_deeply(options($select->('value={$v}', '<option>A</option><option> two  <b>w</b>ords </option>', q{my $v = 'two words';})), [ '<option>', '<option selected>' ], 'an option without a value has its text as one');
     is_deeply(options($select->('value={$v}', '<option value="">choose</option><option value="0">0</option>', 'my $v;')), [ '<option value="" selected>', '<option value="0">' ], 'undef is the empty one');
     is_deeply(options($select->('value={$v}', '<option value="">choose</option><option value="0">0</option>', 'my $v = 0;')), [ '<option value="">', '<option value="0" selected>' ], 'zero is not');
+    is_deeply(options($select->('value={$v}', '<option value="">choose</option><option value="0">0</option><option value="1">1</option>', "my \$v = $_->[0];")), $_->[1], "$_->[0]")
+        for [ 'JSON::PP::false', [ '<option value="" selected>', '<option value="0">', '<option value="1">' ] ], [ 'JSON::PP::true', [ '<option value="">', '<option value="0">', '<option value="1" selected>' ] ];
     is_deeply(options($select->('value={$v} multiple', $AB . '<option value="c" selected>C</option>', q{my $v = ['a', 'b'];})),
         [ '<option value="a" selected>', '<option value="b" selected>', '<option value="b" selected>', '<option value="c">' ], 'a list of values, and no other');
     is_deeply(options($select->('value={$v}', '<optgroup label="g">{map { <option value={$_}>{uc $_}</option> } @o}</optgroup>', q{my $v = q(é"<&'); my @o = ('a', $v);}))->[0], '<option value="a">', 'from a list, in a group');

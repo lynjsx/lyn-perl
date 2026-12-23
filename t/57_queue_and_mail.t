@@ -27,7 +27,8 @@ subtest 'a queue whose folder is closed' => sub {
         ok(!eval { $queue->dispatch('work', {}, %$how); 1 }, 'a job that can\'t be written');
         like($@, qr/\AQueue (?:persist|lock) failed: Permission denied/, 'is an error');
     }
-    is_deeply([ map { $_->{id} } @{ $queue->jobs(50) } ], [$first], 'and no job');
+    is_deeply($queue->{order}, [$first], 'and no job');
+    is_deeply([ map { $_->{id} } @{ $queue->jobs(50) } ], [$first], 'in the list neither');
     is($queue->counts->{pending}, 1, 'nor counted');
     chmod 0000, $dir;
     ok(!eval { $queue->counts; 1 }, 'a folder that can\'t be read');

@@ -214,12 +214,12 @@ Some rules of the development tools became stricter in the version that brought 
   server restarted hears the next event. Don't expect the first event to be number 1.
 - **Letters in headers.** `Location` goes out with characters outside ASCII percent-encoded (`/café` is `/caf%C3%A9`), other
   headers as UTF-8.
-- **A handler must be a sub.** `onclick={save()}` or `onclick={42}` is a compile error now. It compiled before, and the
-  click did nothing, or ran the code. Write `onclick={sub { ... }}`, or a variable that holds a sub.
+- **A handler must be a sub.** `onclick={save()}` or `onclick={42}` is a compile error now. It compiled before,
+  into a script that did nothing or that no browser could read, which stopped the page's other handlers too. Write `onclick={sub { ... }}`, or a variable that holds a sub.
 - **`<select value={...}>`** marks the matching `<option>` as `selected` in the server's HTML, and no longer writes a `value`
   attribute on the `<select>`, which browsers ignore.
-- **A job that couldn't be saved** isn't in the queue: `dispatch` dies, as before, and the job doesn't run later. A queue
-  folder that exists and can't be read is an error instead of an empty queue.
+- **A queue folder that exists and can't be read** is an error instead of an empty queue. A job that couldn't be saved is no
+  longer counted as waiting (`dispatch` dies for it, as before).
 - **Studio's API** has the fields of the pages all Lyn ports share. A script that reads it needs a look: `queue.completed`,
   the `ok` of `api/diagnostics` and `GET api/ui` are gone.
 - **`lynp serve` listens on port 8080** unless `--port` or the key `port` says otherwise. It was 8083: put `"port": 8083` in

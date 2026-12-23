@@ -95,4 +95,4 @@ sub LegacyPage() {
 }
 ```
 
-Redirects go to paths on this site. An absolute or protocol-relative URL (`https://…`, `//host`, `/\host`) is refused unless you opt in: `Page->redirect($url, 302, allow_external => 1)` (and `Lyn::Http::Response->redirect($url, allow_external => 1)`). The same holds for `Page->redirect` in a handler or in reactive markup. Never pass a user-supplied `next=` value with `allow_external`.
+Redirects go to paths on this site. An absolute or protocol-relative URL (`https://…`, `//host`, `/\host`) is refused unless you opt in: `Page->redirect($url, 302, allow_external => 1)` (and `Lyn::Http::Response->redirect($url, allow_external => 1)`). So is an address with a control character or a space in front, because browsers read those differently. The same holds for `Page->redirect` in a handler or in reactive markup. Never pass a user-supplied `next=` value with `allow_external`.

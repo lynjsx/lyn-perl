@@ -71,10 +71,11 @@ sub _esc ($text) {
 # and lines of the source file.)
 sub _place ($err, $root) {
     my $in_app = sub ($file) { index(_real($file), _real($root) . '/') == 0 && -f $file };
-    return ($err->file, $err->line) if blessed($err) && $err->can('file') && $err->can('line') && $in_app->($err->file);
+    return ($err->file, 0 + $err->line) if blessed($err) && $err->can('file') && $err->can('line') && $in_app->($err->file);
     my $text = _text($err);
     while ($text =~ / at (?=\S)([^\n]{1,1000}?) line ([0-9]{1,9})\b/g) {
-        return ($1, $2) if $in_app->(my $file = $1);
+        my ($file, $line) = ($1, 0 + $2);
+        return ($file, $line) if $in_app->($file);
     }
     return;
 }

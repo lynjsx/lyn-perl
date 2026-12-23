@@ -17,8 +17,9 @@ sub load ($class, $path = '.env', %opts) {
     my $overwrite = $opts{overwrite} ? 1 : 0;
     return {} unless defined $path && length $path;
     if (!-f $path) {
-        return {} if -e _ || $!{ENOENT} || $!{ENOTDIR};
-        die "Could not read the env file $path: $!\n";
+        my ($none, $why) = ($!{ENOENT} || $!{ENOTDIR}, "$!");
+        return {} if $none || -e $path;    # (or a folder)
+        die "Could not read the env file $path: $why\n";
     }
     open my $fh, '<:encoding(UTF-8)', $path or die "Could not read the env file $path: $!\n";
     my %loaded;

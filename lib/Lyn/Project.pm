@@ -130,6 +130,8 @@ sub _reload_app_files ($self) {
         my @st = Time::HiRes::stat($p);
         $sig{$p} = join(':', $st[9] // 0, $st[7] // 0, $st[1] // 0);
     }
+    # (what a failed `require` leaves in %INC: Perl would refuse the module for good, also once it is mended)
+    delete @INC{ grep { my $mod = $_; !defined $INC{$mod} && grep { -f "$_/$mod" } @libs } keys %INC };
     my $prev = $self->{app_file_sigs};
     $self->{app_file_sigs} = \%sig;
     return 0 unless $prev;    # (the first look: what was loaded)
@@ -137,21 +139,35 @@ sub _reload_app_files ($self) {
     push @changed, grep { !exists $sig{$_} } keys %$prev;
     return 0 unless @changed;
 
-    my %is = map { $_ => 1 } @changed;
-    if ($is{$json} && $cfg->can('reload')) {
-        $cfg->reload;
-    }
-    # Modules of the app that changed: out of %INC and required again
-    for my $mod (sort keys %INC) {
-        my $file = $INC{$mod};
-        next unless defined($file) && !ref($file) && $file =~ /\.pm\z/i && $is{ File::Spec->canonpath($file) };
+    # Until all of it has worked, the changed files stay changed: the next request tries again, and shows the error again
+    return 1 if eval { $self->_reload_changed({ map { $_ => 1 } @changed }, $json); 1 };
+    my $err = $@;
+    $self->{app_file_sigs} = { %sig, map { $_ => '' } @changed };
+    die $err;
+}
+
+sub _reload_changed ($self, $is, $json) {
+    my $cfg = $self->{config};
+    $cfg->reload if $is->{$json} && $cfg->can('reload');
+    # Modules of the app that changed: out of %INC and required again. (One that failed before isn't in %INC.)
+    my $failed = $self->{failed_modules} //= {};
+    my %file   = (%$failed, map { $_ => $INC{$_} } grep { defined $INC{$_} && !ref $INC{$_} } keys %INC);
+    for my $mod (sort keys %file) {
+        my $path = $file{$mod};
+        next unless $failed->{$mod} || ($path =~ /\.pm\z/i && $is->{ File::Spec->canonpath($path) });
         delete $INC{$mod};
+        delete $failed->{$mod};
+        next unless -f $path;    # (taken away: what still uses it says so)
         local $SIG{__WARN__} = sub ($w) { warn $w unless $w =~ /\ASubroutine .* redefined/ };
-        eval { require $mod; 1 } or die $@;
+        next if eval { require $mod; 1 };
+        my $err = $@;
+        delete $INC{$mod};
+        $failed->{$mod} = $path;
+        die $err;
     }
-    $self->_run_bootstrap(1) if defined($cfg->bootstrap) && $is{ $cfg->bootstrap };
-    $self->{files} = {};    # (every .lynp file is compiled again)
-    return 1;
+    $self->_run_bootstrap(1) if defined($cfg->bootstrap) && $is->{ $cfg->bootstrap };
+    $self->{files} = {};    # (every source file is compiled again)
+    return;
 }
 
 sub _file_sig_parts ($self, $path) {

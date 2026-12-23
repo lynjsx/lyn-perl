@@ -75,7 +75,7 @@ sub complete ($all) {
     }
     $_->{transport} = 'custom' for grep { $_->{transport} eq 'Down' } @{ $studio->{mail}{messages} };
     # (a case takes any "()" on the page for a namespace that is missing; the label here is `auth();`)
-    $studio->{overview}{texts}{crudAuthLabel} =~ s/\(\)//;
+    $studio->{overview}{text}{crudAuthLabel} =~ s/\(\)//;
     # (each compiler has its own words for this)
     $_->{message} =~ s/Unclosed JSX tag <div>/<div> is never closed:/ for @{ $studio->{diagnostics}{problems} };
     return { %$all, studio => $studio };

@@ -413,7 +413,8 @@ sub _bind ($self, $sth, $params) {
     require DBI;
     for my $i (0 .. $#$params) {
         my $v = $params->[$i];
-        my $type = !_is_number($v) ? undef : "$v" =~ /\A-?\d{1,18}\z/ ? DBI::SQL_INTEGER() : DBI::SQL_DOUBLE();
+        # (PostgreSQL refuses an SQL_INTEGER of more than 32 bits)
+        my $type = !_is_number($v) ? undef : "$v" !~ /\A-?\d{1,18}\z/ ? DBI::SQL_DOUBLE() : abs($v) < 2**31 ? DBI::SQL_INTEGER() : DBI::SQL_BIGINT();
         defined($type) ? $sth->bind_param($i + 1, $v, $type) : $sth->bind_param($i + 1, $v);
     }
     return $sth->execute;

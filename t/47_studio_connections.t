@@ -218,7 +218,7 @@ subtest 'an empty database, and one that fails' => sub {
         spew("$dir/a.sqlite", 'this is no database ' x 100) if $kind eq 'broken';
         $kind eq 'refused' ? Lyn::Db->register('default', sub { die "connect to pg://me:S3cr/et\@1\@db.example failed\n" }) : Lyn::Db->connect("$dir/a.sqlite");
         for my $action (@reads) {
-            if ($kind ne 'empty' && $action =~ /\A(?:db\/tables|migrations)\z/) {
+            if ($kind ne 'empty' && $action =~ /\A(?:db\/tables|migrations|impersonation)\z/) {
                 refused($app, $action, undef, 500, $kind eq 'broken' ? qr/not a database/ : qr/connect to pg:\/\/$MASK\@db\.example failed/);
                 next;
             }
@@ -230,11 +230,13 @@ subtest 'an empty database, and one that fails' => sub {
         for my $action (qw(rbac docs)) {
             my ($status, $data, $res) = LynTest::App::admin($app, $action);
             # (whether it needs a login is a question to the database: without an answer nobody comes in)
-            is($status, $kind eq 'empty' ? 200 : 500, "$kind: the Admin Console's $action");
-            like($data->{error}, qr/not a database|connect to/, 'that says why') if $kind ne 'empty';
-            unlike($res->{body}, qr/S3cr/, 'without a password');
+            is($status, $kind eq 'empty' ? 200 : 503, "$kind: the Admin Console's $action");
+            like($data->{error}, qr/\AThe database can't be reached/, 'that says why') if $kind ne 'empty';
+            unlike($res->{body}, qr/S3cr|not a database|connect to/, 'without what the driver says');
         }
-        is(ask($app, 'GET', '/_lyn/admin')->{status}, $kind eq 'empty' ? 200 : 500, 'its page');
+        my $page = ask($app, 'GET', '/_lyn/admin');
+        is($page->{status}, $kind eq 'empty' ? 200 : 403, 'its page');
+        like($page->{body}, qr/The database can&#39;t be reached/, 'which says why') if $kind ne 'empty';
         is((studio($app, 'migrations/run', {}))[0], 500, "$kind: nothing is migrated") if $kind ne 'empty';
     }
     # lyn.json's database, whose folder can't be made: what drives it is known all the same

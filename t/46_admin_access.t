@@ -313,7 +313,7 @@ subtest 'messages without passwords' => sub {
     }
     Lyn::Db->register('default', sub { die "connect(app:S3cr/et\@1\@db.example) failed\n" });
     my ($status, $data) = admin($app, 'rbac');
-    is_deeply([ $status, $data->{ok}, $data->{error} ], [ 500, JSON::PP::false, "connect($mask\@db.example) failed" ], 'a database that can\'t be opened isn\'t an empty one');
+    is_deeply([ $status, $data->{ok}, $data->{error} ], [ 503, JSON::PP::false, "The database can't be reached, so Lyn can't check who may use this console. The server's terminal or log has the details." ], 'a database that can\'t be opened isn\'t an empty one');
 };
 
 subtest 'accounts' => sub {

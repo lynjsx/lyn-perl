@@ -838,8 +838,10 @@ sub _inject_document_head_and_scripts ($self, $html, $ctx, $page_snap, $layouts)
     if (@$layouts) {
         push @metas, qq{<meta name="lyn-layouts" content="} . join(',', @$layouts) . qq{">};
     }
-    if (Lyn::Permissions->is_active || grep { $_ eq 'is_allowed' } @{ $ctx->used_pl }) {
-        my $eff = Lyn::Permissions::effective_permissions($ctx->user);
+    # (a page that asks for no permission doesn't fail with the database: its browser code then has none)
+    my $active = eval { Lyn::Permissions->is_active } // 1;
+    if ($active || grep { $_ eq 'is_allowed' } @{ $ctx->used_pl }) {
+        my $eff = eval { Lyn::Permissions::effective_permissions($ctx->user) } // [];
         my $pjson = Lyn::Runtime::Helpers::_lyn_attr(encode_json($eff));
         push @metas, qq{<meta name="lyn-permissions" content="$pjson">};
     }

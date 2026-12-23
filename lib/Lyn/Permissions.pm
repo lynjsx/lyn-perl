@@ -47,13 +47,17 @@ sub _now_ts () {
     return strftime('%Y-%m-%d %H:%M:%S', gmtime);
 }
 
+# Whether the app's database holds the roles. One that can't be reached is an error, not "no database": a change would go to
+# this process's memory, be answered with success and be lost, and a role taken away would still be there afterwards.
 sub _use_db () {
     return 0 unless Lyn::Db->has_connection;
-    my $conn = eval { Lyn::Db->connection };
-    return 0 unless $conn;
+    my $conn = Lyn::Db->connection;
     return 0 if $conn->driver eq 'sqlite_cli' && ($conn->path // '') eq ':memory:';
     return 1;
 }
+
+# (dies when the database can't say; Lyn::Db->has_table would say no)
+sub _has_table ($name) { return Lyn::Db->connection->find_table($name) }
 
 # -----------------------------------------------------------------------------
 # Programmatic registration, overrides, cache & reset
@@ -263,7 +267,7 @@ sub is_active {
 
 sub has_tables {
     return 0 unless _use_db();
-    return (Lyn::Db->has_table(TABLE_ROLES) && Lyn::Db->has_table(TABLE_ROLE_PERMISSIONS)) ? 1 : 0;
+    return (_has_table(TABLE_ROLES) && _has_table(TABLE_ROLE_PERMISSIONS)) ? 1 : 0;
 }
 
 sub ensure_tables {
@@ -288,7 +292,7 @@ sub ensure_tables {
         TABLE_USER_ROLES,       "id $id, user_id $key NOT NULL, role_id $ref NOT NULL, UNIQUE(user_id, role_id)",
     );
     while (my ($table, $columns) = splice @tables, 0, 2) {
-        next if $conn->has_table($table);
+        next if $conn->find_table($table);
         eval { $conn->execute("CREATE TABLE $table ($columns)"); 1 } or do {
             my $err = $@;
             die $err unless $conn->has_table($table);    # (another process made it just now)
@@ -470,7 +474,7 @@ sub discover_in_project {
     }
 
     # 4. Custom DB-stored (or in-memory) permission objects
-    if (_use_db() && Lyn::Db->has_table(TABLE_PERMISSIONS)) {
+    if (_use_db() && _has_table(TABLE_PERMISSIONS)) {
         my $rows = Lyn::Db->table(TABLE_PERMISSIONS)->order_by('perm_key', 'ASC')->get;
         for my $row (@$rows) {
             my $k = normalize_key($row->{perm_key} // '');
@@ -650,9 +654,9 @@ sub list_roles {
         return [] unless has_tables();
         my $roles   = Lyn::Db->table(TABLE_ROLES)->order_by('name', 'ASC')->get;
         my $rp_rows = Lyn::Db->table(TABLE_ROLE_PERMISSIONS)->get;
-        my $gr_rows = Lyn::Db->has_table(TABLE_GROUP_ROLES) ? Lyn::Db->table(TABLE_GROUP_ROLES)->get : [];
+        my $gr_rows = _has_table(TABLE_GROUP_ROLES) ? Lyn::Db->table(TABLE_GROUP_ROLES)->get : [];
 
-        my %is_group = map { $_->{id} => 1 } Lyn::Db->has_table(TABLE_GROUPS) ? @{ Lyn::Db->table(TABLE_GROUPS)->select('id')->get } : ();
+        my %is_group = map { $_->{id} => 1 } _has_table(TABLE_GROUPS) ? @{ Lyn::Db->table(TABLE_GROUPS)->select('id')->get } : ();
         my (%perms_by_role, %groups_by_role);
         for my $rp (@$rp_rows) {
             push @{ $perms_by_role{ int($rp->{role_id}) } }, $rp->{permission_key} // '';
@@ -911,10 +915,10 @@ sub list_user_groups {
     my %roles_by_id = map { $_->{id} => $_ } @{ list_roles() };
 
     if (_use_db()) {
-        return [] unless Lyn::Db->has_table(TABLE_GROUPS);
+        return [] unless _has_table(TABLE_GROUPS);
         my $groups  = Lyn::Db->table(TABLE_GROUPS)->order_by('name', 'ASC')->get;
-        my $gr_rows = Lyn::Db->has_table(TABLE_GROUP_ROLES)   ? Lyn::Db->table(TABLE_GROUP_ROLES)->get   : [];
-        my $gm_rows = Lyn::Db->has_table(TABLE_GROUP_MEMBERS) ? Lyn::Db->table(TABLE_GROUP_MEMBERS)->get : [];
+        my $gr_rows = _has_table(TABLE_GROUP_ROLES)   ? Lyn::Db->table(TABLE_GROUP_ROLES)->get   : [];
+        my $gm_rows = _has_table(TABLE_GROUP_MEMBERS) ? Lyn::Db->table(TABLE_GROUP_MEMBERS)->get : [];
 
         my (%rids_by_g, %mids_by_g);
         for my $gr (@$gr_rows) {
@@ -1224,7 +1228,7 @@ sub inspect_user {
     my $pw_col  = Lyn::Auth->password_column;
     my $user;
 
-    if (_use_db() && Lyn::Db->has_table(Lyn::Auth->table_name)) {
+    if (_use_db() && _has_table(Lyn::Auth->table_name)) {
         my $row = Lyn::Db->table(Lyn::Auth->table_name)->where($id_col, $user_id)->first;
         if (CORE::defined($row) && ref($row) eq 'HASH') {
             my %copy = %$row;
@@ -1248,7 +1252,7 @@ sub inspect_user {
         }
     }
 
-    if (_use_db() && Lyn::Db->has_table(TABLE_USER_ROLES)) {
+    if (_use_db() && _has_table(TABLE_USER_ROLES)) {
         for my $ur (@{ Lyn::Db->table(TABLE_USER_ROLES)->where('user_id', $uid_str)->get }) {
             push @{ $role_sources{ int($ur->{role_id}) } }, 'direct assignment';
         }
@@ -1319,7 +1323,7 @@ sub _user_role_ids_db ($user) {
 
     if (CORE::defined($uid) && !ref($uid) && length("$uid")) {
         my $uid_str = "$uid";
-        if (!grep { !Lyn::Db->has_table($_) } TABLE_GROUPS, TABLE_GROUP_MEMBERS, TABLE_GROUP_ROLES) {
+        if (!grep { !_has_table($_) } TABLE_GROUPS, TABLE_GROUP_MEMBERS, TABLE_GROUP_ROLES) {
             my $gm = Lyn::Db->table(TABLE_GROUP_MEMBERS)->where('user_id', $uid_str)->get;
             my @gids = map { int($_->{group_id}) } @$gm;
             # (what is left of a group that is gone gives nothing)
@@ -1329,7 +1333,7 @@ sub _user_role_ids_db ($user) {
                 push @role_ids, map { int($_->{role_id}) } @$gr;
             }
         }
-        if (Lyn::Db->has_table(TABLE_USER_ROLES)) {
+        if (_has_table(TABLE_USER_ROLES)) {
             my $ur = Lyn::Db->table(TABLE_USER_ROLES)->where('user_id', $uid_str)->get;
             push @role_ids, map { int($_->{role_id}) } @$ur;
         }

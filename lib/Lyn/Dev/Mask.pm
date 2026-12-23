@@ -50,6 +50,7 @@ sub secrets ($class, $message, $settings = $class->settings) {
     $text =~ s/^(\t[\w:]++\()[^\n]+(\) called at )/$1...$2/gm if index($text, ' called at ') >= 0;
     $text =~ s/$settings/TEXT/ge if $settings;
     $text =~ s/(\S++)/_address($1)/ge if index($text, '@') >= 0;
+    $text = $class->url($text);
     $text =~ s/\b(password|passwd|pwd)(\s*=\s*)(?:"[^"]*+"?|'[^']*+'?|[^\s;,&)]++)/$1 . $2 . TEXT/gie;
     return $text;
 }
@@ -62,14 +63,46 @@ sub _address ($word) {
     my $before = substr($word, 0, $at);
     my $scheme = index($before, '://');
     return substr($before, 0, $scheme + 3) . TEXT . substr($word, $at) if $scheme >= 0;
-    # The first colon with something behind it; not those of {"id":7,"to":"ann@x.example"}
-    return $word unless $before =~ /(?<!"):(?=.)/s;
-    my $user = substr($before, 0, $-[0]) =~ /\A(.*["'`(<\[{=,;])/s ? $1 : '';
-    return $user . TEXT . substr($word, $at);
+    # The first colon with something behind it; not one after a closing quote, as in {"id":7,"to":"ann@x.example"}
+    for (my $colon = index($before, ':'); $colon >= 0; $colon = index($before, ':', $colon + 1)) {
+        next if $colon == $at - 1 || _quote_ends(substr($before, $colon < 8 ? 0 : $colon - 8, $colon < 8 ? $colon : 8));
+        my ($user) = reverse(substr $before, 0, $colon) =~ /\A([^"'`(<\[{=,;]*+)/;
+        return substr($before, 0, $colon - length $user) . TEXT . substr($word, $at);
+    }
+    return $word;
 }
 
+# Whether a text ends with a quote that closes: one at the start, or after a sign (dsn=':secret@host'), opens
+sub _quote_ends ($text) {
+    return 0 unless $text =~ /["']\z/;
+    my $name = $text =~ s/["'\\]+\z//r;    # (also \", in JSON that is a text of other JSON)
+    return $name =~ /[^(<\[{=,;:`]\z/ ? 1 : 0;
+}
+
+# A text without the values of secret names in the queries of its addresses: /reset?token=. In an address in an address
+# too: /login?next=/reset?token=
+sub url ($class, $text) {
+    return $text if index($text, '=') < 0;
+    return $text =~ s/([?&;])([^=&;?#\s]++)=([^&;#\s]++)/$class->is_secret_name(_decoded($2)) || $class->holds_secret($3) ? "$1$2=" . TEXT : $&/ger;
+}
+
+# Whether a value of a query, or of a form's field, is an address with a secret in its own query, however often it is encoded
+sub holds_secret ($class, $value) {
+    for (1 .. 4) {
+        while ($value =~ /[?&;]([^=&;?#\s]++)=[^&;#\s]/g) {
+            return 1 if $class->is_secret_name(_decoded($1));
+        }
+        my $plain = _decoded($value);
+        return 0 if $plain eq $value;
+        $value = $plain;
+    }
+    return 1;    # (encoded more often than any program does: what it says isn't known)
+}
+
+sub _decoded ($text) { return $text =~ s/%([0-9A-Fa-f]{2})/chr hex $1/ger }
+
 # The values of the settings whose names say that they are secret, from .env files and the environment, as they are and as
-# an address has them; the longest first. (Not one of less than 4 characters: it is in every text.)
+# an address or JSON has them; the longest first. (Not one of less than 4 characters: it is in every text.)
 # As a pattern, for whoever masks many texts at once; undef when there are none
 sub settings ($class) {
     my %seen;
@@ -79,7 +112,8 @@ sub settings ($class) {
         next if $value =~ m{\A/} && -d $value;    # (a folder's path isn't secret, and the app's own is in many messages)
         my $text = Lyn::Text->chars($value);
         my $sent = Lyn::Text->bytes($text) =~ s/([^A-Za-z0-9._~-])/sprintf '%%%02X', ord $1/ger;
-        $seen{$_} = 1 for $text, $sent;
+        my $json = $text =~ s/(["\\])/\\$1/gr =~ s/\n/\\n/gr =~ s/\t/\\t/gr =~ s/\r/\\r/gr;
+        $seen{$_} = 1 for $text, $sent, $json, $json =~ s{/}{\\/}gr;
     }
     my $any = join '|', map { quotemeta } sort { length($b) <=> length($a) || $a cmp $b } keys %seen;
     return length $any ? qr/$any/ : undef;

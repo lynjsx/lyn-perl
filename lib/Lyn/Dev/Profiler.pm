@@ -248,6 +248,8 @@ sub _forget ($self, $text) {
 sub _redact_text ($self, $text) {
     $text = $self->_forget($text);
     my $masked = sub ($before, $key, $all) { return _is_sensitive($key =~ s/%([0-9A-Fa-f]{2})/chr hex $1/ger) ? $before . MASK : $all };
+    # (next=/reset?token=abc is an address with a secret of its own)
+    my $field = sub ($before, $key, $all) { return Lyn::Dev::Mask->holds_secret(substr $all, length $before) ? $before . MASK : $masked->($before, $key, $all) };
     # "password": "abc, the end may be missing
     $text =~ s/("($PART)"\s*:\s*)(?:"$PART"?|[^\s,}\]"\[{]+)/$masked->($1, $2, $&)/gse;
     # "tokens": [... or "args": [...: where it ends isn't known, and arguments go by position. All that follows goes
@@ -256,7 +258,7 @@ sub _redact_text ($self, $text) {
         $text = substr($text, 0, $+[0]) . MASK;
         last;
     }
-    $text =~ s/((?:^|[?&;\s])([^=&?;\s"<>]{1,200})=)[^&;\s"<>]+/$masked->($1, $2, $&)/ge;
+    $text =~ s/((?:^|[?&;\s])([^=&?;\s"<>]{1,200})=)[^&;\s"<>]+/$field->($1, $2, $&)/ge;
     $text =~ s/(\bname="([^"]*)"[^\r\n]*(?:\r?\n[^\r\n]+)*\r?\n\r?\n)(?:(?!\r?\n--).)+/$masked->($1, $2, $&)/gse;
     $text =~ s/(\bname="([^"]*)"[^<>]*?\s(?:value|content)=")[^"]+/$masked->($1, $2, $&)/ge;
     $text =~ s{(/_lyn/files/)[^\s"'?]+}{$1 . MASK}ge;    # (a signed link opens the file for whoever has it)
@@ -283,7 +285,8 @@ sub _sanitize ($value, $depth = 0) {
     my $text = _chars($value);
     return MASK if $text =~ /\A$HASHES\z/;
     my $kept = _mask(substr $text, 0, 65_536);
-    return length($kept) > 1024 ? substr($kept, 0, 1024) . "\x{2026}" : $kept;
+    $kept = substr($kept, 0, 1024) . "\x{2026}" if length($kept) > 1024;
+    return Lyn::Dev::Mask->holds_secret($kept) ? MASK : $kept;    # (a field can be an address with a secret, encoded)
 }
 
 # The request's body: its fields, or text

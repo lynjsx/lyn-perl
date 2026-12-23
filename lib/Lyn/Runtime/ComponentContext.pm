@@ -14,6 +14,7 @@ use Lyn::Runtime::LiveHub;
 our $CURRENT;
 
 sub new ($class, %opts) {
+    my $hub = $opts{live_hub} // Lyn::Runtime::LiveHub->global;
     return bless {
         id_seq       => 0,
         islands      => [],
@@ -21,7 +22,10 @@ sub new ($class, %opts) {
         used_modules => {},
         used_pl      => {},
         context      => $opts{context}  // Lyn::Runtime::ContextStore->new,
-        live_hub     => $opts{live_hub} // Lyn::Runtime::LiveHub->global,
+        live_hub     => $hub,
+        # What a page's live values start from: the last event before any of its code ran, for all of them. A change that
+        # comes while a value is read (here, or by a component that passes it on) is then in the first answer.
+        live_from    => $hub->cursor,
         user         => $opts{user},
         request      => $opts{request},
     }, $class;
@@ -41,6 +45,7 @@ sub next_island_id ($self) {
 
 sub context_store ($self) { $self->{context} }
 sub live_hub ($self)      { $self->{live_hub} }
+sub live_from ($self)     { $self->{live_from} }
 sub user ($self)          { $self->{user} }
 sub request ($self)       { $self->{request} }
 

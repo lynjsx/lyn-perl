@@ -18,6 +18,7 @@ use Lyn::Errors;
 use Lyn::Env;
 use Lyn::Db;
 use Lyn::Dev::ActivityStore;
+use Lyn::Dev::ErrorPage;
 use Lyn::Dev::Profiler;
 use Lyn::Studio;
 use Lyn::AdminPanel;
@@ -357,8 +358,10 @@ sub _respond ($self, $req) {
 sub _impersonate ($self, $req) {
     my $cfg = $self->{config};
     return if $req->is_impersonating || !$cfg->dev || !$cfg->studio || $cfg->is_production;
-    my $account = Lyn::Auth->impersonated_account($req) // return;
-    $req->impersonate($account) if $self->{studio}->is_developer($req);
+    my $account = eval { Lyn::Auth->impersonated_account($req) };
+    # (the account can't be read: Studio goes on without it, and the app isn't shown as somebody else)
+    die $@ if !defined $account && $@ && $req->path !~ m{\A/_lyn/studio(?:/|\z)};
+    $req->impersonate($account) if defined $account && $self->{studio}->is_developer($req);
     return;
 }
 
@@ -667,7 +670,7 @@ sub _handle_rpc ($self, $req) {
                 });
             };
             if (my $err = $@) {
-                my ($status, $body) = $self->_error_payload($err);
+                my ($status, $body) = $self->_error_payload($err, $req);
                 push @results, { ok => JSON::PP::false, status => $status, %$body };
             } else {
                 push @results, { ok => JSON::PP::true, result => $res };
@@ -752,8 +755,8 @@ sub _handle_live ($self, $req) {
 
     # SSE mode (`?stream=1`)
     if (($req->query('stream') // '') eq '1' || ($req->header('accept') // '') =~ m{text/event-stream}i) {
-        my $events = $hub->since($cursor, \@channels);
-        my $payload = Lyn::Json->encoder->utf8(1)->encode({ cursor => $hub->cursor, events => $events });
+        my ($up_to, $events) = $hub->news($cursor, \@channels);
+        my $payload = Lyn::Json->encoder->utf8(1)->encode({ cursor => $up_to, events => $events });
         my $sse = "event: batch\ndata: $payload\n\n";
         return Lyn::Http::Response->new(
             status  => 200,
@@ -775,9 +778,7 @@ sub _handle_live ($self, $req) {
         );
     }
 
-    # The cursor first: an event that comes between the two reads is in the next answer too, not lost
-    my $up_to  = $hub->cursor;
-    my $events = $hub->since($cursor, \@channels);
+    my ($up_to, $events) = $hub->news($cursor, \@channels);
     return Lyn::Http::Response->json(
         { cursor => $up_to, events => $events },
         headers => { 'ETag' => $etag, 'Cache-Control' => 'private, no-cache' },
@@ -915,8 +916,8 @@ sub _serve_static ($self, $path) {
 # Errors
 
 # Maps an exception to (status, JSON body). Lyn errors keep their status and message; anything else is an
-# internal error whose details are shown only in dev (and logged to STDERR otherwise).
-sub _error_payload ($self, $err) {
+# internal error: STDERR has its details, and so has the answer for a developer at this computer (Lyn::Dev::ErrorPage).
+sub _error_payload ($self, $err, $req) {
     if (blessed($err) && $err->isa('Lyn::ValidationError')) {
         # (also as data.errors: what an RPC error carries beyond its message, which call() gives as its error data)
         return (422, { error => $err->message, errors => $err->errors, data => { errors => $err->errors } });
@@ -926,14 +927,13 @@ sub _error_payload ($self, $err) {
         $body{data} = $err->data if defined($err->data) && $err->isa('Lyn::RateLimitError');
         return ($err->status || 500, \%body);
     }
-    my $msg = (blessed($err) && $err->can('message')) ? $err->message : "$err";
-    return (500, { error => $msg }) if $self->{config}->dev;
-    warn '[lyn] internal error: ' . Lyn::Errors::log_line($msg) . "\n";
+    Lyn::Dev::ErrorPage->log('internal error', $err);
+    return (500, Lyn::Dev::ErrorPage->details($err, $self->{config})) if Lyn::Dev::ErrorPage->is_allowed($self->{config}, $req);
     return (500, { error => 'Internal server error' });
 }
 
 sub _handle_error ($self, $err, $req) {
-    my ($status, $body) = $self->_error_payload($err);
+    my ($status, $body) = $self->_error_payload($err, $req);
     my %hdrs;
     if (blessed($err) && $err->isa('Lyn::RateLimitError') && ref($err->data) eq 'HASH' && defined $err->data->{retry_after}) {
         $hdrs{'Retry-After'} = int($err->data->{retry_after});
@@ -944,9 +944,13 @@ sub _handle_error ($self, $err, $req) {
     if ($is_api) {
         return Lyn::Http::Response->json($body, status => $status, headers => \%hdrs);
     }
+    $hdrs{'Cache-Control'} //= 'no-store' if $status >= 500;
+    if ($self->{config}->dev && !(blessed($err) && $err->isa('Lyn::RpcError'))) {
+        return Lyn::Http::Response->html($body->{exception} ? Lyn::Dev::ErrorPage->html($err, $self->{config}) : Lyn::Dev::ErrorPage->plain,
+            status => $status, headers => \%hdrs);
+    }
     my $safe = Lyn::Runtime::Helpers::_lyn_esc($body->{error});
     my $title = $status >= 500 ? "$status Error" : $status;
-    $hdrs{'Cache-Control'} //= 'no-store' if $status >= 500;
     return Lyn::Http::Response->html(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>Lyn error</title></head><body style=\"font-family:system-ui;padding:32px;background:#1e1e1e;color:#f4f4f4\"><h1>$title</h1><pre style=\"background:#111;padding:16px;border-radius:6px;overflow:auto\">$safe</pre></body></html>",
         status  => $status,

@@ -4,19 +4,26 @@ use strict;
 use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
+use Errno ();
 
 # The values read from .env files by load(), for Studio's .env view (the process environment is not in here)
 my %LOADED;
 # The ones of them that load() put into the process environment
 my %FROM_FILE;
 
+# Reads a .env file, when there is one. Dies when it can't be read: what it says (that this is production, a password) would
+# be missing without a word.
 sub load ($class, $path = '.env', %opts) {
     my $overwrite = $opts{overwrite} ? 1 : 0;
-    return {} unless defined($path) && -f $path;
-
-    open my $fh, '<:encoding(UTF-8)', $path or return {};
+    return {} unless defined $path && length $path;
+    if (!-f $path) {
+        return {} if -e _ || $!{ENOENT} || $!{ENOTDIR};
+        die "Could not read the env file $path: $!\n";
+    }
+    open my $fh, '<:encoding(UTF-8)', $path or die "Could not read the env file $path: $!\n";
     my %loaded;
     while (my $raw = <$fh>) {
+        $raw =~ s/\A\x{feff}// if $. == 1;
         $raw =~ s/^\s+|\s+$//g;
         next if $raw eq '' || $raw =~ /\A#/;
         $raw =~ s/\Aexport\s+//;
@@ -27,15 +34,18 @@ sub load ($class, $path = '.env', %opts) {
         next unless length($k);
 
         $v =~ s/^\s+|\s+$//g;
-        if ($v =~ /\A"(.*)"\z/s) {
+        # A quoted value ends at its closing quote: a comment may follow. (The second form: quotes in it that nobody escaped)
+        my $end = qr/\s*(?:#.*)?\z/;
+        if ($v =~ /\A"((?:[^"\\]|\\.)*+)"$end/ || $v =~ /\A"(.*)"$end/) {
             $v = $1;
             $v =~ s/\\n/\n/g;
             $v =~ s/\\r/\r/g;
             $v =~ s/\\t/\t/g;
             $v =~ s/\\"/"/g;
-        } elsif ($v =~ /\A'(.*)'\z/s) {
+        } elsif ($v =~ /\A'([^']*+)'$end/ || $v =~ /\A'(.*)'$end/) {
             $v = $1;
         } else {
+            $v =~ s/\A["']//;    # (one that nothing closes)
             $v =~ s/\s+#.*\z//;
             $v =~ s/\s+\z//;
         }

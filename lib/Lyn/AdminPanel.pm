@@ -26,6 +26,7 @@ use Lyn::Errors;
 use Lyn::Permissions;
 use Lyn::Runtime::ComponentContext;
 use Lyn::Runtime::ServerRegistry;
+use Lyn::Dev::ErrorPage;
 use Lyn::Http::LocalVisitor;
 use Lyn::Http::Request;
 use Lyn::Http::Response;
@@ -50,10 +51,10 @@ my %ADMIN_ROLES = map { $_ => 1 } qw(admin super superadmin super_admin owner);
 
 use constant {
     LOGIN_PER_ADDRESS => 10,     # attempts per client address in a minute
-    # Failed attempts per account in 15 minutes, from addresses that haven't signed in to it in the last 30 days: those
+    # Attempts per account in 5 minutes, from addresses that haven't signed in to it in the last 30 days: those
     # aren't held up by the others, or anybody could lock an administrator out by guessing
-    LOGIN_PER_ACCOUNT => 30,
-    ACCOUNT_WINDOW    => 900,
+    LOGIN_PER_ACCOUNT => 20,
+    ACCOUNT_WINDOW    => 300,
     KNOWN_SECONDS     => 30 * 86_400,
     MAX_LOGIN_BODY    => 65_536,
 };
@@ -154,7 +155,7 @@ sub _current_account ($panel, $data, $req) {
         return Lyn::Auth->secure_compare(_env_fingerprint(), $data->{_fp} // '') ? $data : undef;
     }
     return undef unless $src eq 'dev' && ref($panel) && $panel->_may_sign_in_quickly($req);
-    my $acc = Lyn::Auth->find_account(id => $data->{id}) // return undef;
+    my $acc = eval { Lyn::Auth->find_account(id => $data->{id}) } // return undef;    # (also while the database is down)
     return undef unless $ADMIN_ROLES{ lc(_trim($acc->{role} // '')) } && Lyn::Auth->secure_compare(_quick_fingerprint($acc), $data->{_fp} // '');
     return { %$data, %{ _normalize_user($acc) } };
 }
@@ -212,7 +213,7 @@ sub handle ($self, $req, $middleware = undef) {
             return _with_security_headers($call_err);
         }
         my $action = $sub eq '/api/login' ? '_api_login' : $sub eq '/api/dev-login' ? '_api_dev_login' : '_api_logout';
-        return _with_security_headers($self->_answer(sub { $self->$action($req) }));
+        return _with_security_headers($self->_answer($req, sub { $self->$action($req) }));
     }
 
     if (my $refused = $self->_access_error($req, $is_api)) {
@@ -838,7 +839,7 @@ sub _infer_input_type ($name, $perl_type) {
 # API Dispatch
 
 sub _handle_api ($self, $action, $req, $middleware) {
-    return $self->_answer(sub {
+    return $self->_answer($req, sub {
         return $self->_rbac_refused($req)            if $action =~ m{\Arbac(?:/|\z)} && !$self->_may_manage($req);
         return _only_get($req) // $self->_api_schema($req) if $action eq 'schema';
         return _only_get($req) // Lyn::Http::Response->json({ ok => JSON::PP::true, %{ Lyn::Dev::PortInfo->admin_docs } }) if $action eq 'docs';
@@ -852,8 +853,11 @@ sub _handle_api ($self, $action, $req, $middleware) {
     });
 }
 
+# Whether the details of an error go to this client: in development, to the developer's own computer
+sub _tells ($self, $req) { return Lyn::Dev::ErrorPage->is_allowed($self->{project}->config, $req) }
+
 # What $call answers, or its error as JSON
-sub _answer ($self, $call) {
+sub _answer ($self, $req, $call) {
     my $res = eval { $call->() };
     return $res if $res;
     my $err = $@;
@@ -861,9 +865,9 @@ sub _answer ($self, $call) {
     # (a body that isn't an object: 400, a field of the wrong type: 422; what Lyn::Permissions refuses: 422)
     my $status = blessed($err) && $err->isa('Lyn::HttpError') ? $err->status || 500
         : $msg =~ /\A(?:Invalid|Role|User group|Permission|Specify)/i ? 422 : 500;
-    if ($status == 500 && !$self->{allow_loopback_dev} && !$self->{project}->config->dev) {
-        warn '[lyn] admin console: ' . Lyn::Errors::log_line($msg) . "\n";
-        $msg = 'Internal Server Error';
+    if ($status >= 500) {
+        Lyn::Dev::ErrorPage->log('admin console', $msg);
+        $msg = 'Internal Server Error' unless $self->_tells($req);
     }
     return Lyn::Http::Response->json({ ok => JSON::PP::false, error => Lyn::Dev::Mask->error($msg) || 'Unknown error' }, status => $status);
 }
@@ -889,9 +893,9 @@ sub _api_schema ($self, $req) {
         else                           { $admin_rpcs_cnt++; }
     }
 
-    my $perm_objects = Lyn::Permissions->discover_in_project($self->{project});
-    my $roles_cnt    = scalar(@{ Lyn::Permissions->list_roles });
-    my $groups_cnt   = scalar(@{ Lyn::Permissions->list_user_groups });
+    # (0 of each while the database can't be read: the overview goes on without it)
+    my ($perms_cnt, $roles_cnt, $groups_cnt) = map { my $list = $_; scalar @{ (eval { $list->() }) // [] } }
+        sub { Lyn::Permissions->discover_in_project($self->{project}) }, sub { Lyn::Permissions->list_roles }, sub { Lyn::Permissions->list_user_groups };
 
     return Lyn::Http::Response->json({
         ok             => JSON::PP::true,
@@ -906,9 +910,9 @@ sub _api_schema ($self, $req) {
         loggedIn       => defined($user) ? JSON::PP::true : JSON::PP::false,
         loginAvailable => $self->_has_auth_backend ? JSON::PP::true : JSON::PP::false,
         user           => $user,
-        rbacAllowed    => $self->_may_manage($req) ? JSON::PP::true : JSON::PP::false,
+        rbacAllowed    => eval { $self->_may_manage($req) } ? JSON::PP::true : JSON::PP::false,
         rbacSummary    => {
-            permissions => scalar(@$perm_objects),
+            permissions => $perms_cnt,
             roles       => $roles_cnt,
             groups      => $groups_cnt,
         },
@@ -997,7 +1001,8 @@ sub _api_invoke ($self, $req, $middleware) {
             $body{data} = $err->data if defined $err->data;
             return Lyn::Http::Response->json(\%body, status => $err->status || 400);
         }
-        my $shown = $self->{allow_loopback_dev} || $self->{project}->config->dev ? Lyn::Dev::Mask->error($err) || 'Unknown error' : 'Internal Server Error';
+        Lyn::Dev::ErrorPage->log("admin console, $meta->{fn}()", $err);
+        my $shown = $self->_tells($req) ? Lyn::Dev::Mask->error($err) || 'Unknown error' : 'Internal Server Error';
         return Lyn::Http::Response->json({
             ok         => JSON::PP::false,
             status     => 500,
@@ -1233,7 +1238,7 @@ sub _api_rbac_inspect ($self, $req) {
     my $account = Lyn::Auth->find_account(id => $uid);
     my $nobody  = sub { Lyn::Http::Response->json({ ok => JSON::PP::false, error => "No user has the id " . Lyn::Text->cut($uid_raw, 200) }, status => 404) };
     # (nor is it looked for in the table then: PostgreSQL refuses to compare a number with a text)
-    return $nobody->() if !$account && $self->_has_db_users_table;
+    return $nobody->() if !$account && $self->_find_users_table;
     my $info    = Lyn::Permissions->inspect_user($account ? _account_id($account) // $uid : $uid);
     # An id no account has. Without accounts to look in, one that groups or roles were given to is somebody.
     return $nobody->() if !$account && !(@{ $info->{groups} } || @{ $info->{roles} });
@@ -1253,7 +1258,7 @@ sub _rbac_users ($self) {
     my $table  = Lyn::Auth->table_name;
     my $id_col = Lyn::Auth->id_column;
     my $pw_col = Lyn::Auth->password_column;
-    return [] unless Lyn::Db->has_connection && Lyn::Db->has_table($table);
+    return [] unless $self->_find_users_table;
     return [] unless grep { lc eq lc $id_col } @{ Lyn::Db->columns($table) };
     my $rows = Lyn::Db->table($table)->where_not_null($id_col)->order_by($id_col, 'ASC')->limit(200)->get;
     my @out;
@@ -1284,7 +1289,7 @@ sub _has_explicit_security ($self) {
 }
 
 sub _has_db_users_table ($self) {
-    return eval { Lyn::Db->has_connection && Lyn::Db->has_table(Lyn::Auth->table_name) } ? 1 : 0;
+    return eval { $self->_find_users_table } ? 1 : 0;
 }
 
 sub _has_auth_backend ($self) {
@@ -1294,7 +1299,10 @@ sub _has_auth_backend ($self) {
 sub _should_require_login ($self) {
     return $self->{require_login} if defined $self->{require_login};
     return 1 if defined($self->{ability}) || defined($self->{authenticate}) || $self->has_env_credentials;
-    # (a database that can't be asked is no answer: this dies, and nobody comes in without a login)
+    return $self->_find_users_table;    # (dies when the database can't say: "no accounts" would open the console)
+}
+
+sub _find_users_table ($self) {
     return Lyn::Db->has_connection && Lyn::Db->connection->find_table(Lyn::Auth->table_name) ? 1 : 0;
 }
 
@@ -1351,11 +1359,26 @@ sub _access_error ($self, $req, $is_api) {
     }
 
     Lyn::Auth->clear_cache;
-    my $needs_login   = eval { $self->_should_require_login };
-    if (!defined $needs_login) {
-        my $err = $@;
-        return $self->_answer(sub { die $err });
-    }
+    my $refusal;
+    return $refusal if eval { $refusal = $self->_sign_in_refusal($req, $is_api); 1 };
+    my $err = $@;
+    return $self->_accounts_unreachable($err, $is_api || _expects_json($req)) unless eval { $self->_find_users_table; 1 };
+    return $self->_answer($req, sub { die $err });
+}
+
+# Whether the console asks for a sign-in, and who has which permission, can't be told without the accounts: nobody comes in
+# until the database answers. (A guard, `authenticate`, LYN_ADMIN_PASSWORD and `require_login => 0` don't need them.)
+sub _accounts_unreachable ($self, $err, $is_api) {
+    Lyn::Dev::ErrorPage->log('admin console', $err);
+    my $reason = "The database can't be reached, so Lyn can't check who may use this console. The server's terminal or log has the details.";
+    return $is_api
+        ? Lyn::Http::Response->json({ ok => JSON::PP::false, error => $reason }, status => 503)
+        : Lyn::Http::Response->html($self->_render_forbidden_html($reason), status => 403);
+}
+
+# The answer to a client that has to sign in first or may not come in, or undef. Dies when the accounts can't be read.
+sub _sign_in_refusal ($self, $req, $is_api) {
+    my $needs_login   = $self->_should_require_login;
     my $admin_session = $self->_admin_session_user($req);
     my $auth_user     = _normalize_user($req->user // Lyn::Auth->user);
     my $active_user   = $admin_session // $auth_user;
@@ -1459,6 +1482,19 @@ sub _remember_address ($key) {
     return;
 }
 
+# The row of the users table with this email or name, or undef
+sub _account_of ($identity) {
+    my $table = Lyn::Auth->table_name;
+    my %cols  = map { lc($_) => $_ } @{ Lyn::Db->columns($table) };
+    my $row;
+    if ($cols{email}) {
+        $row = Lyn::Db->table($table)->where($cols{email}, lc($identity))->first;
+        $row = Lyn::Db->table($table)->where($cols{email}, $identity)->first if !defined($row) && $identity ne lc($identity);
+    }
+    $row = Lyn::Db->table($table)->where($cols{username}, $identity)->first if !defined($row) && $cols{username};
+    return $row;
+}
+
 sub _api_login ($self, $req) {
     if ($req->method ne 'POST') {
         return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Method Not Allowed' }, status => 405, headers => { 'Allow' => 'POST' });
@@ -1491,7 +1527,7 @@ sub _api_login ($self, $req) {
         return $too_many->($retry) unless $allowed;
     }
 
-    my $user;
+    my ($user, $has_accounts, $row);
     my %session = (_src => 'app');
     if (ref($self->{authenticate}) eq 'CODE') {
         my $res = $self->{authenticate}->($identity, $password, $req);
@@ -1515,18 +1551,11 @@ sub _api_login ($self, $req) {
             $user = { id => 'env-admin', name => $env_user, email => $env_user, role => 'admin' };
             %session = (_src => 'env', _fp => _env_fingerprint());
         }
-    } elsif ($self->_has_db_users_table) {
+    } elsif (!eval { $has_accounts = $self->_find_users_table; $row = _account_of($identity) if $has_accounts; 1 }) {
+        return $self->_accounts_unreachable($@, 1);
+    } elsif ($has_accounts) {
         my $table  = Lyn::Auth->table_name;
         my $pw_col = Lyn::Auth->password_column;
-        my %cols   = map { lc($_) => $_ } @{ Lyn::Db->columns($table) };
-        my $row;
-        if ($cols{email}) {
-            $row = Lyn::Db->table($table)->where($cols{email}, lc($identity))->first;
-            $row = Lyn::Db->table($table)->where($cols{email}, $identity)->first if !defined($row) && $identity ne lc($identity);
-        }
-        if (!defined($row) && $cols{username}) {
-            $row = Lyn::Db->table($table)->where($cols{username}, $identity)->first;
-        }
         my $stored = defined($row) ? _stored_password($row) : undef;
         if (!defined($row) || !defined($stored) || !length("$stored")) {
             # Unknown account: spend the same work as a real check (default cost), so response time does not
@@ -1609,6 +1638,7 @@ sub _api_dev_login ($self, $req) {
     unless ($self->_may_sign_in_quickly($req)) {
         return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Quick admin picker is only available on localhost in development' }, status => 403);
     }
+    return $self->_accounts_unreachable($@, 1) unless eval { $self->_find_users_table; 1 };
     my $target_id = Lyn::Dev::Body->of($req)->id // return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Specify an admin account id' }, status => 422);
     my $accounts  = $self->_dev_admin_accounts($req);
     my $picked;
@@ -1789,7 +1819,8 @@ sub _render_html ($self) {
 sub _render_login_html ($self, $req) {
     my %data = (
         studioUrl   => $self->_studio_url,
-        devAccounts => [ map { _normalize_user($_) } @{ $self->_dev_admin_accounts($req) } ],
+        # (none while the database can't be read: signing in says why)
+        devAccounts => [ map { _normalize_user($_) } @{ (eval { $self->_dev_admin_accounts($req) }) // [] } ],
     );
     # At a name such as myapp.test the quick sign-in isn't there: the page says where it is
     $data{openAtLocalhost} = JSON::PP::true if $self->_is_developer($req) && !_asks_for_this_computer($req) && $self->_has_db_users_table;

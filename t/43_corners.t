@@ -154,7 +154,7 @@ subtest 'the Admin Console: thousands of made-up names, a function that is not t
     ok((Lyn::AdminPanel::_account_attempt('ada'))[0], 'an account') for 1 .. 5;
     Lyn::AdminPanel::_account_attempt("made-up-$_") for 1 .. 10_005;
     ok((Lyn::AdminPanel::_account_attempt('eve'))[0], 'a new name is still counted after ten thousand');
-    ok((Lyn::AdminPanel::_account_attempt('ada'))[0], 'and so is the account') for 1 .. 25;
+    ok((Lyn::AdminPanel::_account_attempt('ada'))[0], 'and so is the account') for 1 .. 15;
     ok(!(Lyn::AdminPanel::_account_attempt('ada'))[0], 'whose attempts were not forgotten');
     Lyn::AdminPanel->reset_rate_limits;
     my $params = Lyn::AdminPanel::_inspect_coderef_params(sub ($a, $b = 'q}', $c = -1.5, $d = lc($a) . 'x', @rest) { return $a });

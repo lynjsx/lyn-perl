@@ -12,6 +12,7 @@ use Socket ();
 use Time::HiRes qw(time);
 
 use Lyn::Errors;
+use Lyn::Http::Response ();
 
 my %STATUS_TEXT = (
     200 => 'OK',
@@ -279,8 +280,7 @@ sub _run_app ($self, $env, $psgi) {
     for (my $i = 0; $i < @$hdrs; $i += 2) {
         my ($k, $v) = ($hdrs->[$i], $hdrs->[$i + 1] // '');
         next unless defined($k) && $k =~ /\A[!#\$%&'*+.^_`|~0-9A-Za-z-]+\z/;
-        $v =~ tr/\r\n\0//d;
-        utf8::encode($v) if $v =~ /[^\x00-\xff]/;
+        $v = Lyn::Http::Response->header_bytes($k, $v);
         $has_conn = 1 if lc($k) eq 'connection';
         $out .= "$k: $v\r\n";
     }

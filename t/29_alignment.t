@@ -349,11 +349,11 @@ subtest 'the live log keeps its last events when it rotates' => sub {
     my $dir = tempdir(CLEANUP => 1);
     my $a = Lyn::Runtime::LiveHub->new(max_events => 5)->use_directory($dir, max_bytes => 300);
     my $b = Lyn::Runtime::LiveHub->new(max_events => 5)->use_directory($dir, max_bytes => 300);
-    $a->notify('c', { n => $_ }) for 1 .. 20;
-    is($b->cursor, 20, 'the other hub sees every id');
-    is_deeply([ map { $_->{payload}{n} } @{ $b->since(15, ['c']) } ], [ 16 .. 20 ], 'and the last events');
+    my @id = map { $a->notify('c', { n => $_ })->{id} } 1 .. 20;
+    is($b->cursor, $id[19], 'the other hub sees every id');
+    is_deeply([ map { $_->{payload}{n} } @{ $b->since($id[14], ['c']) } ], [ 16 .. 20 ], 'and the last events');
     $b->notify('c', { n => 21 });
-    is_deeply([ map { $_->{payload}{n} } @{ $a->since(19, ['c']) } ], [ 20, 21 ], 'both ways');
+    is_deeply([ map { $_->{payload}{n} } @{ $a->since($id[18], ['c']) } ], [ 20, 21 ], 'both ways');
     ok(-s "$dir/events.log" < 1000, 'the log stays small');
     is((stat "$dir/events.log")[2] & 0777, 0600, 'owner-only');
 };

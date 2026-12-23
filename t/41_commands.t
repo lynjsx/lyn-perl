@@ -147,7 +147,7 @@ subtest 'components' => sub {
     ran(0, qr{\AExported shareable UI bundle: dist/ui/Tag\.lyn-ui\.json\n  Components: Tag\n\z}, 'ui:export', 'ui/components/Tag.lynp');
     ran(0, qr/Exported/, 'ui:export', 'ui/components/Tag.lynp', '--out=t ü.json', '--name=Tag', '--version=2.1.0', '--author=A "q"', '--description=D </script>', '--tags= a, ,b ');
     chdir $here or die $!;
-    my ($file) = grep { !/dist|lyn/ } glob "$dir/*.json";
+    my ($file) = grep { !m{(?:dist|lyn)[^/]*\z} } glob "$dir/*.json";
     my $bundle = JSON::PP->new->utf8->decode(slurp($file));
     is_deeply([ @$bundle{qw(version author description)}, @{ $bundle->{tags} } ], [ '2.1.0', 'A "q"', 'D </script>', 'a', 'b' ], 'what the options say') or diag explain $bundle;
     ran(1, qr/\AError: /, 'ui:export', "$dir/none.lynp");

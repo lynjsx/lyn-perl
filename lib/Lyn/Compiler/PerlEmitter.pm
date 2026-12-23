@@ -505,7 +505,7 @@ sub _emit_statement ($self, $n, $plan) {
         my $rpc_val = defined($rpc_name) ? "'$rpc_name'" : 'undef';
         my $args_val = defined($rpc_args_code) ? "[$rpc_args_code]" : '[]';
         return ("    \$$vn = ($init_code);",
-            "    \$__lyn_live{'$vn'} = { channels => [ $ch_expr ], rpc => $rpc_val, args => $args_val, cursor => (\$__lyn_ctx ? \$__lyn_ctx->live_hub->cursor : 0) };");
+            "    \$__lyn_live{'$vn'} = { channels => [ $ch_expr ], rpc => $rpc_val, args => $args_val, cursor => (\$__lyn_ctx ? \$__lyn_ctx->live_from : 0) };");
     }
     # Handler closures don't run on the server
     return "    $vn = sub {};" if $t eq 'handler';

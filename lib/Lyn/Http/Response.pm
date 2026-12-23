@@ -7,6 +7,7 @@ no warnings 'experimental::signatures';
 
 use JSON::PP ();
 use Lyn::Json;
+use Lyn::Text;
 
 my $JSON = Lyn::Json->encoder;
 
@@ -24,6 +25,14 @@ sub _clean_headers ($in) {
         $out{$k} = $v;
     }
     return \%out;
+}
+
+# A header's value as the bytes to send. An address goes out with every character outside ASCII percent-encoded, which is
+# how browsers read it; other values as UTF-8. (Cut to one byte, U+010A would be a line break and U+012F a slash.)
+sub header_bytes ($class, $name, $value) {
+    my $bytes = Lyn::Text->bytes($value // '') =~ tr/\r\n\0//dr;
+    $bytes =~ s/([\x80-\xff])/sprintf '%%%02X', ord $1/ge if lc($name) eq 'location';
+    return $bytes;
 }
 
 sub new ($class, %opts) {
@@ -130,14 +139,15 @@ sub cookies ($self) {
 }
 
 sub to_psgi ($self) {
-    $self->{headers} = _clean_headers($self->{headers});
+    my $clean = _clean_headers($self->{headers});
+    $self->{headers} = { map { $_ => ref($self)->header_bytes($_, $clean->{$_}) } keys %$clean };
     my @hdr_list;
     my $has_cl = 0;
     for my $k (sort keys %{ $self->{headers} }) {
         $has_cl = 1 if lc($k) eq 'content-length';
         push @hdr_list, $k, $self->{headers}{$k};
     }
-    push @hdr_list, 'Set-Cookie', $_ for map { _clean_headers({ c => $_ })->{c} } @{ $self->{cookies} // [] };
+    push @hdr_list, 'Set-Cookie', $_ for map { ref($self)->header_bytes('Set-Cookie', $_) } @{ $self->{cookies} // [] };
     my $raw = $self->{body};
     utf8::encode($raw) if utf8::is_utf8($raw);
     push @hdr_list, 'Content-Length', length($raw) unless $has_cl;

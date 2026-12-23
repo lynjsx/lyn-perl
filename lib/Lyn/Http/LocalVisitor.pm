@@ -20,8 +20,10 @@ use Socket ();
 # Headers in which proxies name the visitor's address, in the order they are looked at
 my @ADDRESS_HEADERS = qw(x-forwarded-for x-real-ip cf-connecting-ip cf-connecting-ipv6 true-client-ip x-client-ip
     x-cluster-client-ip fly-client-ip fastly-client-ip);
-# Names that end in one count too: X-Original-Forwarded-For, or a broken line that a server joined to the next one
-my $ADDRESS_HEADER = do { my $names = join '|', 'forwarded-for', @ADDRESS_HEADERS; qr/(?:$names)\z/ };
+# Names that end like one count too: X-Original-Forwarded-For, or a broken line that a server joined to the next one
+my $ADDRESS_HEADER = qr/(?:forwarded-for|real-ip|connecting-ip|connecting-ipv6|client-ip)\z/;
+# What a proxy adds without saying for whom
+my $PROXY_HEADER = qr/\A(?:via|forwarded|x-forwarded-.*|x-original-host)\z/;
 
 # Whether $req (a Lyn::Http::Request) was sent from this computer. The peer is the address that connected, never one
 # from a header; without one, nobody knows who it is.
@@ -36,20 +38,24 @@ sub remote_header ($class, $req) {
     my @sent = map { [ @$_[ 0, 1 ], $class->header_name($_->[0]) ] } (map { [ $_, $headers->{$_} ] } sort keys %$headers), @{ $req->other_headers };
     my %rank = map { $ADDRESS_HEADERS[$_] => $_ } 0 .. $#ADDRESS_HEADERS;
     @sent = sort { ($rank{ $a->[2] } // 99) <=> ($rank{ $b->[2] } // 99) } @sent;    # (stable: a refusal names the same one each time)
+    @sent = grep { defined $_->[1] && $_->[1] =~ /[^ \t]/ } @sent;
     my $host = $class->host_name($headers->{host});
-    for my $header (@sent) {
+    my $said = 0;    # (whether a header names an address)
+    my $elsewhere = sub ($header) {
         my ($name, $value, $key) = @$header;
-        next unless defined $value && $value =~ /[^ \t]/;
-        my $remote = $name =~ /\s/ ? 1    # no header has such a name: a server made one of a folded line and the next header
-            : $key eq 'forwarded' ? _forwarded_elsewhere($class, $value, $host)
-            : $key =~ $ADDRESS_HEADER ? (grep { !_is_local_hop($class, $_) } split /,/, $value)
-            # A tunnel that asks for localhost here tells the name the visitor used
-            : $key eq 'x-forwarded-host' || $key eq 'x-original-host' ? (grep { _is_other_host($class, $_, $host) } split /,/, $value)
-            : $key eq 'cf-ray' || $key eq 'cdn-loop';    # (only a content network sends these)
-        next unless $remote;
-        return join('-', map { ucfirst } split /-/, $key) . ': ' . substr($value, 0, 100) =~ s/[^\x20-\x7e]/?/gr;
-    }
-    return undef;
+        return 1 if $name =~ /\s/;    # no header has such a name: a server made one of a folded line and the next header
+        return _forwarded_elsewhere($class, $value, $host, \$said) if $key eq 'forwarded';
+        # A tunnel that asks for localhost here tells the name the visitor used
+        return scalar grep { _is_other_host($class, $_, $host) } split /,/, $value if $key eq 'x-forwarded-host' || $key eq 'x-original-host';
+        return $key eq 'cf-ray' || $key eq 'cdn-loop' unless $key =~ $ADDRESS_HEADER;    # (only a content network sends these)
+        $said = 1;
+        return scalar grep { !_is_local_hop($class, $_) } split /,/, $value;
+    };
+    my ($found) = grep { $elsewhere->($_) } @sent;
+    # Through a proxy that doesn't say for whom: nobody knows who that is
+    ($found) = grep { $_->[2] =~ $PROXY_HEADER } @sent if !$found && !$said;
+    return undef unless $found;
+    return join('-', map { ucfirst } split /-/, $found->[2]) . ': ' . substr($found->[1], 0, 100) =~ s/[^\x20-\x7e]/?/gr;
 }
 
 # For a refusal: what gave it away, when a header did. Otherwise nothing.
@@ -61,29 +67,36 @@ sub reason ($class, $req) {
 # One place of a list of addresses: 192.0.2.1, 192.0.2.1:4711 or [2001:db8::1]:4711, each maybe in quotes. Anything more
 # or else ("unknown", "_hidden", two addresses) is unreadable, and counts as somewhere else.
 sub _is_local_hop ($class, $hop) {
-    $hop =~ s/\A[ \t]+|[ \t]+\z//g;
-    $hop =~ s/\A"([^"]*)"\z/$1/;
-    return 1 if $hop !~ /[^ \t]/;
+    $hop = _unquoted($hop);
+    return 1 if !length $hop;
     my $address = $hop =~ /\A(?|\[([^\[\]]+)\]|([^:\[\]]+))(?::[0-9]+)?\z/ ? $1 : $hop;
     return defined($class->address($address)) && $class->is_loopback($address);
 }
 
+# Without the spaces around it and one pair of quotes. A quote that has no other stays: that is no address, and no name.
+sub _unquoted ($text) {
+    $text =~ s/\A[ \t]+|[ \t]+\z//g;
+    $text =~ s/\A[ \t]+|[ \t]+\z//g if $text =~ s/\A"([^"]*)"\z/$1/;
+    return $text;
+}
+
 # A name in X-Forwarded-Host: this computer's, or the one the request is for, or somebody else's
 sub _is_other_host ($class, $name, $host) {
-    $name =~ s/\A[ \t]*"?|"?[ \t]*\z//g;
+    $name = _unquoted($name);
     return 0 if !length($name) || $class->is_local_host($name);
     return !defined($host) || ($class->host_name($name) // '') ne $host;
 }
 
 # `Forwarded: for=192.0.2.1;proto=https, for="[2001:db8::1]:4711"` (RFC 7239). What doesn't read like that from start to
 # end says nothing sure: a quote that a visitor left open swallows what the proxy added after it.
-sub _forwarded_elsewhere ($class, $value, $host) {
+sub _forwarded_elsewhere ($class, $value, $host, $said) {
     pos($value) = 0;
     while (pos($value) < length $value) {
         next if $value =~ /\G[ \t]*[;,]/gc || $value =~ /\G[ \t]+\z/gc;
-        $value =~ /\G[ \t]*([!#\$%&'*+.^_`|~0-9A-Za-z-]+)[ \t]*=[ \t]*("[^"\\]*"|[^ \t;,"]*)[ \t]*(?=[;,]|\z)/gc or return 1;
+        $value =~ /\G[ \t]*([!#\$%&'*+.^_`|~0-9A-Za-z-]+)[ \t]*=[ \t]*("[^"\\]*"|[^ \t;,"\\]+)[ \t]*(?=[;,]|\z)/gc or return 1;
         my ($what, $is) = (lc $1, $2);
-        return 1 if $what eq 'for' && !_is_local_hop($class, $is) || $what eq 'host' && _is_other_host($class, $is, $host);
+        $$said = 1 if $what eq 'for';
+        return 1 if $what eq 'for' && (!length(_unquoted($is)) || !_is_local_hop($class, $is)) || $what eq 'host' && _is_other_host($class, $is, $host);
     }
     return 0;
 }

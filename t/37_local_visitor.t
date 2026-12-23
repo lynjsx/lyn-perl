@@ -71,7 +71,17 @@ my %TUNNELS = (
     'a backslash in quotes'      => { Forwarded => 'for="127.0.0.1\\", for=203.0.113.9' },
     map({ ("$_, though X-Forwarded-For says 127.0.0.1" => { 'X-Forwarded-For' => '127.0.0.1', $_ => '203.0.113.9' }) }
         qw(X-Real-IP CF-Connecting-IP CF-Connecting-IPv6 True-Client-IP X-Client-IP X-Cluster-Client-IP Fly-Client-IP Fastly-Client-IP CF-Ray CDN-Loop
-            X-Original-Forwarded-For X-Envoy-Original-Forwarded-For)),
+            X-Original-Forwarded-For X-Envoy-Original-Forwarded-For X-Original-Real-IP Ali-CDN-Real-IP X-Azure-Client-IP My-Connecting-IP)),
+    # A proxy that doesn't say for whom: nobody knows who that is
+    map({ ("only $_->[0]: $_->[1]" => { @$_ }) } [ Via => '1.1 edge' ], [ 'X-Forwarded-Proto' => 'https' ], [ 'X-Forwarded-Port' => '443' ], [ 'X-Forwarded-Host' => 'localhost:8080' ],
+        [ 'X-Forwarded-Server' => 'localhost' ], [ 'X-Original-Host' => 'localhost' ], [ Forwarded => 'proto=https' ], [ Forwarded => 'host=localhost' ]),
+    'an address that is empty, and a proxy' => { 'X-Forwarded-For' => ' ', Via => '1.1 edge' },
+    'Forwarded for nobody'       => { Forwarded => 'for=""' },
+    'the same, unquoted'         => { Forwarded => 'for=;proto=http' },
+    'Forwarded for spaces'       => { Forwarded => 'for=" "' },
+    'a quote left open around a name'  => { 'X-Forwarded-For' => '127.0.0.1', 'X-Forwarded-Host' => '"localhost' },
+    'a quote closed behind a name'     => { 'X-Forwarded-For' => '127.0.0.1', 'X-Forwarded-Host' => 'localhost"' },
+    'a quote left open around an address' => { 'X-Forwarded-For' => '"127.0.0.1' },
 );
 my %LOCAL = (
     'localhost'     => { Host => 'localhost:8080', Origin => 'http://localhost:8080', 'Sec-Fetch-Site' => 'same-origin' },
@@ -82,7 +92,7 @@ my %LOCAL = (
     # A proxy at this computer that the developer's own browser went through
     'a local proxy' => { 'X-Forwarded-For' => '127.0.0.1', 'X-Forwarded-Host' => 'localhost:8080', 'X-Forwarded-Proto' => 'http', Via => '1.1 Caddy' },
     'two of them'   => { 'X-Forwarded-For' => '127.0.0.1, ::1', 'X-Original-Forwarded-For' => '127.0.0.1', 'X-Real-IP' => '::1' },
-    'one that names itself' => { 'X-Forwarded-Host' => 'localhost', 'X-Forwarded-Server' => 'my-mac.local' },
+    'one that names itself' => { 'X-Forwarded-For' => '127.0.0.1', 'X-Forwarded-Host' => 'localhost', 'X-Forwarded-Server' => 'my-mac.local' },
     'one that sends Forwarded' => { Forwarded => 'for="[::1]:4711";proto=http;host=localhost:8080' },
     'one that writes spaces' => { Forwarded => ' for = "127.0.0.1" ; proto=http , for=127.0.0.1 ;by="203.0.113.1", ' },
     'a list with an empty place' => { 'X-Forwarded-For' => '127.0.0.1, , ::1', 'X-Forwarded-Host' => ' , localhost' },
@@ -137,7 +147,7 @@ subtest 'who is local' => sub {
     is($V->remote_header(request(headers => { 'x-real-ip' => '203.0.113.9' })), 'X-Real-Ip: 203.0.113.9', 'what gave it away');
     is($V->remote_header(request(headers => { 'CF-Ray' => 'x', 'Fly-Client-IP' => '9.9.9.9', 'X-Real-IP' => '198.51.100.1', 'X-Forwarded-For' => '203.0.113.9' })), 'X-Forwarded-For: 203.0.113.9', 'always the same one first');
     # The name the app is known by, passed on by a local proxy
-    is($V->remote_header(request(headers => { Host => 'myapp.test', 'X-Forwarded-Host' => $_ })), undef, "the app's own name: $_") for 'myapp.test:443', '"MyApp.test"', 'localhost:8080';
+    is($V->remote_header(request(headers => { Host => 'myapp.test', 'X-Forwarded-For' => '" 127.0.0.1 "', 'X-Forwarded-Host' => $_ })), undef, "the app's own name: $_") for 'myapp.test:443', '"MyApp.test"', 'localhost:8080';
     ok(defined $V->remote_header(request(headers => { 'X-Forwarded-Host' => 'myapp.test' })), 'a name, and no Host to compare it with');
     is($V->remote_header(request(headers => { 'X.Forwarded.For' => '1.2.3.4' })), 'X-Forwarded-For: 1.2.3.4', 'under any name servers mix up');
     is($V->remote_header(request(other_headers => [ [ 'x_forwarded_for', '1.2.3.4' ] ])), 'X-Forwarded-For: 1.2.3.4', 'also one the server kept apart');
@@ -150,7 +160,9 @@ subtest 'who is local' => sub {
         ok(!$V->is_local(request(headers => { 'X-Forwarded-For' => $two->[0] }, other_headers => [ [ 'x_forwarded_for', $two->[1] ] ])), "also apart: @$two");
     }
     is_deeply(request(headers => { Cookie => [ 'a=1', undef, 'b=2' ], Accept => [], Host => undef })->headers, { cookie => 'a=1; b=2' }, 'headers given as lists');
-    is($V->remote_header(request(headers => { map { $_ => '203.0.113.9' } qw(X-Forwarded X-Request-Id Not-Forwarded Accept Referer X-Forwarded-Proto X-Forwarded-Port Via) })), undef, 'other headers say nothing');
+    is($V->remote_header(request(headers => { map { $_ => '203.0.113.9' } qw(X-Forwarded X-Request-Id Not-Forwarded Accept Referer X-Client-IP-Country) })), undef, 'other headers say nothing');
+    is($V->remote_header(request(headers => { Via => '1.1 x', 'X-Forwarded-For' => '127.0.0.1', 'X-Forwarded-Proto' => 'https' })), undef, 'nor a proxy that says it is for this computer');
+    is($V->remote_header(request(headers => { Via => '1.1 x', 'X-Forwarded-Proto' => 'https' })), 'Via: 1.1 x', 'one that says nothing is named');
     is($V->reason(request()), '', 'no reason without one');
     like($V->reason(request(headers => { 'X-Real-IP' => "1.1 x\n\e[31m" . 'é' x 5000 })), qr/\(X-Real-Ip: 1\.1 x\?\?\[31m\?+\): open it at localhost/, 'a reason is plain text');
     ok(length($V->reason(request(headers => { 'X-Real-IP' => '9' x 5000 }))) < 300, 'and short');

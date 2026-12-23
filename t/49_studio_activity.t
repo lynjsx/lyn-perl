@@ -318,7 +318,7 @@ subtest 'every message Studio shows is without passwords' => sub {
     is($data->{jobs}[0]{lastError} =~ s/\s+\z//r, "Can't reach redis://$MASK\@cache.example:6379/0 with $MASK", 'a job that waits');
     is_deeply([ @{ $data->{failed}[0] }{qw(exception_class error_message)} ], [ 'My::Error', "Can't reach redis://$MASK\@cache.example:6379/0" ], 'a failed one');
     my ($progress) = grep { $_->{name} eq 'fails' } @{ $data->{progress} };
-    is($progress->{message}, "asks redis://$MASK\@cache.example:6379/0", 'what a job says of itself');
+    is($progress->{message} =~ s/\s+\z//r, "Failed: My::Error: Can't reach redis://$MASK\@cache.example:6379/0", 'what a job says of itself');
     $clean->('live events of jobs', { body => JSON::PP->new->utf8->encode([ map { $_->{lastError} // () } @{ $data->{jobs} } ]) });
 
     # The cache

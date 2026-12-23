@@ -460,7 +460,7 @@ sub _dispatch ($self, $req) {
     }
 
     # 8. Static files from `public/`
-    if ($method eq 'GET' || $method eq 'HEAD') {
+    if (($method eq 'GET' || $method eq 'HEAD') && !$self->{not_static}{$path}) {
         my $static_res = $self->_serve_static($path);
         return $static_res if defined $static_res;
     }
@@ -470,6 +470,9 @@ sub _dispatch ($self, $req) {
         my ($route, $params) = $self->{project}->match_page($path);
         my ($props, $bad) = $route ? $self->_page_props($route, $params, $req) : ();
         if ($route && ($props || defined $bad)) {
+            # public/ was asked first and has no file here. Outside development that is asked once for each address a
+            # page names in full (/about, not /posts/7): such a file comes with a deploy, not in between.
+            $self->{not_static}{$path} = 1 if $route->{pattern} eq $path && (!$self->{config}->dev || $self->{config}->is_production);
             $req->{_lyn_route} = { kind => 'page', pattern => $route->{pattern}, handler => $route->{comp}, params => $params };
             if (my $deny = $self->_page_guard($route, $req)) {
                 return $deny;

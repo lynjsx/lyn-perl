@@ -890,11 +890,9 @@ sub _inject_document_head_and_scripts ($self, $html, $ctx, $page_snap, $layouts)
     if (@$layouts) {
         push @metas, qq{<meta name="lyn-layouts" content="} . join(',', @$layouts) . qq{">};
     }
-    # (a page that asks for no permission doesn't fail with the database: its browser code then has none)
-    my $eff = eval {
-        Lyn::Permissions->is_active || (grep { $_ eq 'is_allowed' } @{ $ctx->used_pl })
-            ? Lyn::Permissions::effective_permissions($ctx->user) : 0;
-    };
+    # Only the browser code of a page that asks for a permission reads the list: others don't look for the roles.
+    # (Such a page doesn't fail with the database: its browser code then has no permission)
+    my $eff = eval { (grep { $_ eq 'is_allowed' } @{ $ctx->used_pl }) ? Lyn::Permissions::effective_permissions($ctx->user) : 0 };
     if (!defined $eff) {
         _say_once_a_minute($@);
         $eff = [];

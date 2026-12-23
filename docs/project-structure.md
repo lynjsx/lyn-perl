@@ -152,6 +152,9 @@ Some rules of the development tools became stricter in the version that brought 
 - **CRUD pages that `lynp make:crud` wrote before** send every column of the table to the browser, and show and change
   columns such as `password_hash` and `role`. If yours is for a table that has them, make it again with `--force`, or
   change `SELECT *` in its list function to the columns of the page and take the others out of `$columns` and `@columns`.
+  If its ids go beyond 9007199254740991, make it again too: Delete on 9007199254740993 deleted the row 9007199254740992.
+- **`<meta name="lyn-permissions">`** is only in pages whose browser code calls `is_allowed`. A script of your own that
+  reads it needs a component on that page that asks.
 - **Guards say yes with `1`.** The sub you pass as `guard` to `$app->admin(...)` or `$app->studio(...)` lets a request in
   only by returning `1` (or a JSON `true`). A text, a user's hash or an empty list doesn't, so a guard that forgets to
   compare something lets nobody in. Write `sub ($req) { return $req->user && $req->user->{role} eq 'admin' ? 1 : 0 }`.

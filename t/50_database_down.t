@@ -37,6 +37,7 @@ sub app (%admin) {
     Lyn::AdminPanel->reset_rate_limits;
     my $dir = app_dir(
         'ui/pages/index.lynp'  => "sub Home() { return <p>Hello</p>; }\n",
+        'ui/pages/later.lynp'  => "sub Later() { my \$n = state(0); return <button onClick={sub { \$n = 1 if is_allowed('notes.edit'); }}>Hello{\$n}</button>; }\n",
         'ui/api/admin.lynp'    => "route('/api/admin/open');\nsub open_item() { return { n => 1 }; }\n\nadmin(ability => 'reports.see');\nroute('/api/admin/report');\nsub report() { return { n => 2 }; }\n\nadmin(ability => 'audit.see');\nroute('/api/admin/audit');\nsub audit() { return { n => 3 }; }\n",
         'ui/pages/secret.lynp' => "permission('notes.read');\nsub Secret() { return <p>the secret page</p>; }\n",
         'ui/pages/asks.lynp'   => "sub Asks() { my \$n = state(0); return <main><button onClick={sub { \$n = \$n + 1 }}>{\$n}</button>{isAllowed('notes.read') ? <b>shown</b> : ''}</main>; }\n",
@@ -83,10 +84,13 @@ subtest 'the app\'s pages' => sub {
     my ($page, $said) = hushed(sub { ask($app, GET => '/') });
     is($page->{status}, 200, 'one that asks for no permission');
     like($page->{body}, qr/Hello/);
+    is($said, '', 'which does not ask the database');
+    ($page, $said) = hushed(sub { ask($app, GET => '/later', @as) });
+    is($page->{status}, 200, 'one that asks when somebody clicks');
     like($page->{body}, qr/<meta name="lyn-permissions" content="\[\]">/, 'its browser code has none');
     like($said, qr{\A\[lyn\] pages are sent without the visitor's permissions, .*: connect to pg://\S+ failed: no route to host\n\z}, 'the terminal says why');
     unlike($said, qr/S3cr/, 'without the password');
-    is((hushed(sub { ask($app, GET => '/') }))[1], '', 'once a minute');
+    is((hushed(sub { ask($app, GET => '/later', @as) }))[1], '', 'once a minute');
     ($page) = hushed(sub { ask($app, GET => '/secret', @as) });
     isnt($page->{status}, 200, 'a guarded one isn\'t shown');
     unlike($page->{body}, qr/the secret page/);

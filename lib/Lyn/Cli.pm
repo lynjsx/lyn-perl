@@ -143,6 +143,7 @@ sub _cmd_serve ($class, @argv) {
     }
     # The app's own app.psgi when it has one (its middleware, sessions...), otherwise the app as from_dir builds it
     my ($app, $config) = _serve_app($dir);
+    _keep_for_studio($config)->start if $config->dev && $config->studio && !$config->is_production;
     my $srv = Lyn::Http::DevServer->new(
         app   => $app,
         host  => $host // $config->host,
@@ -151,6 +152,13 @@ sub _cmd_serve ($class, @argv) {
     );
     $srv->run;
     return 0;
+}
+
+# What this process mails, and the tasks it runs, may stay for Studio's Activity pages (only while Studio is in use, never
+# in production: Lyn::Dev::ActivityStore)
+sub _keep_for_studio ($config) {
+    require Lyn::Dev::ActivityStore;
+    return Lyn::Dev::ActivityStore->keep_in($config->cache_dir);
 }
 
 # (app, config) for `lynp serve`: app.psgi's answer (a PSGI app or a Lyn::Http::App) when the directory has one
@@ -186,7 +194,7 @@ sub _cmd_queue_work ($class, @argv) {
         if ($a eq '--once') { $once = 1; }
         else                { $dir = $a; }
     }
-    Lyn::Project->new(Lyn::Config->load($dir))->load;
+    _keep_for_studio(Lyn::Project->new(Lyn::Config->load($dir))->load->config);
     if ($once) {
         my $ran = Lyn::Queue->work_all;
         print 'Processed ' . scalar(@$ran) . " job(s).\n";
@@ -201,16 +209,15 @@ sub _cmd_queue_work ($class, @argv) {
 
 sub _cmd_schedule_work ($class, @argv) {
     my $dir = shift @argv // '.';
-    Lyn::Project->new(Lyn::Config->load($dir))->load;
+    _keep_for_studio(Lyn::Project->new(Lyn::Config->load($dir))->load->config);
     print "Lyn Perl scheduler started (Ctrl+C to stop)...\n";
     my $last = 0;
     while (1) {
         my $minute = int(time() / 60) * 60;
         if ($minute > $last) {
             $last = $minute;
-            my $ran = eval { Lyn::Schedule->run_due($minute) };
-            if (!$ran) { warn "schedule: $@"; }
-            elsif (@$ran) { print scalar(localtime($minute)) . ': ' . join(', ', @$ran) . "\n"; }
+            my $ran = Lyn::Schedule->run_due($minute);    # (it reports what fails)
+            if (@$ran) { print scalar(localtime($minute)) . ': ' . join(', ', @$ran) . "\n"; }
         }
         sleep(1);
     }
@@ -263,11 +270,23 @@ sub _cmd_queue_retry ($class, @argv) {
 }
 
 sub _cmd_schedule_run ($class, @argv) {
-    my $dir = shift @argv // '.';
-    Lyn::Project->new(Lyn::Config->load($dir))->load;
-    my $ran = Lyn::Schedule->run_due;
-    print @$ran ? 'Ran scheduled task(s): ' . join(', ', @$ran) . "\n" : "No scheduled tasks due.\n";
-    return 0;
+    my ($pos, $flags) = _parse_flags(@argv);
+    my $dir = $pos->[0] // '.';
+    # (Studio's Run now: one task, and where to write how it ended)
+    if (defined $flags->{studio}) {
+        require Lyn::Dev::TaskRuns;
+        return Lyn::Dev::TaskRuns->supervise($flags->{studio}, sub { _scheduled_project($dir) });
+    }
+    _scheduled_project($dir);
+    my $ran = Lyn::Schedule->run_due(time(), failed => \my @failed);
+    print @$ran ? 'Ran scheduled task(s): ' . join(', ', @$ran) . "\n" : @failed ? '' : "No scheduled tasks due.\n";
+    return @failed ? 1 : 0;
+}
+
+sub _scheduled_project ($dir) {
+    my $project = Lyn::Project->new(Lyn::Config->load($dir))->load;
+    _keep_for_studio($project->config);
+    return $project;
 }
 
 sub _cmd_check ($class, @argv) {

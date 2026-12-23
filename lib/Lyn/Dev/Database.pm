@@ -11,31 +11,75 @@ no warnings 'experimental::signatures';
 use IPC::Open3 ();
 use JSON::PP ();
 use POSIX ();
+use Scalar::Util ();
 use Symbol ();
 use Time::HiRes ();
 use Lyn::Db;
+use Lyn::Errors;
 use Lyn::Json;
 
 use constant {
     MAX_SAFE_INTEGER => 9_007_199_254_740_991,    # what a browser's numbers hold exactly
+    NO_READ_ONLY     => 'Not run, because this database has no read-only mode. To run it anyway, enable "Allow write queries"',
 };
 our $QUERY_SECONDS = 30;    # (tests shorten it)
 
-# The app's Lyn::Dev::Database: its default connection, or the only one it has under another name. undef without one.
-sub open ($class) {
-    my $name = $class->connection_name // return undef;
-    return bless { conn => Lyn::Db->connection($name) }, $class;
+our $OPEN_SECONDS  = 5;
+
+# A connection of the app's as a Lyn::Dev::Database: the one with this name, its default connection, or the only one it has
+# under another name. undef without one. A connection that isn't open yet is opened as the app opens it, and dies when that
+# takes longer than 5 seconds.
+sub open ($class, $name = undef) {
+    $name //= $class->connection_name // return undef;
+    my $conn = exists $Lyn::Db::CONNECTIONS{$name} ? Lyn::Db->connection($name) : _in_time(sub { Lyn::Db->connection($name) });
+    die "The connection \"$name\" isn't a Lyn::Db connection\n" unless Scalar::Util::blessed($conn) && $conn->can('dialect');
+    return bless { conn => $conn, name => $name }, $class;
 }
 
+# The name of the connection used when none is asked for
 sub connection_name ($class) {
     return 'default' if Lyn::Db->has_connection;
-    my %names = map { $_ => 1 } keys %Lyn::Db::CONNECTIONS, keys %Lyn::Db::FACTORIES;
-    return keys(%names) == 1 ? (keys %names)[0] : undef;
+    my @names = _names();
+    return @names == 1 ? $names[0] : undef;
 }
+
+sub _names () {
+    my %names = map { $_ => 1 } keys %Lyn::Db::CONNECTIONS, keys %Lyn::Db::FACTORIES;
+    return sort keys %names;
+}
+
+# Every connection, the default one first: [{ name, driver }]. None is opened for it, so the driver of one that isn't
+# open yet isn't known (undef), but for the database of lyn.json.
+sub connections ($class) {
+    my $default = $class->connection_name // '';
+    return [ map {
+        my $conn = $Lyn::Db::CONNECTIONS{$_};
+        +{ name => $_, driver => $conn && $conn->can('dialect') ? _driver($conn) : $_ eq 'default' && Lyn::Db->is_project_database ? 'sqlite' : undef };
+    } sort { ($b eq $default) <=> ($a eq $default) || $a cmp $b } _names() ];
+}
+
+# Runs $open, but not for ever: a driver that waits in C code for a server isn't stopped by an ordinary alarm
+sub _in_time ($open) {
+    return $open->() if $^O eq 'MSWin32';
+    my $late = POSIX::SigAction->new(sub { die "The database didn't answer within $OPEN_SECONDS seconds\n" }, POSIX::SigSet->new(POSIX::SIGALRM()));
+    $late->safe(0);
+    my $was = POSIX::SigAction->new;
+    POSIX::sigaction(POSIX::SIGALRM(), $late, $was);
+    my $left = alarm $OPEN_SECONDS;
+    my $conn = eval { $open->() };
+    my $err  = $@;
+    alarm 0;
+    POSIX::sigaction(POSIX::SIGALRM(), $was);
+    alarm $left if $left;
+    die $err unless $conn;
+    return $conn;
+}
+
+sub _driver ($conn) { return { pg => 'pgsql' }->{ $conn->dialect } // $conn->dialect }
 
 sub connection ($self) { return $self->{conn} }
 
-sub driver ($self) { return { pg => 'pgsql' }->{ $self->{conn}->dialect } // $self->{conn}->dialect }
+sub driver ($self) { return _driver($self->{conn}) }
 
 # The tables' names, sorted
 sub tables ($self) {
@@ -94,7 +138,7 @@ sub rows ($self, $table, $page, $per_page) {
     my $order = @key ? ' ORDER BY ' . join(', ', @key) : '';
     my $offset = ($page - 1) * $per_page;
     my $read  = $offset >= $total ? { columns => [], rows => [] }
-        : $self->read('SELECT * FROM ' . $self->_name($table) . "$order LIMIT $per_page OFFSET " . sprintf('%.0f', $offset), $per_page);
+        : $self->read('SELECT * FROM ' . $self->_name($table) . "$order LIMIT $per_page OFFSET " . sprintf('%.0f', $offset), $per_page, 1);
     return {
         items    => $self->objects($read),
         total    => $total,
@@ -107,8 +151,8 @@ sub rows ($self, $table, $page, $per_page) {
 }
 
 # Runs one reading statement (Lyn::Dev::SqlGuard->problem accepted it) on a connection that refuses writes, and keeps
-# the first $keep rows, counting the rest: { columns, rows, count }
-sub read ($self, $sql, $keep = 200) {
+# the first $keep rows, counting the rest: { columns, rows, count }. $own: the statement is Studio's
+sub read ($self, $sql, $keep = 200, $own = 0) {
     my $conn = $self->{conn};
     return $self->_cli('PRAGMA query_only = ON; ' . _one_line($sql), $keep) unless $conn->{native};
     my $dbh     = $conn->{native};
@@ -125,7 +169,12 @@ sub read ($self, $sql, $keep = 200) {
         $dbh->sqlite_progress_handler(10_000, sub { return Time::HiRes::time() > $end ? 1 : 0 }) if $dbh->can('sqlite_progress_handler');
         return _fetch($dbh, $sql, $keep);
     }
-    return _fetch($dbh, $sql, $keep) if $conn->in_transaction || $dialect eq 'other';
+    return _fetch($dbh, $sql, $keep) if $conn->in_transaction || ($dialect eq 'other' && $own);
+    if ($dialect eq 'other') {    # (a driver Lyn doesn't know: what the statement may have changed is taken back)
+        eval { $dbh->begin_work } or die Lyn::HttpError->new(NO_READ_ONLY, status => 403);
+        my $restore = Lyn::Dev::Database::Finally->new(sub { $dbh->rollback });
+        return _fetch($dbh, $sql, $keep);
+    }
     $dbh->do('SET TRANSACTION READ ONLY') if $dialect eq 'mysql';    # the next one
     $dbh->begin_work;
     my $restore = Lyn::Dev::Database::Finally->new(sub { $dbh->rollback });

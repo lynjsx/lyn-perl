@@ -105,8 +105,8 @@ $t->get('/_lyn/studio/api/routes')->assert_ok->assert_see('move_task');
 $t->get('/_lyn/studio/api/diagnostics')->assert_ok->assert_json_path('files', scalar keys %{ $t->app->project->files });
 is_deeply($t->json_body->{problems}, [], 'the taskboard example has no problems');
 $t->get('/_lyn/studio/api/profiler')->assert_ok->assert_see('/api/upload');
-$t->post_json('/_lyn/studio/api/live/notify', { channel => 'tasks', payload => { test => 1 } })->assert_status(403);
-$t->post_json('/_lyn/studio/api/live/notify', { channel => 'tasks', payload => { test => 1 } }, headers => { 'X-Lyn-Studio' => '1' })->assert_ok;
+$t->post_json('/_lyn/studio/api/live/send', { channel => 'tasks', payload => '{"test":1}' })->assert_status(403);
+$t->post_json('/_lyn/studio/api/live/send', { channel => 'tasks', payload => '{"test":1}' }, headers => { 'X-Lyn-Studio' => '1' })->assert_ok;
 
 # 8. Auth, rate_limit, dynamic route [id].lynp, and custom not_found.lynp in temp app
 {

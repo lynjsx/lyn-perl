@@ -972,6 +972,7 @@ sub check_all ($self) {
     }
     return {
         files       => scalar(@$paths),
+        checked     => $paths,
         diagnostics => \@diags,
         ok          => (@diags == 0 ? 1 : 0),
     };

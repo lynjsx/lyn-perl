@@ -13,21 +13,24 @@ no warnings 'experimental::signatures';
 # their code.
 use Lyn;
 use Lyn::Dev::Ui;
+use Lyn::Env;
 use Lyn::Json;
 
 use constant COMPONENTS_REPO => 'lynjsx/perl-components';
 
 # Every Studio section (tab.section); the page hides the ones a port leaves out
+# (no mail in production: none is kept there)
 sub studio_features ($class) {
-    return [qw(
+    return [grep { $_ ne 'activity.mail' || !Lyn::Env->is_production } qw(
         overview.summary overview.env overview.cache
         routes.pages routes.endpoints routes.rpc routes.services routes.playground
         graph
         auth.impersonation auth.matrix auth.global auth.builtin
-        db.tables db.sql db.migrations db.queue
+        activity.live activity.schedules activity.mail
+        db.tables db.sql db.migrations db.queue db.connections
         ui.catalog ui.remote ui.crud ui.export ui.install
         profiler
-        diagnostics
+        diagnostics diagnostics.files
     )];
 }
 
@@ -59,6 +62,11 @@ sub studio_text ($class) {
         dbNotConnected     => q{No database connected. Set <code>"database": "database/app.sqlite"</code> in lyn.json, or call <code>Lyn::Db-&gt;connect('database/app.sqlite')</code> in app/boot.pl.},
         queueEmpty         => q[No active or delayed jobs in queue. Dispatch jobs with <code>Lyn::Queue-&gt;dispatch('job_name', { ... })</code>.],
         queueProgressEmpty => 'No tracked progress yet. Call <code>$job-&gt;progress($percent, $message)</code> inside a job handler.',
+        liveEmpty          => q{No channels. Pages may follow the ones their components use with <code>live('orders', ...)</code>; <code>Lyn::Runtime::LiveHub-&gt;global-&gt;allow('orders')</code> in app/boot.pl lets everyone follow one.},
+        liveEventsEmpty    => q[No events yet. The app sends one with <code>live_notify('orders', { id =&gt; 1 })</code>, or <code>Lyn::Runtime::LiveHub-&gt;global-&gt;notify('orders', { id =&gt; 1 })</code> outside a component.],
+        schedulesEmpty     => q[No scheduled tasks. Add one with <code>Lyn::Schedule-&gt;daily_at('clean-up', '03:00', sub { ... })</code> in app/boot.pl.],
+        schedulesNote      => 'Due tasks run while <code>lynp schedule:work</code> runs, or when cron calls <code>lynp schedule:run</code> every minute. The dev server doesn\'t start them. A task with <code>without_overlapping =&gt; 1</code> is held back across processes only with a cache they share (<code>Lyn::Cache::FileStore</code> or <code>RedisStore</code>).',
+        mailEmpty          => q[No mail yet. Mail sent with <code>Lyn::Mail-&gt;deliver(to =&gt; '...', subject =&gt; '...', html =&gt; '...')</code> shows here; with <code>queue =&gt; 1</code> it does once <code>lynp queue:work</code> has sent it.],
         crudAuthLabel      => 'Protect with <code>auth();</code>',
         bundlePlaceholder  => '{"schema":"lyn-ui/v1","lang":"lynp","name":"MyCard","source":"sub MyCard($title) { ... }"}',
     };

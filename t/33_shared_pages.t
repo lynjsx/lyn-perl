@@ -24,14 +24,14 @@ use Lyn::Studio;
 # served is the file with only its placeholders filled in, and what differs between ports comes from the API.
 binmode Test::More->builder->$_, ':encoding(UTF-8)' for qw(output failure_output todo_output);
 
-# Copied from lyn-php (src/Dev/ui, commit ab2c55f). A change of a page is made there first; this is the one place here
+# Copied from lyn-php (src/Dev/ui, commit a04c1a2). A change of a page is made there first; this is the one place here
 # that has the checksums.
 my %HASHES = (
-    'studio.html'          => '04cc6107cf1c3238d978b1d9bfcdb471a52253e23639d1922503d72c4b33a1e2',
-    'studio-graph.js'      => '69291bbca5b3c031b65b1c10d7aaad0e07db6b8586d3515fb286b7e72dd87d3c',
-    'admin.html'           => '9db13d259400e20d6bf354fabc84efa76c0f2383d833af903db3b1ad12124925',
-    'admin-login.html'     => '6bf88d207a20a44813e0b7640e2326c5bbe7a8d5819b4a17a820387a6501e530',
-    'admin-forbidden.html' => 'c0b658c5f8856905640bf945a088e5dd4a6d3075995d7f436e794ab0940e8bcc',
+    'studio.html'          => '1af507295f019ce5d2013dccbcea52c4df0565350ab44c1b7bfd67b395355c7c',
+    'studio-graph.js'      => '7fa92d536a4584e9d39c6a51505d993c2cf44e47338fc7f1133c532c4e035125',
+    'admin.html'           => 'f9b534977f4673dbffa9e72bfd425f4fba7b3fb0e84acf7d586c30bf368269ec',
+    'admin-login.html'     => '5220f7b6c6574481085bf999c6433bf12d7172de22af5c00d9eecd8f4c4ddc14',
+    'admin-forbidden.html' => '0bed1b8ecdfe8ff33415ce8d042afc007ca486075eadeed1a5bd02b8ab32e16a',
 );
 my %PLACEHOLDERS = (
     'studio.html'          => ['__STUDIO_GRAPH_JS__'],
@@ -126,14 +126,16 @@ subtest 'what the pages ask the API for is there' => sub {
     is_deeply($ov->{framework}, $s->{framework}, 'both pages know which Lyn it is');
     is($ov->{framework}{$_->[0]}, $_->[1], "framework.$_->[0]") for [ id => 'lyn-perl' ], [ lang => 'perl' ], [ fileExt => '.lynp' ], [ runtime => 'Perl' ], [ componentsRepo => 'lynjsx/perl-components' ];
     is($ov->{framework}{runtimeVersion}, sprintf('%vd', $^V), 'framework.runtimeVersion');
-    is(scalar @{ $ov->{features} }, 24, "all of Studio's 24 sections");
+    is(scalar @{ $ov->{features} }, 29, "all of Studio's 29 sections but workflows and traces, which Lyn Perl doesn't have");
     is(scalar @{ $s->{features} }, 8, "all of the console's 8");
     for ([ 'Studio', $studio, $ov ], [ 'the console', $admin, $s ]) {
         my ($what, $page, $answer) = @$_;
         my %has = map { $_ => 1 } @{ $answer->{features} };
         my %asks = map { $_ => 1 } $page =~ /data-f="([A-Za-z.]+)"/g;
+        delete @asks{qw(activity.workflows activity.traces)};
         is_deeply([ grep { !$has{$_} } sort keys %asks ], [], "$what: every section it can show");
         my %texts = map { $_ => 1 } $page =~ /\bT\('([A-Za-z]+)'\)/g;
+        delete @texts{qw(workflowsEmpty tracesEmpty)};
         ok(scalar keys %texts, "$what has texts of the port's own");
         is_deeply([ grep { !defined $answer->{text}{$_} } sort keys %texts ], [], "$what: each is there");
         is_deeply([ grep { $answer->{text}{$_} =~ /[\x80-\x{ff}]{2}/ } sort keys %{ $answer->{text} } ], [], "$what: and is text, encoded once");

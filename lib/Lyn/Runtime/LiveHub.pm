@@ -7,6 +7,7 @@ no warnings 'experimental::signatures';
 
 use Time::HiRes qw(time);
 use Digest::SHA qw(sha1_hex);
+use Lyn::Json;
 
 our $GLOBAL;
 
@@ -154,7 +155,7 @@ sub use_directory ($self, $dir, %opts) {
 sub directory ($self) { $self->{dir} }
 
 my $JSON_LINE;
-sub _json_line () { $JSON_LINE //= do { require JSON::PP; JSON::PP->new->utf8(1)->canonical(1)->allow_nonref(1)->allow_blessed(1)->convert_blessed(1) } }
+sub _json_line () { $JSON_LINE //= Lyn::Json->encoder->utf8(1)->canonical(1)->allow_blessed(1) }
 
 sub _with_lock ($self, $cb) {
     require Fcntl;
@@ -181,7 +182,7 @@ sub _sync ($self) {
     while (defined(my $line = <$fh>)) {
         last unless $line =~ /\n\z/;    # (a line being written)
         $self->{log_pos} += length($line);
-        my $ev = eval { _json_line()->decode($line) };
+        my $ev = eval { Lyn::Json->decode_request($line, 512) };
         next unless ref($ev) eq 'HASH' && defined($ev->{id}) && $ev->{id} > $self->{cursor};
         push @{ $self->{events} }, $ev;
         $self->{cursor} = $ev->{id};
@@ -241,6 +242,16 @@ sub notify ($self, $channel, $payload = undef) {
     $self->_trim;
     return $ev;
 }
+
+# The names and patterns the app gave with allow() and authorize(), by name. (A page may follow any other channel too: it
+# gets a grant for those its own components use.)
+sub channel_names ($self) {
+    my %names = map { $_ => 1 } keys %{ $self->{allowed} }, map { $_->{pattern} } @{ $self->{authorizers} };
+    return [ sort keys %names ];
+}
+
+# The events kept, newest first
+sub kept ($self) { $self->_sync; return [ reverse @{ $self->{events} } ] }
 
 sub cursor ($self) { $self->_sync; $self->{cursor} }
 

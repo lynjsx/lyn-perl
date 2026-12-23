@@ -104,7 +104,7 @@ $t->get('/_lyn/studio')->assert_status(404);
     my $proxied = Lyn::Http::Request->new(method => 'GET', path => '/_lyn/studio/api/overview',
         remote_addr => '127.0.0.1', headers => { 'X-Forwarded-For' => '203.0.113.9' });
     is($dev->app->handle($proxied)->status, 403, '#3 Studio refuses proxied clients');
-    $dev->post_json('/_lyn/studio/api/live/notify', { channel => 'x' })->assert_status(403);
+    $dev->post_json('/_lyn/studio/api/live/send', { channel => 'x' })->assert_status(403);
 }
 
 # --- #6 RPC requires X-Lyn-Rpc and same-origin ----------------------------------------------------

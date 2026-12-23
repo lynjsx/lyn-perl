@@ -22,25 +22,28 @@ use Lyn;
 use Lyn::Auth;
 use Lyn::Cache;
 use Lyn::Db;
+use Lyn::Dev::ActivityStore;
 use Lyn::Dev::Body;
 use Lyn::Dev::Database;
+use Lyn::Dev::Mask;
 use Lyn::Dev::PortInfo;
 use Lyn::Dev::SqlGuard;
+use Lyn::Dev::TaskRuns;
 use Lyn::Dev::Ui;
 use Lyn::Env;
 use Lyn::Errors;
 use Lyn::Http::LocalVisitor;
 use Lyn::Http::Response;
+use Lyn::Json;
 use Lyn::Queue;
 use Lyn::Service;
+use Lyn::Text;
 use Lyn::Ui::UiKit;
 
 use constant {
     PREFIX    => '/_lyn/studio',
     HOSTS_ENV => 'LYN_STUDIO_HOSTS',    # names Studio answers to besides localhost and IP addresses, comma-separated
 };
-
-my $SECRET_ENV_RE = qr/(?:SECRET|TOKEN|PASSWORD|PASSWD|KEY|CREDENTIAL|AUTH|PRIVATE|DSN|DATABASE_URL)/i;
 
 # Each action: how it may be called, and what answers it
 #   read      any method
@@ -57,6 +60,7 @@ my %ACTIONS = (
     'impersonation/start' => [ mutation => '_impersonation_start' ],
     'impersonation/stop'  => [ mutation => '_impersonation_stop' ],
     'env/reveal'          => [ mutation => '_env_reveal' ],
+    'db/connections'      => [ read     => '_db_connections' ],
     'db/tables'           => [ read     => '_db_tables' ],
     'db/rows'             => [ read     => '_db_rows' ],
     'db/query'            => [ mutation => '_db_query' ],
@@ -82,10 +86,23 @@ my %ACTIONS = (
     'ui/export'           => [ mutation => '_ui_export' ],
     'ui/install'          => [ mutation => '_ui_install' ],
     'diagnostics'         => [ read     => '_diagnostics' ],
-    # Lyn Perl's own: the realtime channels (no part of the shared page shows them)
-    'live'                => [ read     => '_live' ],
-    'live/notify'         => [ mutation => '_live_notify' ],
+    # What the app sent to people is for Studio's page alone, so these are calls
+    'live'                => [ call     => '_live' ],
+    'live/send'           => [ mutation => '_live_send' ],
+    'schedules'           => [ read     => '_schedules' ],
+    'schedules/run'       => [ mutation => '_schedules_run' ],
+    'mail'                => [ call     => '_mail' ],
+    'mail/message'        => [ call     => '_mail_message' ],
+    'mail/clear'          => [ mutation => '_mail_clear' ],
 );
+
+use constant {
+    LIVE_CHANNELS => 200,
+    LIVE_EVENTS   => 50,
+    LIVE_SCANNED  => 1000,         # the channels of so many kept events are listed
+    LIVE_SHOWN    => 8 * 1024,
+    LIVE_SENT     => 64 * 1024,
+};
 
 # `guard`: a sub that gets the request and lets it in by returning 1, for Studio on a server. `allowed_hosts`: names
 # it answers to besides localhost, *.localhost and IP addresses (with a guard: the only ones, when given).
@@ -109,7 +126,7 @@ sub _json ($data, %opts) {
     });
 }
 
-sub _error ($message, $status, %headers) { return _json({ error => $message }, status => $status, headers => \%headers) }
+sub _error ($message, $status, %headers) { return _json({ error => Lyn::Dev::Mask->message($message) }, status => $status, headers => \%headers) }
 
 # ------------------------------------------------------------------------------------------------
 # Who may use it
@@ -182,6 +199,7 @@ sub _visitor_error ($self, $req) {
 sub handle ($self, $req) {
     my $refused = $self->refuse($req);
     return $refused if $refused;
+    $self->_activity->renew;    # (Studio is in use: mails and runs of tasks are kept for its Activity pages)
     my $sub = substr($req->path, length PREFIX);
     if ($sub eq '' || $sub eq '/') {
         return Lyn::Http::Response->html(Lyn::Dev::Ui->page('studio.html', __STUDIO_GRAPH_JS__ => Lyn::Dev::Ui->file('studio-graph.js')), headers => {
@@ -193,6 +211,7 @@ sub handle ($self, $req) {
     }
     return Lyn::Http::Response->text('Not Found', status => 404) unless $sub =~ s{\A/api/}{};
     my ($guard, $method) = @{ $ACTIONS{$sub} // return _error('Unknown studio endpoint', 404) };
+    return _error('Unknown studio endpoint', 404) if $sub =~ /\Amail/ && !grep { $_ eq 'activity.mail' } @{ Lyn::Dev::PortInfo->studio_features };
     my $res = $guard eq 'read' ? undef : $guard eq 'frame' ? $self->_frame_error($req)
         : $guard eq 'mutation' && $req->method ne 'POST' ? _error('Method Not Allowed', 405, Allow => 'POST') : $self->_call_error($req);
     return $res if $res;
@@ -205,12 +224,8 @@ sub _failure ($err, $status = 500) {
     return _error(_message($err), $status);
 }
 
-# An error's text without the place in Lyn's own code
-sub _message ($err) {
-    my $text = Scalar::Util::blessed($err) && $err->can('message') ? $err->message : "$err";
-    $text =~ s/ at \S[^\n]*? line \d+(?:, <[^>]*> (?:line|chunk) \d+)?\.?\s*\z//;
-    return _chars($text =~ s/\s+\z//r) || 'Unknown error';
-}
+# An error's text without the place in Lyn's own code, and without secrets
+sub _message ($err) { return Lyn::Dev::Mask->error($err) || 'Unknown error' }
 
 # A call from Studio's own page: X-Lyn-Studio, which another site can't add without a CORS preflight that Studio never
 # answers, and nothing that says it came from another site
@@ -235,10 +250,9 @@ sub _frame_error ($self, $req) {
 sub _bool ($v) { return $v ? JSON::PP::true : JSON::PP::false }
 
 # A file name or other bytes as text
-sub _chars ($bytes) {
-    return $bytes if !defined($bytes) || utf8::is_utf8($bytes) || $bytes !~ /[\x80-\xff]/;
-    return Encode::decode('UTF-8', $bytes, Encode::FB_DEFAULT());
-}
+sub _chars ($text) { return Lyn::Text->chars($text) }
+
+sub _activity ($self) { return $self->{activity} //= Lyn::Dev::ActivityStore->new($self->{project}->config->cache_dir) }
 
 # A path as the pages show it: below the project's folder
 sub _rel_path ($self, $file) {
@@ -258,7 +272,8 @@ sub _overview ($self, $req) {
     my @comps       = values %{ $proj->components };
     my $interactive = grep { $_->{meta}{interactive} } @comps;
     my $entries     = $self->{profiler}->entries;
-    my $db          = Lyn::Dev::Database->open;
+    # (a database that can't be opened or read doesn't hide the rest: its own tab says why)
+    my $db = eval { Lyn::Dev::Database->open };
     return _json({
         root                       => _chars($proj->config->root),
         navigation                 => $proj->config->navigation,
@@ -269,9 +284,8 @@ sub _overview ($self, $req) {
         pagesCount                 => scalar @{ $proj->page_routes },
         endpointsCount             => scalar @{ $proj->endpoints },
         serverFunctionsCount       => scalar @{ $proj->server_registry->callable },
-        dbConnected                => _bool($db),
+        dbConnected                => _bool(defined Lyn::Dev::Database->connection_name),
         dbDriver                   => $db ? $db->driver : undef,
-        # (a database that can't be read doesn't hide the rest: its own tab says why)
         tablesCount                => $db ? scalar @{ (eval { $db->tables }) // [] } : 0,
         recentRequests             => scalar @$entries,
         recentErrors               => scalar(grep { ($_->{status} // 0) >= 500 || defined $_->{error} } @$entries),
@@ -299,7 +313,7 @@ sub _env_rows ($self) {
     my @out;
     for my $k (sort keys %rows) {
         my $v      = $rows{$k};
-        my $secret = $k =~ $SECRET_ENV_RE;
+        my $secret = Lyn::Dev::Mask->is_secret_name($k);
         my $shown  = !$secret ? $v
                    : length($v) ? Lyn::Env->mask_middle($v)
                    : ("\x{2022}" x 8) . ' (redacted)';
@@ -490,13 +504,32 @@ sub _impersonation_stop ($self, $req) {
 
 sub _not_connected () { die Lyn::HttpError->new('Database is not connected', status => 400) }
 
+sub _db_connections ($self, $req) {
+    return _json({
+        default     => _chars(Lyn::Dev::Database->connection_name),
+        connections => [ map { { name => _chars($_->{name}), driver => $_->{driver} } } @{ Lyn::Dev::Database->connections } ],
+    });
+}
+
+# The connection a request names ($asked: '' for none), as (its name, whether it is the default one); () without any
+sub _connection ($asked) {
+    my $default = Lyn::Dev::Database->connection_name;
+    return defined($default) ? ($default, 1) : () unless length $asked;
+    my ($name) = grep { _chars($_) eq $asked } map { $_->{name} } @{ Lyn::Dev::Database->connections };
+    die Lyn::HttpError->new('No connection is called "' . substr($asked, 0, 100) . '"', status => 404) unless defined $name;
+    return ($name, defined($default) && $name eq $default ? 1 : 0);
+}
+
 sub _db_tables ($self, $req) {
-    my $db = Lyn::Dev::Database->open or return _json({ connected => JSON::PP::false, tables => [] });
+    my ($name, $is_default) = _connection($req->query('connection') // '');
+    return _json({ connected => JSON::PP::false, tables => [] }) unless defined $name;
+    my $db = Lyn::Dev::Database->open($name);
     my @tables;
-    for my $name (@{ $db->tables }) {
-        # One table that can't be read (no permission, a missing extension) doesn't hide the others
-        push @tables, eval { +{ name => $name, rows => $db->count($name), columns => $db->columns($name) } }
-            // { name => $name, rows => undef, columns => [], error => _message($@) };
+    for my $table (@{ $db->tables }) {
+        # One table that can't be read (no permission, a missing extension) doesn't hide the others. Those of another
+        # connection aren't counted: a reporting database can have tables of billions.
+        push @tables, eval { +{ name => $table, rows => $is_default ? $db->count($table) : undef, columns => $db->columns($table) } }
+            // { name => $table, rows => undef, columns => [], error => _message($@) };
     }
     return _json({ connected => JSON::PP::true, driver => $db->driver, tables => \@tables });
 }
@@ -510,18 +543,21 @@ sub _query_number ($req, $name, $default, $max) {
 }
 
 sub _db_rows ($self, $req) {
-    my $db    = Lyn::Dev::Database->open // _not_connected();
-    my $table = $req->query('table') // '';
+    my ($name) = _connection($req->query('connection') // '');
+    my $db     = Lyn::Dev::Database->open($name // _not_connected());
+    my $table  = $req->query('table') // '';
     return _error('Unknown table', 404) unless grep { $_ eq $table } @{ $db->tables };
     return _json($db->rows($table, _query_number($req, 'page', 1, 1_000_000_000), _query_number($req, 'perPage', 25, 100)));
 }
 
 sub _db_query ($self, $req) {
-    my $db    = Lyn::Dev::Database->open // _not_connected();
-    my $body  = Lyn::Dev::Body->of($req);
-    my $sql   = $body->trimmed('sql');
-    my $write = $body->exactly_true('allowWrite');
+    my $body   = Lyn::Dev::Body->of($req);
+    my $sql    = $body->trimmed('sql');
+    my $write  = $body->exactly_true('allowWrite');
+    my ($name) = _connection($body->text('connection'));
+    _not_connected() unless defined $name;
     return _error('SQL query is required', 400) unless length $sql;
+    my $db = Lyn::Dev::Database->open($name);
     utf8::encode(my $bytes = $sql);
     my $problem = Lyn::Dev::SqlGuard->problem($bytes, $db->connection->dialect);
     return _error("Not run, because $problem. To run it anyway, enable \"Allow write queries\"", 403) if defined($problem) && !$write;
@@ -537,37 +573,52 @@ sub _db_query ($self, $req) {
 
 sub _migrations_dir ($self) { return $self->{project}->config->migrations_dir }
 
-sub _migrator () { return Lyn::Db::Migrator->new((Lyn::Dev::Database->open // _not_connected())->connection) }
-
-sub _migration_rows ($self) {
-    my $dir = $self->_migrations_dir;
+sub _migration_rows ($self, $migrator) {
     return [ map { {
         migration => _chars($_->{name}),
         status    => $_->{ran} ? 'ran' : 'pending',
         batch     => defined($_->{batch}) ? 0 + $_->{batch} : undef,
         ran_at    => defined($_->{ran_at}) ? "$_->{ran_at}" : undef,
-    } } @{ _migrator()->status($dir) } ];
+    } } @{ $migrator->status($self->_migrations_dir) } ];
 }
 
 sub _migrations ($self, $req) {
-    return _json({ connected => JSON::PP::false, migrations => [] }) unless defined Lyn::Dev::Database->connection_name;
-    return _json({ connected => JSON::PP::true, directory => $self->_rel_path($self->_migrations_dir), migrations => $self->_migration_rows });
+    my ($name) = _connection($req->query('connection') // '');
+    return _json({ connected => JSON::PP::false, migrations => [] }) unless defined $name;
+    my $migrator = Lyn::Db::Migrator->new(Lyn::Dev::Database->open($name)->connection);
+    return _json({
+        connected  => JSON::PP::true,
+        directory  => $self->_rel_path($self->_migrations_dir),
+        runnable   => JSON::PP::true,
+        migrations => $self->_migration_rows($migrator),
+    });
+}
+
+# Runs or undoes migrations on the connection the request names. A process handles one request at a time, so that
+# connection can stand in for the default one: a migration that names none doesn't reach another database.
+sub _migrating ($self, $req, $key, $work) {
+    my ($name, $is_default) = _connection(Lyn::Dev::Body->of($req)->text('connection'));
+    my $conn     = Lyn::Dev::Database->open($name // _not_connected())->connection;
+    my $migrator = Lyn::Db::Migrator->new($conn);
+    my $names    = $is_default ? $work->($migrator) : Lyn::Db->with_default($conn, sub { $work->($migrator) });
+    return _json({ ok => JSON::PP::true, $key => [ map { _chars($_) } @$names ], migrations => $self->_migration_rows($migrator) });
 }
 
 sub _migrations_run ($self, $req) {
-    my $applied = _migrator()->migrate($self->_migrations_dir);
-    return _json({ ok => JSON::PP::true, applied => [ map { _chars($_) } @$applied ], migrations => $self->_migration_rows });
+    return $self->_migrating($req, applied => sub ($migrator) { $migrator->migrate($self->_migrations_dir) });
 }
 
 sub _migrations_rollback ($self, $req) {
-    my $undone = _migrator()->rollback($self->_migrations_dir);
-    return _json({ ok => JSON::PP::true, rolledBack => [ map { _chars($_) } @$undone ], migrations => $self->_migration_rows });
+    return $self->_migrating($req, rolledBack => sub ($migrator) { $migrator->rollback($self->_migrations_dir) });
 }
 
 # ------------------------------------------------------------------------------------------------
 # Queue. Lyn Perl's jobs are kept in memory or in files, not in the database, and there is one queue, "default".
 
 sub _time ($t) { return defined($t) ? int($t) : undef }
+
+# The error of a job, or what it says about itself: whole, but without secrets
+sub _said ($text) { return defined($text) ? Lyn::Dev::Mask->secrets($text) : undef }
 
 # An error's class and text, for one kept as text: "My::Error: it broke" has both
 sub _error_parts ($text) {
@@ -599,11 +650,11 @@ sub _queue ($self, $req) {
             reservedAt  => $_->{status} eq 'running' ? _time($_->{reserved_at} // $_->{updated_at}) : undef,
             reservedBy  => $_->{status} eq 'running' ? $_->{reserved_by} : undef,
             uniqueKey   => $_->{unique_key},
-            lastError   => _chars($_->{error}),
+            lastError   => _said($_->{error}),
             createdAt   => _time($_->{created_at}),
         } } @{ Lyn::Queue->jobs(50) } ],
         failed => [ map {
-            my ($class, $text) = _error_parts(_chars($_->{error} // '') =~ s/\s+\z//r);
+            my ($class, $text) = _error_parts(_said($_->{error} // '') =~ s/\s+\z//r);
             {
                 id              => $_->{id},
                 queue           => 'default',
@@ -622,9 +673,9 @@ sub _queue ($self, $req) {
             name      => _chars($_->{name}),
             status    => $_->{status},
             progress  => 0 + $_->{percent},
-            message   => _chars($_->{message} // ''),
+            message   => _said($_->{message} // ''),
             result    => $_->{result},
-            error     => _chars($_->{error}),
+            error     => _said($_->{error}),
             updatedAt => _time($_->{updated_at} // $_->{created_at}),
         } } @{ Lyn::Queue->recent_progress(25) } ],
     });
@@ -710,15 +761,19 @@ sub _profiler_clear ($self, $req) {
 }
 
 sub _diagnostics ($self, $req) {
-    my $check = $self->{project}->check_all;
+    my $check    = $self->{project}->check_all;
+    my @problems = map { {
+        message => _message($_->{message}),
+        file    => $self->_rel_path($_->{file} // ''),
+        line    => 0 + ($_->{line} // 0),
+        column  => 0 + ($_->{col} // 0),
+    } } @{ $check->{diagnostics} };
+    my %errors = map { $self->_rel_path($_) => 0 } @{ $check->{checked} };
+    $errors{$_}++ for grep { length } map { $_->{file} } @problems;
     return _json({
         files    => 0 + $check->{files},
-        problems => [ map { {
-            message => _message($_->{message}),
-            file    => $self->_rel_path($_->{file} // ''),
-            line    => 0 + ($_->{line} // 0),
-            column  => 0 + ($_->{col} // 0),
-        } } @{ $check->{diagnostics} } ],
+        checked  => [ map { { file => $_, errors => $errors{$_}, warnings => 0 } } sort { $errors{$b} <=> $errors{$a} || $a cmp $b } keys %errors ],
+        problems => \@problems,
     });
 }
 
@@ -747,7 +802,7 @@ sub _attempt ($work) {
 
 sub _ui_catalog ($self, $req) {
     $self->_refresh;
-    my $db = Lyn::Dev::Database->open;
+    my $db = eval { Lyn::Dev::Database->open };
     return _json({
         catalog => [ map { {
             name        => $_->{name},
@@ -886,18 +941,93 @@ sub _ui_crud ($self, $req) {
 }
 
 # ------------------------------------------------------------------------------------------------
-# Realtime channels
+# Activity: live events, scheduled tasks, sent mail
+
+# (`*` stands for the rest of a name in allow() and authorize())
+sub _is_pattern ($channel) { return index($channel, '*') >= 0 }
 
 sub _live ($self, $req) {
-    my $stats = $self->{project}->live_hub->stats;
-    return _json({ cursor => $stats->{cursor}, channels => $stats->{channels}, events => $stats->{recent} });
+    my $hub    = $self->{project}->live_hub;
+    my @kept   = @{ $hub->kept };
+    my @names  = map { _chars($_) } @{ $hub->channel_names };
+    my %listed = map { $_ => 1 } @names;
+    push @names, grep { !$listed{$_}++ } map { _chars($_->{channel}) } @kept[ 0 .. ($#kept < LIVE_SCANNED ? $#kept : LIVE_SCANNED - 1) ];
+    splice @names, LIVE_CHANNELS if @names > LIVE_CHANNELS;
+    splice @kept, LIVE_EVENTS    if @kept > LIVE_EVENTS;
+    my $json = Lyn::Json->encoder->canonical(1)->allow_blessed(1);
+    return _json({
+        transport => defined($hub->directory) ? 'file'   : 'memory',
+        scope     => defined($hub->directory) ? 'shared' : 'process',
+        history   => 'all',
+        payloads  => JSON::PP::true,
+        error     => undef,
+        # (pages ask for new events again and again, no connection stays open: nobody to count)
+        channels  => [ map { { name => $_, pattern => _bool(_is_pattern($_)), subscribers => undef } } @names ],
+        events    => [ map { {
+            id        => 0 + $_->{id},
+            channel   => _chars($_->{channel}),
+            event     => undef,    # (events have no names here)
+            payload   => Lyn::Text->cut_bytes($json->encode($_->{payload}), LIVE_SHOWN),
+            createdAt => defined($_->{ts}) ? int($_->{ts} / 1000) : undef,
+        } } @kept ],
+    });
 }
 
-sub _live_notify ($self, $req) {
+sub _live_send ($self, $req) {
     my $body    = Lyn::Dev::Body->of($req);
     my $channel = $body->trimmed('channel');
-    return _error('Channel required', 400) unless length $channel;
-    return _json({ ok => JSON::PP::true, event => $self->{project}->live_hub->notify($channel, $body->value('payload')) });
+    my $text    = Lyn::Text->bytes($body->text('payload'));
+    return _error('A channel is required', 400) unless length $channel;
+    return _error('"' . Lyn::Text->cut($channel, 100) . '" stands for many channels: write the name of one', 422) if _is_pattern($channel);
+    return _error('"payload" is longer than 64 KiB', 422) if length($text) > LIVE_SENT;
+    my $payload;
+    if ($text =~ /[^ \t\r\n]/) {
+        # (what can be read but not sent on isn't valid either: 1e400 is no number that JSON has)
+        eval { $payload = Lyn::Json->decode_request($text, 64); _is_finite($payload) or die; 1 } or return _error(q{"payload" isn't valid JSON}, 422);
+    }
+    $self->{project}->live_hub->notify($channel, $payload);
+    return _json({ ok => JSON::PP::true, registered => JSON::PP::true });    # (any channel can be followed: a page gets a grant)
+}
+
+sub _is_finite ($value) {
+    my @todo = ($value);
+    while (@todo) {
+        my $v = shift @todo;
+        push @todo, ref($v) eq 'HASH' ? values %$v : ref($v) eq 'ARRAY' ? @$v : ();
+        return 0 if (Lyn::Json::number_text($v) // '') eq 'null';
+    }
+    return 1;
+}
+
+sub _schedules ($self, $req) {
+    return _json({ scope => 'shared', tasks => Lyn::Dev::TaskRuns->list($self->_activity) });
+}
+
+sub _schedules_run ($self, $req) {
+    my $id = Lyn::Dev::Body->of($req)->id;
+    return _error('An id is required', 400) unless defined $id;
+    return _error('No task has this id', 404) unless Lyn::Dev::TaskRuns->find("$id");
+    return _json(Lyn::Dev::TaskRuns->run($self->{project}->config->root, "$id", !$req->is_concurrent));
+}
+
+sub _mail ($self, $req) {
+    return _json({ scope => 'shared', messages => [ map {
+        my $mail = $_;
+        +{ map { $_ => $mail->{$_} } qw(id sentAt to recipients subject transport status error) };
+    } @{ $self->_activity->mails } ] });
+}
+
+sub _mail_message ($self, $req) {
+    my $id = $req->query('id') // '';
+    return _error('An id is required', 400) unless length $id;
+    # Looked up among the kept ones: what a request sends is never part of a path
+    my ($mail) = grep { $_->{id} eq $id } @{ $self->_activity->mails };
+    return $mail ? _json($mail) : _error('This mail is no longer kept', 404);
+}
+
+sub _mail_clear ($self, $req) {
+    $self->_activity->clear_mails;
+    return _json({ ok => JSON::PP::true });
 }
 
 1;

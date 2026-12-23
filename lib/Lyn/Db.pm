@@ -46,6 +46,24 @@ sub use_project_database ($class, $path = undef) {
     return $class->register($PROJECT_DATABASE);
 }
 
+# Whether the default connection is that database
+sub is_project_database ($class) { return $PROJECT_DATABASE && ($FACTORIES{default} // 0) == $PROJECT_DATABASE ? 1 : 0 }
+
+# Runs $work with a connection in the default one's place, for code that names none (Studio runs migrations on another
+# database). What was read from one database doesn't answer for the other.
+sub with_default ($class, $conn, $work) {
+    my $done = eval {
+        local $CONNECTIONS{default} = $conn;
+        local $FACTORIES{default}   = sub { $conn };
+        _database_changed();
+        [ $work->() ];
+    };
+    my $err = $@;
+    _database_changed();
+    die $err unless $done;
+    return $done->[0];
+}
+
 sub connect ($class, $path = ':memory:', %opts) {
     my $name   = $opts{name} // 'default';
     my $native = $opts{dbh}  // $opts{native};
@@ -1047,9 +1065,17 @@ sub _statements ($sql) {
     return @out;
 }
 
+# What ran so far, read without making (or changing) the table of it
+sub _noted_so_far ($self) {
+    my $db = $self->{conn};
+    return {} unless $db->has_table('_lyn_migrations');
+    my $batch = grep({ $_ eq 'batch' } @{ $db->columns('_lyn_migrations') }) ? 'batch' : '1 AS batch';    # (see _ensure_table)
+    return { map { $_->{name} => $_ } @{ $db->query("SELECT name, applied_at, $batch FROM _lyn_migrations;") } };
+}
+
 # Each migration of the folder, and whether (and in which batch) it ran
 sub status ($self, $dir) {
-    my $done = $self->_applied;
+    my $done = $self->_noted_so_far;
     my %seen;
     my @out = map {
         $seen{ $_->{name} } = 1;

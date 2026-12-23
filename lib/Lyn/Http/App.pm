@@ -17,6 +17,7 @@ use Lyn::Project;
 use Lyn::Errors;
 use Lyn::Env;
 use Lyn::Db;
+use Lyn::Dev::ActivityStore;
 use Lyn::Dev::Profiler;
 use Lyn::Studio;
 use Lyn::AdminPanel;
@@ -236,6 +237,7 @@ sub studio ($self, %opts) {
 sub to_psgi ($self) {
     return sub ($env) {
         my $req = Lyn::Http::Request->from_psgi($env, max_body => $self->{config}->max_body_size);
+        Lyn::Dev::ActivityStore->served($self->{config}, $env);
         $req->{_lyn_psgi_secure} = 1 if lc($env->{'psgi.url_scheme'} // '') eq 'https';
         # A login made while the app started is nobody's on the web
         local $Lyn::Auth::CURRENT_USER;

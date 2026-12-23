@@ -106,7 +106,7 @@ subtest 'overview, routes, graph, services, middlewares, diagnostics' => sub {
     is($o->{serverFunctionsCount}, 1, 'server functions');
     is($o->{dbDriver}, 'sqlite', 'driver');
     is_deeply($o->{features}, Lyn::Dev::PortInfo->studio_features, 'every section');
-    is(scalar @{ $o->{features} }, 24, 'all 24 of them');
+    is(scalar @{ $o->{features} }, 29, 'all 29 of them');
     is($o->{framework}{id}, 'lyn-perl', 'the port');
     my %env = map { $_->{key} => $_ } @{ $o->{env} };
     is($env{STUDIO_T_API_KEY}{value}, "sk_l\x{2022}\x{2022}\x{2022}\x{2022}\x{2022}\x{2022}\x{2022}\x{2022}cdef", 'a secret has its middle hidden');

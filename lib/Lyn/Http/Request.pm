@@ -108,6 +108,7 @@ sub from_psgi ($class, $env, %opts) {
         user         => $env->{'lyn.user'},
         body_too_large => $too_large,
         secure       => (lc($env->{'psgi.url_scheme'} // '') eq 'https') ? 1 : 0,
+        concurrent   => $env->{'psgi.multiprocess'} || $env->{'psgi.multithread'} ? 1 : 0,
     );
 }
 
@@ -172,6 +173,9 @@ sub _in_ranges ($ip, $ranges) {
     }
     return 0;
 }
+
+# Whether the server answers other requests while this one is handled (it has several processes or threads)
+sub is_concurrent ($self) { return $self->{concurrent} ? 1 : 0 }
 
 # HTTPS as the PSGI server saw it (`psgi.url_scheme`). X-Forwarded-Proto counts only from `trusted_proxies`.
 sub is_secure ($self)      { $self->{secure} || $self->{_lyn_psgi_secure} ? 1 : 0 }

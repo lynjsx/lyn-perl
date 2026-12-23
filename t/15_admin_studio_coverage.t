@@ -45,7 +45,7 @@ subtest 'Lyn::Admin and Lyn::Studio coverage' => sub {
     my $app = Lyn::Http::App->new(root => $dir, dev => 1, studio => 1);
     my $t   = Lyn::Testing::AppTester->new(app => $app);
 
-    $t->get('/_lyn/studio/api/live', remote_addr => '127.0.0.1');
+    $t->get('/_lyn/studio/api/live', remote_addr => '127.0.0.1', headers => { 'X-Lyn-Studio' => '1' });
     is($t->status, 200, 'Studio GET /api/live returns 200');
     like($t->body, qr/"events"/, 'Studio /api/live includes events');
 

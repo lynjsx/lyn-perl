@@ -183,11 +183,11 @@ subtest 'what other databases are asked' => sub {
         is_deeply($dbh->{said}, {
             Pg      => [ 'begin', 'SET TRANSACTION READ ONLY', 'SET LOCAL statement_timeout = 30000', 'SELECT * FROM users', 'rollback' ],
             (map { $_ => [ 'SET TRANSACTION READ ONLY', 'begin', 'SELECT * FROM users', 'rollback' ] } qw(mysql MariaDB)),
-            Oracle  => ['SELECT * FROM users'],
+            Oracle  => [ 'begin', 'SELECT * FROM users', 'rollback' ],
         }->{$driver}, 'a query runs in a transaction that only reads');
         $dbh->{said} = [];
         ok(!eval { $db->read('SELECT broken'); 1 }, 'one that fails');
-        is($dbh->{said}[-1], 'rollback', 'is over too') unless $driver eq 'Oracle';
+        is($dbh->{said}[-1], 'rollback', 'is over too');
         is($db->write('DELETE FROM a; UPDATE a SET b = 1'), 4, 'a write says how many rows it changed');
         is($db->write('DELETE FROM a'), 0, 'or none');
     }

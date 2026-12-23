@@ -4,7 +4,9 @@ use strict;
 use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
+use Time::HiRes ();
 use Time::Local ();
+use Lyn::Text;
 
 our @TASKS;
 
@@ -13,6 +15,8 @@ sub tasks ($class) { \@TASKS }
 # %opts: without_overlapping => 1 (or the seconds the lock lasts, 24 hours by default): a run that starts while the
 # last one goes on, in any process sharing Lyn::Cache's store, is skipped
 sub cron ($class, $name, $expr, $cb, %opts) {
+    my $why = $class->problem($expr);
+    _say("$name will not run: $why") if defined $why;
     push @TASKS, { name => "$name", expression => "$expr", code => $cb,
         without_overlapping => $opts{without_overlapping} };
     return 1;
@@ -45,8 +49,8 @@ sub weekly ($class, $name, $cb, %opts) {
 # hour starts with `*` (every few minutes, hourly) follow the real clock, so they run in both copies of a
 # repeated hour and not at all in a skipped one.
 sub matches ($class, $expr, $epoch = time()) {
-    my @fields = split ' ', ($expr // '');
-    return 0 unless @fields == 5;
+    return 0 if defined $class->problem($expr);    # (of an expression with a part that can't be read, nothing runs)
+    my @fields = split ' ', $expr;
     $epoch = int($epoch);
     my $fixed = $fields[0] !~ /\A\*/ && $fields[1] !~ /\A\*/;
     my (undef, $min, $hour, $mday, $mon, undef, $wday) = localtime($epoch);
@@ -59,7 +63,7 @@ sub matches ($class, $expr, $epoch = time()) {
 
 sub _wall_matches ($fields, @vals) {
     for my $i (0 .. 4) {
-        return 0 unless _field_matches($fields->[$i], $vals[$i]);
+        return 0 unless _field_matches($fields->[$i], $vals[$i], $i);
     }
     return 1;
 }
@@ -113,49 +117,150 @@ sub due_tasks ($class, $epoch = time()) {
     return [ grep { $class->matches($_->{expression}, $epoch) } @TASKS ];
 }
 
-sub run_due ($class, $epoch = time()) {
+# Runs every due task and returns the names of those that ran. One that fails is reported on STDERR, and the others still
+# run (`failed => \my @names` gets the names of those).
+sub run_due ($class, $epoch = time(), %opts) {
     my @ran;
-    for my $t (@{ $class->due_tasks($epoch) }) {
-        if (my $ttl = $t->{without_overlapping}) {
-            require Lyn::Cache;
-            my $key = "schedule:running:$t->{name}";
-            next unless Lyn::Cache->add($key, $$, ttl => $ttl > 1 ? int($ttl) : 86_400);
-            my $ok = eval { $t->{code}->($epoch); 1 };
-            my $err = $@;
-            Lyn::Cache->forget($key);
-            die $err unless $ok;
-        } else {
-            $t->{code}->($epoch);
-        }
-        push @ran, $t->{name};
+    for my $task (@{ $class->due_tasks($epoch) }) {
+        my $status = $class->run_now($task, $epoch)->{status};
+        push @ran, $task->{name} if $status eq 'ran';
+        push @{ $opts{failed} }, $task->{name} if $status eq 'failed' && $opts{failed};
     }
     return \@ran;
 }
 
-# The next minute (from `$from`) in which an entry runs, or undef within a year
+# Runs one task, due or not, with its lock against overlapping. Returns { status => 'ran', 'failed' or 'skipped' (the last
+# run still goes on), durationMs, error }. In development, Studio's Schedules page is told of it.
+sub run_now ($class, $task, $epoch = time()) {
+    my $result = sub ($status, $ms, $error) { return { status => $status, durationMs => $ms, error => $error } };
+    my $locked = eval { $class->_take_lock($task) };
+    if (!defined $locked) {    # (the cache is down: whether it still runs isn't known, and the other tasks go on)
+        my $why = 'No lock against overlapping: ' . ($@ || 'the cache gave none');
+        _say("$task->{name} did not run. $why");
+        return $result->('failed', undef, $why);
+    }
+    return $result->('skipped', undef, undef) unless $locked;
+    my ($store, $keys, $run) = $INC{'Lyn/Dev/ActivityStore.pm'} ? Lyn::Dev::ActivityStore->keeping : undef;
+    if ($store) {
+        $keys = $store->task_keys(\@TASKS);
+        my ($at) = grep { $TASKS[$_] == $task } 0 .. $#TASKS;
+        $run = $store->run_started($keys->[$at]) if defined $at;
+    }
+    my $began = Time::HiRes::time();
+    my %open  = _open_transactions();
+    my $ran   = eval { $task->{code}->($epoch); 1 };
+    my $err   = $@;
+    my $ms    = 0 + sprintf('%.2f', (Time::HiRes::time() - $began) * 1000);
+    _roll_back(%open);
+    if (!$ran) {
+        $err = 'The task failed' unless ref($err) || $err =~ /\S/;
+        _say("$task->{name} failed: $err");
+    }
+    $store->run_ended($run, $ran ? 'ran' : 'failed', $ms, $ran ? undef : $err, $keys) if $store;
+    $class->give_back_lock($task);
+    return $result->($ran ? 'ran' : 'failed', $ms, $ran ? undef : $err);
+}
+
+sub _say ($text) {
+    require Lyn::Errors;
+    warn Lyn::Text->bytes('schedule: ' . Lyn::Errors::log_line(Lyn::Text->chars($text))) . "\n";
+    return;
+}
+
+sub _lock_name ($task) { return 'schedule:running:' . Lyn::Text->bytes($task->{name}) }
+
+# 1 when the task may run, 0 when another run of it still goes on
+sub _take_lock ($class, $task) {
+    my $ttl = $task->{without_overlapping} or return 1;
+    require Lyn::Cache;
+    return Lyn::Cache->add(_lock_name($task), $$, ttl => $ttl > 1 ? int($ttl) : 86_400) ? 1 : 0;
+}
+
+# Gives back the lock that the process $holder has of a task (it ended without doing so), or this process its own
+sub give_back_lock ($class, $task, $holder = undef) {
+    return unless $task->{without_overlapping};
+    require Lyn::Cache;
+    eval {
+        Lyn::Cache->forget(_lock_name($task)) if !defined($holder) || (Lyn::Cache->get(_lock_name($task)) // '') eq $holder;
+        1;
+    } or _say("$task->{name}: the lock against overlapping stays until it expires: $@");
+    return;
+}
+
+# The connections with an open transaction. One that a task began and left open is rolled back, or the next task would
+# write into it.
+sub _open_transactions () {
+    return map { $_ => 1 } grep { $Lyn::Db::CONNECTIONS{$_}{native} && $Lyn::Db::CONNECTIONS{$_}->in_transaction } keys %Lyn::Db::CONNECTIONS;
+}
+
+sub _roll_back (%before) {
+    my %open = _open_transactions();
+    for my $name (grep { !$before{$_} } keys %open) {
+        eval { $Lyn::Db::CONNECTIONS{$name}{native}->rollback; 1 } or _say("a transaction that a task left open: $@");
+    }
+    return;
+}
+
+# The next minute (after `$from`) in which an entry runs, or undef within four years (29 February). It asks matches(),
+# minute by minute, so it is what the scheduler does; a day that can't match is skipped whole.
 sub next_run ($class, $expr, $from = time()) {
-    my $t = (int($from / 60) + 1) * 60;
-    for (1 .. 366 * 24 * 60) {
-        return $t if $class->matches($expr, $t);
-        $t += 60;
+    return undef if defined $class->problem($expr);
+    my @fields = split ' ', $expr;
+    my $t   = (int($from / 60) + 1) * 60;
+    my $end = $t + 4 * 366 * 86_400;
+    while ($t <= $end) {
+        my (undef, $min, $hour, $mday, $mon, undef, $wday) = localtime($t);
+        if (_field_matches($fields[2], $mday, 2) && _field_matches($fields[3], $mon + 1, 3) && _field_matches($fields[4], $wday, 4)) {
+            return $t if $class->matches($expr, $t);
+            $t += 60;
+            next;
+        }
+        # The first minute of the next day (that day may have had 23 or 25 hours)
+        my $ahead = $t + 86_400 - $hour * 3600 - $min * 60;
+        my (undef, $late_min, $late_hour, $late_mday) = localtime($ahead);
+        $ahead -= $late_hour * 3600 + $late_min * 60 if $late_mday != $mday && $late_hour < 12;
+        $t = $ahead > $t ? $ahead : $t + 60;
     }
     return undef;
 }
 
 sub reset ($class) { @TASKS = (); return 1; }
 
-sub _field_matches ($expr, $val) {
-    for my $part (split /,/, $expr) {
-        return 1 if $part eq '*';
-        if ($part =~ /\A\*\/(\d+)\z/) {
-            return 1 if $1 > 0 && ($val % $1) == 0;
-        } elsif ($part =~ /\A(\d+)-(\d+)\z/) {
-            return 1 if $val >= $1 && $val <= $2;
-        } elsif ($part =~ /\A\d+\z/) {
-            return 1 if int($part) == $val;
+# What each field can be: minute, hour, day, month, weekday (7 is Sunday too)
+my @RANGES = ([ 0, 59 ], [ 0, 23 ], [ 1, 31 ], [ 1, 12 ], [ 0, 7 ]);
+
+# Why the scheduler can't read an expression, or undef. (What it can't read matches no minute.)
+sub problem ($class, $expr) {
+    my $shown  = 'Invalid cron expression "' . ($expr // '') . '": ';
+    my @fields = split ' ', $expr // '';
+    return $shown . 'it has ' . @fields . ' fields, not 5' unless @fields == 5;
+    for my $i (0 .. 4) {
+        my ($bad) = grep { !_values_of($_, $i) } split /,/, $fields[$i], -1;
+        return qq{$shown"$bad" isn't *, a number, a range (1-5) or a step (*/5) that this field can have} if defined $bad;
+    }
+    return undef;
+}
+
+sub _field_matches ($expr, $val, $i) {
+    for my $part (split /,/, $expr, -1) {
+        my ($first, $last, $step) = @{ _values_of($part, $i) // next };
+        for my $v ($val, $i == 4 && $val == 0 ? 7 : ()) {
+            # (steps of * count from 0: */5 in the day field is the 5th, the 10th...)
+            return 1 if $v >= $first && $v <= $last && ($v - ($part =~ /\A\*/ ? 0 : $first)) % $step == 0;
         }
     }
     return 0;
+}
+
+# The values that a part of a field stands for, as [first, last, step], or undef when it can't be read: *, */5, 7, 1-5, 1-30/5
+sub _values_of ($part, $i) {
+    my ($least, $most) = @{ $RANGES[$i] };
+    my ($first, $last, $step) = $part =~ m{\A(?:\*|([0-9]{1,9})(?:-([0-9]{1,9}))?)(?:/([0-9]{1,9}))?\z} or return undef;
+    return undef if defined($first) && !defined($last) && defined $step;    # (5/15: other readers of cron don't agree on it)
+    ($first, $last) = ($first // $least, $last // $first // $most);
+    $step //= 1;
+    return undef if $step == 0 || $first > $last || $first < $least || $last > $most;
+    return [ $first, $last, $step ];
 }
 
 1;

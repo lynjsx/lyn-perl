@@ -327,6 +327,8 @@ subtest 'accounts' => sub {
     my $role = $P->create_role('Only one', permissions => ['a.b']);
     $P->set_user_roles('7', [ $role->{id} ]);
     is_deeply([ map { $P->effective_permissions($_) } { uid => 7, id => 99 }, { uid => 99, id => 7 } ], [ ['a.b'], [] ], 'nor what a permission is given to');
+    is_deeply($P->effective_permissions({ uid => undef, id => 7 }), [], 'also when the configured one is empty');
+    is(Lyn::AdminPanel::_normalize_user({ uid => undef, id => 7 })->{id}, undef, 'nor is it who is signed in');
     my $data = admin($app, 'rbac/inspect?userId=' . 'x' x 300);
     is($data->{error}, 'No user has the id ' . 'x' x 200 . "\x{2026}", 'a long one is cut');
     for my $id ('9' x 18, 2**31, 'abc') { is((admin($app, "rbac/inspect?userId=$id"))[0], 404, "id $id") }

@@ -10,7 +10,7 @@ use lib "$RealBin/lib";
 use File::Temp qw(tempdir);
 use IO::Socket::INET;
 use Time::HiRes ();
-use LynTest::App qw(app_dir spew studio have_sqlite);
+use LynTest::App qw(ask app_dir spew studio have_sqlite);
 use LynTest::Shapes;
 use Lyn::Auth;
 use Lyn::Db;
@@ -229,9 +229,12 @@ subtest 'an empty database, and one that fails' => sub {
         refused($app, 'db/rows?table=notes', undef, $kind eq 'empty' ? (404, qr/Unknown table/) : (500, qr/not a database|connect to/));
         for my $action (qw(rbac docs)) {
             my ($status, $data, $res) = LynTest::App::admin($app, $action);
-            is($status, $kind eq 'empty' || $action eq 'docs' ? 200 : 500, "$kind: the Admin Console's $action");
+            # (whether it needs a login is a question to the database: without an answer nobody comes in)
+            is($status, $kind eq 'empty' ? 200 : 500, "$kind: the Admin Console's $action");
+            like($data->{error}, qr/not a database|connect to/, 'that says why') if $kind ne 'empty';
             unlike($res->{body}, qr/S3cr/, 'without a password');
         }
+        is(ask($app, 'GET', '/_lyn/admin')->{status}, $kind eq 'empty' ? 200 : 500, 'its page');
         is((studio($app, 'migrations/run', {}))[0], 500, "$kind: nothing is migrated") if $kind ne 'empty';
     }
     # lyn.json's database, whose folder can't be made: what drives it is known all the same

@@ -389,6 +389,14 @@ sub _lyn_render_attr ($name, $val) {
     return qq{ $attr="} . _lyn_attr($URL_ATTRS{ lc($attr) } ? _lyn_safe_url($val) : $val) . '"';
 }
 
+# The value of a <textarea>, as its text. Browsers leave out a line break right after the tag, so one that the value
+# starts with is written twice.
+sub _lyn_textarea_text ($val) {
+    return '' if !defined($val) || (ref($val) eq 'JSON::PP::Boolean' && !$val);
+    my $s = "$val";
+    return ($s =~ /\A[\r\n]/ ? "\n" : '') . _lyn_esc($s);
+}
+
 # The text of a <script> or <style> element: not escaped (entities aren't read there), but it can't end the element
 # or open a comment: "</" is written "<\/" (the same character in JS, JSON and CSS strings) and "<!--" "<\!--"
 sub _lyn_raw_text ($val) {

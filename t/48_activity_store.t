@@ -214,7 +214,7 @@ subtest 'a mail as it was sent, and what Studio says of it' => sub {
         utf8::upgrade($wide);
         my $bytes = Encode::encode('UTF-8', 'Žluťoučký 🐎');
         Lyn::Mail->deliver(to => [ 'ann@x.example', 'bob@x.example' ], from => 'Shop <s@x.example>', subject => $latin, text => $wide, html => '<p>Žluťoučký 🐎</p>',
-            headers => { 'Reply-To' => 'help@x.example', 'X-Note' => $bytes, 'Cc' => 'never@x.example', 'Bad Name' => 'x' },
+            headers => { 'Reply-To' => 'help@x.example', 'X-Note' => $bytes, 'Cc' => 'copy@x.example', 'Bad Name' => 'x' },
             attachments => [ { filename => "\x{17d}.bin", content => $ALL }, { filename => 'w.txt', content => 'Ž' }, { path => __FILE__ }, 'junk', { path => '/none' } ]);
         my $mail = $last->();
         is($mail->{subject}, 'café', 'a text that is not marked as characters');
@@ -223,7 +223,7 @@ subtest 'a mail as it was sent, and what Studio says of it' => sub {
         is_deeply($mail->{headers}, [ { name => 'X-Note', value => 'Žluťoučký 🐎' } ], 'one of UTF-8 bytes; headers that Lyn does not send are not there');
         is($mail->{replyTo}, 'help@x.example', 'Reply-To');
         is_deeply([ @$mail{qw(from to cc bcc recipients transport status error cut)} ],
-            [ 'Shop <s@x.example>', [ 'ann@x.example', 'bob@x.example' ], [], [], 2, 'memory', 'logged', undef, JSON::PP::false ], 'the rest');
+            [ 'Shop <s@x.example>', [ 'ann@x.example', 'bob@x.example' ], ['copy@x.example'], [], 3, 'memory', 'logged', undef, JSON::PP::false ], 'the rest');
         is_deeply([ map { [ @$_{qw(name type bytes)} ] } @{ $mail->{attachments} } ], [ [ "\x{17d}.bin", 'application/octet-stream', 256 ], [ 'w.txt', 'application/octet-stream', 2 ],
             [ '48_activity_store.t', 'application/octet-stream', -s __FILE__ ], [ 'none', 'application/octet-stream', 0 ] ], 'the attachments');
 
@@ -302,6 +302,23 @@ sub smtp ($cb, $end = '250 queued') {
     return ($err, slurp("$log"));
 }
 sub attached ($wire) { return [ map { MIME::Base64::decode_base64($_) } $wire =~ /Content-Disposition: attachment[^\r]*\r\n\r\n(.*?)\r\n--/gs ] }
+
+subtest 'copies' => sub {
+    with_store(sub ($store, $dir) {
+        my ($err, $wire) = smtp(sub ($driver) {
+            Lyn::Mail->use_driver($driver);
+            Lyn::Mail->deliver(to => 'ann@x.example', text => 'T', headers => { CC => '"B, \\"C\\"" <b@x.example>, c@x.example', Bcc => [ 'D <d@x.example>', 'e@x.example' ] });
+        });
+        is($err, '', 'sent');
+        is_deeply([ $wire =~ /^RCPT TO:<(.*?)>/gm ], [ map { "$_\@x.example" } qw(ann b c d e) ], 'to each of them');
+        like($wire, qr/^To: ann\@x\.example\r\nCc: b\@x\.example, c\@x\.example\r\n/m, 'Cc is in the mail');
+        unlike($wire =~ s/.*^DATA//msr, qr/bcc|[de]\@x/i, 'Bcc isn\'t');
+        my $kept = $store->mails->[0];
+        is($kept->{recipients}, 5, 'Studio counts them');
+        ($err, $wire) = smtp(sub ($driver) { $driver->deliver({ to => 'ann@x.example', headers => { Bcc => 'no address' } }) });
+        like($err, qr/Invalid email address/, 'one that is no address stops the mail');
+    });
+};
 
 subtest 'every byte of an attachment arrives, now and from the queue' => sub {
     my $marked = $ALL;

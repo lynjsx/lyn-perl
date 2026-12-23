@@ -562,6 +562,7 @@ sub _emit_static_jsx ($self, $node) {
         my ($perm_attr, @rest_attrs) = _extract_permission_attr($node->{attrs});
         my @parts = (_perl_sq("<$tag"));
         my $html_attr_expr;
+        my $value_expr = $self->_take_textarea_value($tag, \@rest_attrs);
 
         for my $a (@rest_attrs) {
             next if $a->{name} =~ /\Aon[A-Z]/;
@@ -590,6 +591,8 @@ sub _emit_static_jsx ($self, $node) {
         if (!$VOID_TAGS{ lc($tag) }) {
             if (defined $html_attr_expr) {
                 push @parts, "(scalar($html_attr_expr) // '')";
+            } elsif (defined $value_expr) {
+                push @parts, $value_expr;
             } elsif ($RAW_TEXT_TAGS{ lc $tag }) {
                 push @parts, $self->_raw_text_children($node);
             } else {
@@ -672,7 +675,7 @@ sub _emit_interactive_jsx ($self, $node, $plan, $here, $is_root) {
         }
 
         # A <textarea> whose text reads state: the browser sets its value (its text is only the initial value)
-        if (lc($tag) eq 'textarea' && grep { $_->{type} eq 'expr' && $self->_expr_reactive($_->{code}, $here) } @{ $node->{children} }) {
+        if (lc($tag) eq 'textarea' && !grep({ $_->{name} eq 'value' } @rest_attrs) && grep { $_->{type} eq 'expr' && $self->_expr_reactive($_->{code}, $here) } @{ $node->{children} }) {
             my $code = join(' . ', map {
                 $_->{type} eq 'expr' ? "($_->{code})" : $_->{type} eq 'text' ? _perl_sq(_decode_text_entities($_->{text})) : "''"
             } @{ $node->{children} });
@@ -697,6 +700,7 @@ sub _emit_interactive_jsx ($self, $node, $plan, $here, $is_root) {
         }
 
         my $html_attr_expr;
+        my $value_expr = $self->_take_textarea_value($tag, \@rest_attrs);
         for my $a (@rest_attrs) {
             next if $a->{name} =~ /\Aon[A-Z]/;
             if ($a->{name} eq 'html') {
@@ -724,6 +728,8 @@ sub _emit_interactive_jsx ($self, $node, $plan, $here, $is_root) {
         if (!$VOID_TAGS{ lc($tag) }) {
             if (defined $html_attr_expr) {
                 push @parts, "(scalar($html_attr_expr) // '')";
+            } elsif (defined $value_expr) {
+                push @parts, $value_expr;
             } elsif ($RAW_TEXT_TAGS{ lc $tag }) {
                 push @parts, $self->_raw_text_children($node);
             } else {
@@ -806,6 +812,18 @@ sub _wrap_permission_guard ($self, $perm_attr, $expr) {
         return $expr;
     }
     return "(Lyn::Permissions::allowed($key_expr) ? ($expr) : _lyn_html(''))";
+}
+
+# <textarea value={...}>: browsers show its text, and know no such attribute. Takes the attribute off the list and
+# returns the code of the text, or undef where there is none; children don't count then, as in the browser's part.
+sub _take_textarea_value ($self, $tag, $attrs) {
+    return undef unless lc($tag) eq 'textarea';
+    my ($value) = grep { $_->{name} eq 'value' } reverse @$attrs or return undef;
+    @$attrs = grep { $_->{name} ne 'value' } @$attrs;
+    return "''" if $value->{kind} eq 'bool';
+    my $code = $value->{kind} eq 'string' ? _perl_sq(_decode_text_entities($value->{value}))
+        : 'scalar(' . $self->_do_block($self->_static_jsx_in($value->{value}), $value->{code_line} // $value->{line}) . ')';
+    return "Lyn::Runtime::Helpers::_lyn_textarea_text($code)";
 }
 
 # Elements whose content is text, not markup: <script> and <style> (raw: not escaped, with </ written <\/), <textarea>

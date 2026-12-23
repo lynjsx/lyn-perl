@@ -1293,11 +1293,18 @@ sub inspect_user {
 # -----------------------------------------------------------------------------
 # Matching, Normalization & Internals
 
+# The id of a user who is a hash. (The configured column when there is one, also when it is empty: another one called
+# `id` is somebody else's.)
+sub _id_of ($user) {
+    my $column = Lyn::Auth->id_column;
+    return exists $user->{$column} ? $user->{$column} : $user->{id} // $user->{sub};
+}
+
 sub _extract_user_identity ($user) {
     my $id_col = Lyn::Auth->id_column;
     my ($uid, $role_slug);
     if ((reftype($user) // '') eq 'HASH') {
-        $uid       = $user->{$id_col} // $user->{id} // $user->{sub};
+        $uid       = _id_of($user);
         $role_slug = $user->{role};
     } elsif (blessed($user)) {
         $uid       = $user->can($id_col) ? $user->$id_col : ($user->can('id') ? $user->id : undef);
@@ -1369,8 +1376,7 @@ sub _user_role_ids_mem ($user) {
 
 sub _user_cache_key ($user) {
     return undef unless (reftype($user) // '') eq 'HASH';
-    my $id_col = Lyn::Auth->id_column;
-    my $uid    = $user->{$id_col} // $user->{id} // $user->{sub};
+    my $uid    = _id_of($user);
     my $role   = $user->{role} // '';
     return undef unless CORE::defined($uid) && !ref($uid);
     # What the user record grants itself is part of the key: two tokens of one account may carry different lists

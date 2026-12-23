@@ -27,8 +27,8 @@ sub use_driver ($class, $drv)   { $DRIVER = $drv; return $drv; }
 sub default_from ($class, $v = undef) { $DEFAULT_FROM = $v if defined $v; $DEFAULT_FROM }
 sub reset ($class)              { $DRIVER = Lyn::Mail::ArrayDriver->new; $DEFAULT_FROM = 'noreply@localhost'; return 1; }
 
-# %opts: to, from, subject, html and/or text (both: multipart/alternative), headers (Reply-To, List-Unsubscribe...; who
-# gets it is in `to`, so Cc and Bcc aren't sent), attachments ([ { filename => 'a.pdf', content => $bytes | path => $file,
+# %opts: to, from, subject, html and/or text (both: multipart/alternative), headers (Reply-To, List-Unsubscribe...; Cc
+# and Bcc get it too, and only Bcc isn't in the mail), attachments ([ { filename => 'a.pdf', content => $bytes | path => $file,
 # type => 'application/pdf' } ]), and queue => 1 to send it from a `lynp queue:work` worker (the `lyn.mail` job) instead
 # of now
 sub deliver ($class, %opts) {
@@ -115,14 +115,13 @@ sub _kept ($msg, $drv, $sent, $err, $at) {
     my $own     = $TRANSPORTS{ ref $drv };
     my %headers = %{ ref($msg->{headers}) eq 'HASH' ? $msg->{headers} : {} };
     my @headers = map { [ $_, $headers{$_} ] } sort keys %headers;
-    my $copies = sub ($name) { return [ map { _addresses($_->[1]) } grep { lc($_->[0]) eq $name } @headers ] };
-    # (a driver of the app's own gets every header, and may send copies; Lyn's don't)
+    # (a driver of the app's own gets every header)
     @headers = grep { $_->[0] =~ $OWN_HEADERS || $_->[0] !~ $HEADER_NAME ? 0 : 1 } @headers if $own;
     return {
         from        => $msg->{from},
         to          => [ ref($msg->{to}) eq 'ARRAY' ? @{ $msg->{to} } : $msg->{to} // () ],
-        cc          => $copies->('cc'),
-        bcc         => $copies->('bcc'),
+        cc          => [ _copies($msg, 'cc') ],
+        bcc         => [ _copies($msg, 'bcc') ],
         headers     => [ @headers, @{ $BUILT // [] } ],
         attachments => [ map {
             my $path = $_->{path};
@@ -138,6 +137,12 @@ sub _kept ($msg, $drv, $sent, $err, $at) {
         error       => $sent ? undef : $err,
         at          => $at,
     };
+}
+
+# Who gets a copy, by a message's `Cc` or `Bcc` header ($name: 'cc' or 'bcc')
+sub _copies ($msg, $name) {
+    my $headers = ref($msg->{headers}) eq 'HASH' ? $msg->{headers} : {};
+    return map { _addresses($headers->{$_}) } grep { lc($_) eq $name && defined $headers->{$_} } sort keys %$headers;
 }
 
 # The addresses of a header with several: "Ann, B." <ann@example.com>, bob@example.com
@@ -375,6 +380,8 @@ sub deliver ($self, $m) {
     my $from  = _clean_addr($m->{from});
     my @rcpts = map { _clean_addr($_) } (ref($m->{to}) eq 'ARRAY' ? @{ $m->{to} } : ($m->{to}));
     die "Mail needs at least one recipient\n" unless @rcpts;
+    # (of `"B, C" <b@example.com>` the address)
+    my ($cc, $bcc) = map { [ map { _clean_addr(/\A(?:"(?:\\.|[^"\\])*+"|[^"<>])*+<([^<>]*)>\z/s ? $1 : $_) } Lyn::Mail::_copies($m, $_) ] } 'cc', 'bcc';
     my $domain = "$self->{domain}";
     $domain =~ s/[^A-Za-z0-9.\-\[\]:]//g;
 
@@ -399,13 +406,13 @@ sub deliver ($self, $m) {
     }
     $self->_auth($sock, $caps);
     _cmd($sock, "MAIL FROM:<$from>", '250');
-    _cmd($sock, "RCPT TO:<$_>", '250') for @rcpts;
+    _cmd($sock, "RCPT TO:<$_>", '250') for @rcpts, @$cc, @$bcc;
     _cmd($sock, 'DATA', '354');
     my ($ct_head, $body) = _entity($m);
     my $date = strftime('%a, %d %b %Y %H:%M:%S +0000', gmtime);
     require Lyn::Auth;
     my $mid  = sprintf('<%x.%s@%s>', time(), unpack('H*', Lyn::Auth->random_bytes(12)), $domain || 'localhost');
-    my $mime = "From: $from\r\nTo: " . join(', ', @rcpts) . "\r\nSubject: " . _header_text($m->{subject})
+    my $mime = "From: $from\r\nTo: " . join(', ', @rcpts) . (@$cc ? "\r\nCc: " . join(', ', @$cc) : '') . "\r\nSubject: " . _header_text($m->{subject})
              . "\r\nDate: $date\r\nMessage-ID: $mid\r\n" . _extra_headers($m) . "MIME-Version: 1.0\r\n$ct_head"
              . "\r\n" . _dot_stuff($body) . ".\r\n";
     utf8::downgrade($mime);    # (all of it is bytes, though one of its parts may have been marked as characters)

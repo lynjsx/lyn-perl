@@ -124,7 +124,7 @@ class Element extends Node {
   set value(v) { this.props.value = String(v); }
   get selectedIndex() { const all = this.querySelectorAll('option'); return this.props.index ?? Math.max(0, all.findIndex(o => o.hasAttribute('selected'))); }
   set selectedIndex(i) { this.props.index = i; const o = this.querySelectorAll('option')[i]; if (o) this.props.value = o.value; }
-  get defaultValue() { return this.getAttribute('value') ?? ''; }
+  get defaultValue() { return this.tag === 'textarea' ? this.textContent : this.getAttribute('value') ?? ''; }
   get defaultChecked() { return this.hasAttribute('checked'); }
   get checked() { return this.props.checked ?? this.hasAttribute('checked'); }
   set checked(v) { this.props.checked = !!v; }
@@ -241,7 +241,8 @@ function parse(doc, html, into) {
     at = i;
     if (RAW.has(el.tag)) {
       const end = new RegExp(`</${el.tag}\\s*>`, 'i').exec(html.slice(at));
-      const inner = html.slice(at, end ? at + end.index : html.length);
+      let inner = html.slice(at, end ? at + end.index : html.length);
+      if (el.tag === 'textarea') inner = inner.replace(/^(?:\r\n?|\n)/, ''); // the first line break isn't part of it
       const t = new Text(doc, el.tag === 'script' || el.tag === 'style' ? inner : decode(inner));
       t.parentNode = el;
       el.childNodes.push(t);

@@ -163,6 +163,13 @@ Some rules of the development tools became stricter in the version that brought 
 - **Queued mail.** Attachments arrive as they are; before, bytes beyond ASCII in `content` were changed on the way through a
   queue in files. A file given by `path` keeps its name and is read when `deliver` is called. Mails queued by the old version
   are still sent.
+- **`Cc` and `Bcc` of a mail are sent.** The SMTP driver left these headers out without a word; now it sends the mail to
+  who is in them too.
+- **`<textarea value={...}>`** is written with its value as text, so it shows without JavaScript as well.
+- **The Admin Console with a database that is down** answers `500` instead of opening without a login. (Whether there are
+  accounts to sign in with is a question to the database.)
+- **Another id column.** With `Lyn::Auth->configure(id_column => 'uid')`, a user whose `uid` is empty has no roles; before,
+  a column `id` stood in for it.
 - **Studio's address for sending an event** is `POST /_lyn/studio/api/live/send` with `{"channel": "orders", "payload": "{\"id\": 1}"}`
   (the payload is JSON text). `api/live/notify` is gone.
 - **Kept while you develop.** With Studio on, the last 50 mails and each task's last run stay for a day in

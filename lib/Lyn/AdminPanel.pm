@@ -161,7 +161,7 @@ sub _current_account ($panel, $data, $req) {
 
 # What a quick sign-in's session is worth nothing without: the account as it was
 sub _quick_fingerprint ($acc) {
-    my $id  = $acc->{ Lyn::Auth->id_column } // $acc->{id};
+    my $id  = _account_id($acc);
     my $row = eval { Lyn::Db->table(Lyn::Auth->table_name)->where(Lyn::Auth->id_column, $id)->first };
     return _fingerprint('dev', $id, $acc->{role}, ref($row) eq 'HASH' ? _stored_password($row) : undef);
 }
@@ -1234,7 +1234,7 @@ sub _api_rbac_inspect ($self, $req) {
     my $nobody  = sub { Lyn::Http::Response->json({ ok => JSON::PP::false, error => "No user has the id " . Lyn::Text->cut($uid_raw, 200) }, status => 404) };
     # (nor is it looked for in the table then: PostgreSQL refuses to compare a number with a text)
     return $nobody->() if !$account && $self->_has_db_users_table;
-    my $info    = Lyn::Permissions->inspect_user($account ? $account->{ Lyn::Auth->id_column } // $uid : $uid);
+    my $info    = Lyn::Permissions->inspect_user($account ? _account_id($account) // $uid : $uid);
     # An id no account has. Without accounts to look in, one that groups or roles were given to is somebody.
     return $nobody->() if !$account && !(@{ $info->{groups} } || @{ $info->{roles} });
     my $chk  = _trim($req->query('check') // '');
@@ -1294,7 +1294,8 @@ sub _has_auth_backend ($self) {
 sub _should_require_login ($self) {
     return $self->{require_login} if defined $self->{require_login};
     return 1 if defined($self->{ability}) || defined($self->{authenticate}) || $self->has_env_credentials;
-    return $self->_has_db_users_table;
+    # (a database that can't be asked is no answer: this dies, and nobody comes in without a login)
+    return Lyn::Db->has_connection && Lyn::Db->connection->find_table(Lyn::Auth->table_name) ? 1 : 0;
 }
 
 sub _admin_session_user ($self, $req) {
@@ -1310,12 +1311,17 @@ sub _active_admin_user ($self, $req) {
     return _normalize_user($u);
 }
 
+# Its id: of the configured column, also when that is empty and there is another one called `id`
+sub _account_id ($user) {
+    my $column = Lyn::Auth->id_column;
+    return exists $user->{$column} ? $user->{$column} : $user->{id};
+}
+
 sub _normalize_user ($user) {
     return undef unless defined $user;
     if (ref($user) eq 'HASH') {
-        my $id_col = Lyn::Auth->id_column;
         return {
-            id    => $user->{$id_col} // $user->{id},
+            id    => _account_id($user),
             name  => $user->{name} // $user->{fullName} // $user->{email},
             email => $user->{email},
             role  => $user->{role},
@@ -1345,7 +1351,11 @@ sub _access_error ($self, $req, $is_api) {
     }
 
     Lyn::Auth->clear_cache;
-    my $needs_login   = $self->_should_require_login;
+    my $needs_login   = eval { $self->_should_require_login };
+    if (!defined $needs_login) {
+        my $err = $@;
+        return $self->_answer(sub { die $err });
+    }
     my $admin_session = $self->_admin_session_user($req);
     my $auth_user     = _normalize_user($req->user // Lyn::Auth->user);
     my $active_user   = $admin_session // $auth_user;

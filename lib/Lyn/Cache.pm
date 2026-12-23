@@ -161,14 +161,15 @@ sub _path ($self, $key) {
 my $ENDED = qr/\Alyn:revoked(?:-user)?:/;
 
 sub get ($self, $key) {
-    my $val = $self->_value($key);
-    return $val if defined $val || $key !~ $ENDED;
+    my ($val, $is_over) = $self->_value($key);
+    return $val if defined $val || $is_over || $key !~ $ENDED;
     my $p = $self->_path($key);
     return undef if !stat($p) && $!{ENOENT};
     warn "[lyn] Sign-ins are refused, because $p says which were ended and can't be read\n";
     return 9_007_199_254_740_991;    # later than any of them was made
 }
 
+# (the value, and whether it has expired: its file may stay, where this user may not delete it)
 sub _value ($self, $key) {
     my $p = $self->_path($key);
     return undef unless -f $p;
@@ -180,7 +181,7 @@ sub _value ($self, $key) {
     return undef unless ref($rec) eq 'HASH';
     if (defined($rec->{exp}) && time() > $rec->{exp}) {
         unlink $p;
-        return undef;
+        return (undef, 1);
     }
     return $rec->{val};
 }

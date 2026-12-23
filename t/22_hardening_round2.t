@@ -146,6 +146,12 @@ check 'a sign-in that was ended stays so when its file can\'t be read' => sub {
         chmod 0600, $dir;
         is($signed_in->($one, $all), '0 0', 'nor to enter the folder');
         chmod 0700, $dir;
+        # An entry that has expired refuses nobody, also where its file can't be deleted
+        my $store = Lyn::Cache::FileStore->new($dir);
+        $store->put('lyn:revoked-user:3', time() + 1000, ttl => -1);
+        chmod 0500, $dir;
+        is($signed_in->($other), '1', 'expired');
+        chmod 0700, $dir;
     }
     Lyn::Auth->revoke_user_sessions(2);
     sleep 0.01;

@@ -312,7 +312,7 @@ subtest 'copies' => sub {
         is($err, '', 'sent');
         is_deeply([ $wire =~ /^RCPT TO:<(.*?)>/gm ], [ map { "$_\@x.example" } qw(ann b c d e) ], 'to each of them');
         like($wire, qr/^To: ann\@x\.example\r\nCc: b\@x\.example, c\@x\.example\r\n/m, 'Cc is in the mail');
-        unlike($wire =~ s/.*^DATA//msr, qr/bcc|[de]\@x/i, 'Bcc isn\'t');
+        unlike($wire =~ s/.*^DATA//msr, qr/^bcc:|[de]\@x/mi, 'Bcc isn\'t');    # (the Message-ID starts with the time in hexadecimal digits: some minutes hold bcc)
         my $kept = $store->mails->[0];
         is($kept->{recipients}, 5, 'Studio counts them');
         ($err, $wire) = smtp(sub ($driver) { $driver->deliver({ to => 'ann@x.example', headers => { Bcc => 'no address' } }) });

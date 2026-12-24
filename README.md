@@ -2,6 +2,8 @@
 
 > **Zero-CPAN-dependency full-stack JSX-in-Perl framework (`v0.13.0`)** — part of the [LynJSX](https://lynjsx.com) family alongside **Lyn PHP** (`.lyn`), **Lyn Ruby** (`.lynr`), and **Lyn Go** (`.lyng`).
 
+**[Lyn Perl on lynjsx.com](https://lynjsx.com/perl)** · [Guides](https://lynjsx.com/perl/docs) · [Live demos](https://lynjsx.com/perl/demo)
+
 Write server-rendered HTML, reactive browser islands, HTML5 Drag-and-Drop, realtime `live()` subscriptions, durable job queues with live progress, SQLite/DBI queries, S3/R2 uploads, and component HTML emails **directly in modern Perl 5.34+ subroutines** — with **0 CPAN runtime dependencies** and **0 bytes of JS** on static pages.
 
 ```perl

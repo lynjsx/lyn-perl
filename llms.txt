@@ -1,7 +1,7 @@
-# Lyn Perl (.lynp · v0.12.2)
+# Lyn Perl (.lynp · v0.12.3)
 
-> Version: v0.12.2 · Canonical: https://lynjsx.com/perl/llms.txt · Pinned: https://lynjsx.com/perl/v0.12.2/llms.txt
-> Zero-CPAN-dependency full-stack JSX-in-Perl framework (`v0.12.2`, Perl 5.34+, core modules only, no Node.js). Components are PascalCase Perl subroutines returning inline JSX in `.lynp` files; static components ship 0 bytes of JavaScript, reactive islands compile to tree-shaken JS (`__pe.pl`), and lowercase subroutines called from event handlers become CSRF-protected server RPCs at `POST /_lyn/rpc`. Runs standalone via built-in server or PSGI (`Starman`/`Gazelle`), embeds in Mojolicious & Dancer2, and ships a production-ready Application Admin Console (`/_lyn/admin`) with Granular RBAC.
+> Version: v0.12.3 · Canonical: https://lynjsx.com/perl/llms.txt · Pinned: https://lynjsx.com/perl/v0.12.3/llms.txt
+> Zero-CPAN-dependency full-stack JSX-in-Perl framework (`v0.12.3`, Perl 5.34+, core modules only, no Node.js). Components are PascalCase Perl subroutines returning inline JSX in `.lynp` files; static components ship 0 bytes of JavaScript, reactive islands compile to tree-shaken JS (`__pe.pl`), and lowercase subroutines called from event handlers become CSRF-protected server RPCs at `POST /_lyn/rpc`. Runs standalone via built-in server or PSGI (`Starman`/`Gazelle`), embeds in Mojolicious & Dancer2, and ships a production-ready Application Admin Console (`/_lyn/admin`) with Granular RBAC.
 
 ## Install & Verification Loop
 

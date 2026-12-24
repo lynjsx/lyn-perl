@@ -51,4 +51,29 @@ is(rows()->count, 2, 'one row went');
 rows()->delete_rows;
 is($db->table('bulk_rows')->count, 1, 'delete_rows with where leaves the others');
 
+# An operator that isn't there is refused: read as "=", this delete took the one row that was to stay
+$db->execute('DELETE FROM bulk_rows');
+$db->execute('INSERT INTO bulk_rows (id, kind) VALUES (1, ?), (2, ?), (3, ?)', [qw(a b c)]);
+my $all = sub { join ' ', map { $_->{kind} } @{ $db->table('bulk_rows')->order_by('id')->get } };
+for my $op ('NOT', 'IS NOT', '==', 'ne', 'BETWEEN', '', undef, '= 1 OR 1 =', '=;', "=\0") {
+    my $name = defined $op ? "'$op'" =~ s/\0/\\0/r : 'undef';
+    for my $call (
+        [ where    => sub { $db->table('bulk_rows')->where('id', $op, 2)->delete_rows } ],
+        [ or_where => sub { $db->table('bulk_rows')->where('id', 9)->or_where('id', $op, 2)->delete_rows } ],
+        [ having   => sub { $db->table('bulk_rows')->select('kind')->group_by('kind')->having('COUNT(*)', $op, 1)->get } ],
+        [ join     => sub { $db->table('bulk_rows')->join('bulk_rows', 'bulk_rows.id', $op, 'bulk_rows.id')->get } ],
+    ) {
+        my ($method, $run) = @$call;
+        like(eval { $run->(); 1 } ? '' : $@, qr/unknown operator/, "$method refuses $name");
+    }
+}
+is($all->(), 'a b c', 'nothing was deleted');
+is($db->table('bulk_rows')->where('id', 'not  in', [2, 3])->count, 1, 'NOT IN, in any case and spacing');
+is($db->table('bulk_rows')->where('id', 'NOT IN', [])->count, 3, 'NOT IN of nothing is every row');
+is($db->table('bulk_rows')->where('id', 'IN', [])->count, 0, 'IN of nothing is none');
+is($db->table('bulk_rows')->where('id', ' in ', 2)->count, 1, 'IN with one value');
+is($db->table('bulk_rows')->where('kind', 'NOT LIKE', 'a%')->count, 2, 'NOT LIKE');
+$db->table('bulk_rows')->where('id', 'NOT IN', [2])->delete_rows;
+is($all->(), 'b', 'only the one named stays');
+
 done_testing;

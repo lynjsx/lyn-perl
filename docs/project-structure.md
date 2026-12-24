@@ -80,7 +80,7 @@ protection on. Keys Lyn doesn't know are ignored.
 | `components` | The components folder: where `lynp ui:add`, Studio's UI kit and the generators put components | `components` in the first source folder |
 | `extension` | What the generators name source files: `"lynp"` or `"lpl"`. Files of both are always read | `"lynp"` |
 | `public` | Static files, served as they are (never dotfiles) | `public` |
-| `cache` | Compiled files, Studio's request history and the cache's data | `.lyn-cache` |
+| `cache` | Compiled files, Studio's request history and the cache's data. Give it a folder of its own: `lynp clear` deletes nothing in one that holds something of the app | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"spa"` |
 | `bootstrap` | The code every entry point runs first: `.env`, the database, auth, context | `app/boot.pl` if it exists |
 | `database` | The default SQLite database: used when the bootstrap connects no database. Opened on the first query | none |
@@ -147,6 +147,8 @@ Some rules of the development tools became stricter in the version that brought 
 - **Names of environments.** A name in `LYN_ENV` or `APP_ENV` that Lyn doesn't know, such as `staging` or a misspelled
   `prodution`, counts as production, and the log says so once. It counted as development. If you develop with a name of
   your own, write `local`. Known are `development`, `dev`, `local`, `test`, `testing`, `production` and `prod`.
+- **`lynp clear`** (after 0.13.0) deletes nothing, and exits with 1, when the `cache` folder holds something of the app. With
+  `"cache": "."` it deleted the app. In a folder that isn't named `.lyn-cache`, files that aren't Lyn's stay.
 - **Failed jobs.** `job_progress` and the live channels say `The job failed`, in development too. Studio, `failed_jobs`
   and the log have the reason.
 - **CRUD pages that `lynp make:crud` wrote before** send every column of the table to the browser, and show and change

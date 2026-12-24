@@ -8,7 +8,7 @@ no warnings 'experimental::signatures';
 use File::Find;
 use Lyn::SourceFile;
 use File::Spec;
-use File::Path qw(make_path remove_tree);
+use File::Path qw(make_path);
 use File::Basename qw(dirname);
 use Digest::SHA qw(sha1_hex);
 use POSIX ();
@@ -980,9 +980,11 @@ sub graph ($self) {
     return Lyn::Project::Graph->build($self);
 }
 
+# What `lynp clear` does. Dies, with nothing deleted, when the cache folder holds something of the app; also when something
+# in it can't be deleted.
 sub clear_cache ($self) {
-    my $dir = $self->{config}->cache_dir;
-    remove_tree($dir) if -d $dir;
+    require Lyn::Project::CacheFolder;
+    Lyn::Project::CacheFolder->clear($self->{config});
     return 1;
 }
 

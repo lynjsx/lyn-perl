@@ -13,7 +13,7 @@ The `lynp` executable ships with `lyn-perl` and runs on stock Perl 5.34+ with ze
 | `lynp list [dir] [--json]` | List all discovered pages, JSON endpoints, and server RPCs |
 | `lynp compile <file.lynp> [--js]` | Inspect generated Perl SSR code or browser JS island code |
 | `lynp cache [dir]` | Pre-compile all source files into `.lyn-cache/` |
-| `lynp clear [dir]` | Remove `.lyn-cache/` |
+| `lynp clear [dir]` | Remove `.lyn-cache/`. When lyn.json's `cache` names another folder, only Lyn's own files in it go; one that holds something of the app (`.`, `ui`, `public`) is refused |
 | `lynp queue:work [dir] [--once]` | Process durable background jobs (`--once` drains queued jobs and exits) |
 | `lynp schedule:run [dir]` | Execute all due cron tasks registered in `Lyn::Schedule` |
 | `lynp schedule:work [dir]` / `lynp schedule:list [dir]` | Run due tasks every minute without system cron / list the tasks and their next run |

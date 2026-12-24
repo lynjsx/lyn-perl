@@ -19,6 +19,10 @@ our @DEFERRED;    # [connection, callback]: after_commit() work held for a trans
 our $ON_QUERY;    # called with every statement run: { sql, bindings, rows, ms, error } (Lyn Studio's profiler)
 my ($PROJECT_DATABASE, $PROJECT_CONNECTION);    # what use_project_database() registered, and the connection it made
 
+# What to do on a machine without the sqlite3 tool, in one sentence
+sub sqlite_hint ($class) { return 'It is missing: install it with `sudo apt install sqlite3` (Ubuntu, Debian) or `brew install sqlite` (macOS)' }
+sub has_sqlite_tool ($class) { return scalar grep { length && -x "$_/sqlite3" && !-d _ } split /:/, $ENV{PATH} // '' }
+
 sub register ($class, $name = 'default', $factory = undef) {
     if (ref($name) eq 'CODE' && !defined $factory) {
         $factory = $name;
@@ -379,7 +383,7 @@ sub _run_sqlite_cli ($self, $sql, $as_json) {
     my ($in_fh, $out_fh);
     # IPC::Open3 reports a sqlite3 that can't be run (not on PATH, not executable) here, in the parent
     my $pid = eval { open3($in_fh, $out_fh, $err_fh, @cmd) }
-        or die "Lyn::Db: could not run the sqlite3 command-line tool (install sqlite3, or connect with a DBI handle): "
+        or die 'Lyn::Db: could not run the sqlite3 command-line tool. ' . Lyn::Db->sqlite_hint . ' (or connect with a DBI handle): '
              . ($@ =~ s/ at \S+ line \d+.*\z//sr) . "\n";
     binmode($in_fh,  ':encoding(UTF-8)');
     binmode($out_fh, ':raw');
@@ -1007,8 +1011,13 @@ sub _next_batch ($self) {
     return (($row && $row->{b}) // 0) + 1;
 }
 
+# While a command such as `lynp migrate:status` runs app/boot.pl, what that file would migrate waits: the command says what
+# ran, or runs it itself. An app migrates in its boot file only when it is served.
+our $HELD = '';    # 'folder' (what migrate() would run) or 'all'
+
 # `[name, up]` or `[name, up, down]` pairs, as app/boot.pl lists them: up and down are SQL or `sub ($schema) {...}`
 sub run ($self, $migrations) {
+    return [] if $HELD eq 'all';
     return $self->_apply([ map { { name => $_->[0], up => $_->[1], down => $_->[2] } } @$migrations ]);
 }
 
@@ -1034,6 +1043,7 @@ sub load_dir ($self, $dir) {
 
 # Runs the files not run yet, as one batch (what `lynp migrate` does). Returns their names.
 sub migrate ($self, $dir) {
+    return [] if $HELD;
     return $self->_apply($self->load_dir($dir));
 }
 

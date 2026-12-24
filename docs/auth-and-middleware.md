@@ -25,6 +25,10 @@ sub login_post($req) { ... }
 
 ## Sign In and Out
 
+The apps of `lynp new` (and `lynp new --saas`) have this: `ui/pages/register.lynp`, `login.lynp` and `dashboard.lynp`, the
+`users` migration, and in `app.psgi` the middleware that reads the account again for each request, so that a new role counts
+at once. To write it yourself:
+
 ```perl
 # app.psgi: $app->use(Lyn::Auth->session_middleware);
 route('/login', methods => ['POST']);
@@ -97,7 +101,7 @@ A response can set several cookies: `$res->add_cookie($cookie)` adds one, and `s
 
 ## Declarative `auth()` & `rate_limit()` Guards
 
-Protect any server RPC, HTTP endpoint, page or layout right above `sub`. `auth()` alone means "logged in". `auth('admin')` requires the user's `role`, `roles`, `abilities` or `permissions` to include `admin` (or `$user->has_ability('admin')`). Pages answer 401/403, or redirect to `login_path` from `lyn.json`:
+Protect any server RPC, HTTP endpoint, page or layout right above `sub`. `auth()` alone means "logged in". `auth('admin')` requires the user's `role`, `roles`, `abilities` or `permissions` to include `admin` (or `$user->has_ability('admin')`). A page sends who isn't signed in to `login_path` from `lyn.json`, or to the app's page at `/login`, with the address in `?next=`; without either it answers 401. Who may not see it gets 403:
 
 ```perl
 auth('admin');

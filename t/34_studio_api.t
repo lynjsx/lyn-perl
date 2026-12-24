@@ -356,10 +356,13 @@ subtest 'UI kit: catalog, add, export, install, crud' => sub {
     my $crud = right($app, 'ui/crud', { model => 'User' });
     is($crud->{table}, 'users', 'the table that is there');
     is($crud->{route}, '/users', 'its route');
-    is(ask($app, 'GET', '/users')->{status}, 200, 'the page works');
+    is(ask($app, 'GET', '/users')->{status}, 401, 'the page of the accounts is for admins');
     is((studio($app, 'ui/crud', { model => 'User' }))[0], 400, 'not over the page that is there');
-    is(right($app, 'ui/crud', { model => 'User', force => $T, virtual => $T })->{mode}, 'VirtualList', 'forced, virtual');
-    is(right($app, 'ui/crud', { model => 'Note', fields => 'title:string,done:bool' })->{table}, 'notes', 'with fields');
+    is(right($app, 'ui/crud', { model => 'User', force => $T, virtual => $T })->{mode}, 'VirtualList, for admins', 'forced, virtual');
+    $crud = right($app, 'ui/crud', { model => 'Memo', fields => 'title:string,done:bool' });
+    is($crud->{table}, 'memos', 'with fields');
+    like($crud->{mode}, qr{\APaginated DataTable, open to everybody; database/migrations/\S+_create_memos\.pl makes its table\z}, 'and the migration of a new table');
+    is(right($app, 'ui/crud', { model => 'Note', fields => 'title:string,done:bool', auth => $T })->{mode} =~ s/;.*//r, 'Paginated DataTable, for signed-in people', 'for who is signed in');
     is((studio($app, 'ui/crud', { model => $_ }))[0], 400, "no model: '$_'") for '', 'a b', '../x', "X'; DROP", 'Ünï', 'x' x 500;
     is((studio($app, 'ui/crud', { model => 'Bad', fields => $_ }))[0], 400, "no fields: '$_'") for "a:enum(x';y)", 'a:enum()', join ',', map { "f$_:int" } 1 .. 300;
 };

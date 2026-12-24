@@ -74,7 +74,7 @@ protection on. Keys Lyn doesn't know are ignored.
 
 | Key | Meaning | Default |
 | --- | --- | --- |
-| `name` | The app's name: the Admin Console's title (`<name> Admin`) and the title of pages that set none | none (`Lyn Admin`, and pages say `Lyn Perl App`) |
+| `name` | The app's name: the Admin Console's title (`<name> Admin`) and the title of pages that set none | none (`Lyn Admin`, and pages have `APP_NAME` of `.env`, or the folder's name) |
 | `sources` | The source folders, a list: `["ui", "modules/billing"]`. (Ports whose folders have a namespace write `{"ui": "App\\Ui"}`: lyn-perl reads the folders of that too) | `["ui"]` |
 | `pages` | The pages folder; `false` for none (`route(...)` endpoints still work) | `pages` in the first source folder |
 | `components` | The components folder: where `lynp ui:add`, Studio's UI kit and the generators put components | `components` in the first source folder |
@@ -121,14 +121,23 @@ Projects made before this layout keep working unchanged. Each old name still in 
 - Modules in `lib/` are still found, after those in `app/`. `lynp make:model` writes to `lib/` in a project that has
   modules there and no `app/`.
 
-`lynp new` only writes the standard layout.
+`lynp new` only writes the standard layout, into a new or empty folder.
 
 ## What `lynp new` writes
 
 `lyn.json` with the keys above, `.env` with a random `APP_KEY`, `.gitignore`, `app.psgi`, `app/boot.pl`,
 `ui/pages/layout.lynp` and `ui/pages/index.lynp`, `ui/components/Counter.lynp`, `public/style.css`, and
-`database/migrations/` (with a `.gitkeep`). There is one kind of app; add to it with `lynp make:model`, `lynp make:crud`
-and `lynp ui:add`.
+`database/migrations/`. And, by the starter:
+
+| Starter | Has besides |
+| --- | --- |
+| `lynp new my-app` | Sign-up, sign-in and sign-out (`/register`, `/login`), `/dashboard` for who is signed in, and the `users` migration |
+| `--saas` | The same, and `/projects` and `/settings`: people see and change their own only |
+| `--minimal` | Nothing: one page |
+| `--api` | JSON endpoints in `ui/api/items.lynp` and their migration, and no pages |
+
+Nobody has an account at first, and none has a password you didn't choose: sign up. Add to the app with `lynp make:page`,
+`make:component`, `make:model`, `make:crud` and `lynp ui:add`.
 
 The app's name comes from its folder: `lynp new my-shop` names it "My Shop" in `lyn.json` and `.env`.
 
@@ -166,6 +175,18 @@ Some rules of the development tools became stricter in the version that brought 
   computer that passes on only your own address is fine now. See [Lyn Studio](studio-lsp-testing.md#who-gets-in).
 - **An adapter of your own** that makes `Lyn::Http::Request->new(...)` for another web server must pass the address that
   connected as `remote_addr`. Without one, nobody counts as the developer (it used to be `127.0.0.1`).
+- **What `lynp` refuses** (after 0.13.0). A command stops at an option it doesn't know, and at an argument too many: both were
+  passed over. In a folder without an app it says so and writes nothing. `lynp new` needs a new or empty folder: it added
+  its files to what was there.
+- **Pages of `lynp make:crud`** (after 0.13.0) are for who is signed in, and a page for the accounts is for admins. They were
+  open to everybody unless `--auth` was given. `--public` opens one. Pages that are there stay as they are.
+- **Migrations of `app/boot.pl`** (after 0.13.0). One that calls `Lyn::Db::Migrator->new->migrate(...)` does so when the app
+  is served. `lynp migrate`, `migrate:status` and `migrate:rollback` run what they say and no more. New files are named in
+  UTC, and always later than the newest one there.
+- **A built app is a production app** (after 0.13.0) where neither `LYN_ENV` nor `APP_ENV` says otherwise, also in `.env`:
+  `lynp build` (or `cache`) was run for a server. `lynp serve` stays for developing; `lynp clear` undoes it.
+- **Signed-out visitors** (after 0.13.0) of a page with `auth()` go to the app's page at `/login`, if it has one, also without a
+  `login_path`. A page without a title has the app's or the folder's name, no longer `Lyn Perl App`.
 - **Roles must exist.** `Lyn::Permissions->set_group_roles`, `set_user_roles`, `create_user_group` and
   `update_user_group` die with `Role #7 not found.` for the id of a role that doesn't exist.
 - **The console's own names.** With a password from `.env` the Admin Console answers to `localhost`, to IP addresses and

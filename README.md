@@ -6,11 +6,55 @@
 
 Write server-rendered HTML, reactive browser islands, HTML5 Drag-and-Drop, realtime `live()` subscriptions, durable job queues with live progress, SQLite/DBI queries, S3/R2 uploads, and component HTML emails **directly in modern Perl 5.34+ subroutines** — with **0 CPAN runtime dependencies** and **0 bytes of JS** on static pages.
 
+## Quick Start
+
+You need **Perl 5.34 or newer**, `make`, `git` and the **`sqlite3`** command-line tool (the apps keep their data in SQLite):
+
+```bash
+sudo apt install perl make git sqlite3     # Ubuntu, Debian
+brew install perl sqlite                   # macOS (make and git come with Xcode's tools: xcode-select --install)
+```
+
+```bash
+git clone https://github.com/lynjsx/lyn-perl.git
+cd lyn-perl
+perl Makefile.PL
+make
+sudo make install
+cd ..
+```
+
+Without `sudo`, use Lyn from the clone: put a link to it on your `PATH`, such as
+`mkdir -p ~/.local/bin && ln -s "$PWD/bin/lynp" ~/.local/bin/lynp`.
+
+```bash
+lynp new my-app
+cd my-app
+lynp migrate
+lynp serve
+```
+
+Open http://127.0.0.1:8080 and sign up at `/register`; Lyn Studio is at http://127.0.0.1:8080/_lyn/studio. `lynp new` also
+has `--minimal`, `--api` (JSON endpoints) and `--saas` (projects and settings). `lynp make:crud Product --fields=name:string,price:float`
+writes a page for a table, and its migration.
+
+## A Page
+
+This page keeps notes, and every open browser sees a new one. For it, in an app that `lynp new` made:
+
+```bash
+lynp make:model Note --migration
+lynp migrate
+```
+
 ```perl
 # ui/pages/index.lynp
+use Note;
+
 sub save_note($text) {
     my $clean = validate({ text => $text }, { text => 'required|min:2|max:140' });
-    return Note->create({ body => $clean->{text} });
+    Note->create({ title => $clean->{text} });
+    return Note->all;
 }
 
 sub Notes() {
@@ -22,7 +66,7 @@ sub Notes() {
         <section>
             <input value={$draft} onInput={sub ($e) { $draft = $e->target->value; }} />
             <button onClick={sub { $notes = save_note($draft); $draft = ''; }}>Add</button>
-            <ul>{map { <li>{$_->{body}}</li> } @{$notes}}</ul>
+            <ul>{map { <li>{$_->{title}}</li> } @{$notes}}</ul>
         </section>
     );
 }
@@ -34,7 +78,7 @@ sub Notes() {
 | --- | --- | --- |
 | **UI & Islands** | `Compiler` + `BrowserRuntime` | Inline JSX in Perl 5.34+, 0 B JS when static, zero `async`/`await`, tree-shaken `__pe.pl`, HTML5 DnD, reactive `Page->*`, `z_index` |
 | **UI Kit** | `Lyn::Ui::UiKit` | Pre-built `DataTable`, `Pagination`, `VirtualList` & `CrudPanel` (`lynp ui:add`), shareable `.lyn-ui.json` bundles (`ui:export` / `ui:install`) |
-| **CRUD Generator** | `Lyn::Ui::Scaffold` | `lynp make:crud Task` writes a database-backed admin page: SQL search/sort/paging, typed validated form, delete confirmation, `--virtual`, `--auth` |
+| **CRUD Generator** | `Lyn::Ui::Scaffold` | `lynp make:crud Task` writes a database-backed admin page: SQL search/sort/paging, typed validated form, delete confirmation, the migration of a new table, `--virtual`, `--public` |
 | **Config & `.env`** | `Lyn::Env` | Zero-dep `.env` loader (`Env->load`, `Env->get`, `Env->int`, `Env->bool`, `Env->require_key`) |
 | **Database & ORM** | `Lyn::Db` | Lazy `Db->register`, opt-in WAL SQLite3 + pluggable `DBI` (`$dbh`), fluent `Query`, `Model` with `live_channel`, `Migrator` |
 | **Cache & Redis** | `Lyn::Cache` | `MemoryStore`, `FileStore`, and pure-Perl `IO::Socket::INET` RESP2 `RedisStore` (`remember`, `increment`, TTL) |

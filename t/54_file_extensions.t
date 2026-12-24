@@ -201,16 +201,15 @@ subtest 'new apps' => sub {
     }
     my ($exit, $out, $err) = lynp('new', '--ext=lpl', "$home/app");
     is($exit, 0, '--ext=lpl') or diag $err;
-    is_deeply(sources("$home/app", 'lpl'), [ map { "ui/$_.lpl" } qw(components/Counter pages/index pages/layout) ], 'its files');
+    is_deeply(sources("$home/app", 'lpl'), [ map { "ui/$_.lpl" } qw(components/Counter pages/dashboard pages/index pages/layout pages/login pages/register) ], 'its files');
     is_deeply(sources("$home/app", 'lynp'), [], 'and no others');
     is(JSON::PP->new->decode(slurp("$home/app/lyn.json"))->{extension}, 'lpl', 'the key');
     is(problems("$home/app"), '', 'it is right');
     ($exit, $out) = lynp('new', "$home/app");
-    is_deeply([ $exit, sources("$home/app", 'lynp') ], [ 0, [] ], 'once more with the other: the pages are there');
-    like($out, qr{^Kept existing ui/pages/index\.lpl$}m, 'and named');
+    is_deeply([ $exit, sources("$home/app", 'lynp') ], [ 1, [] ], 'not once more with the other');
     lynp('new', "$home/usual");
     is(JSON::PP->new->decode(slurp("$home/usual/lyn.json"))->{extension}, 'lynp', 'without the option the key is there too');
-    is(scalar @{ sources("$home/usual", 'lynp') }, 3, 'with its files');
+    is(scalar @{ sources("$home/usual", 'lynp') }, 6, 'with its files');
 };
 
 subtest 'components of a repository' => sub {

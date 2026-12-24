@@ -54,8 +54,9 @@ cd my-app
 
 ### Step 2: Create the table
 
-`make:crud` reads the table's columns from the database, so the table must exist first. A **migration** is a file with a
-change to the database's tables. Make one:
+A **migration** is a file with a change to the database's tables. `make:crud` can write it with the page: name the fields
+(`lynp make:crud Task --fields=title:string,done:bool,notes:text:nullable`), run `lynp migrate`, and go on with step 4. For
+more than that, such as defaults, make the table first, and `make:crud` reads its columns:
 
 ```bash
 lynp make:migration create_tasks
@@ -108,10 +109,15 @@ Generated CRUD page: /home/you/my-app/ui/pages/tasks.lynp
   Table:     tasks
   Fields:    title:string, priority:int, done:bool, notes:text (optional)
   Mode:      Paginated table (search, sort and paging in SQL)
-  Access:    anyone who can open the page (add --auth to require sign-in)
+
+Next steps:
+  lynp serve
+  Open http://127.0.0.1:8080/tasks
+
+Whoever is signed in may open the page and change its rows: sign up at http://127.0.0.1:8080/register.
 ```
 
-Check the `Fields:` line. If it says `name:string, status:string (optional)` instead of your columns, the generator could not find the table. See [Troubleshooting](#troubleshooting).
+Check the `Fields:` line. If it says `name:string, status:string (optional)` instead of your columns, the generator could not find the table: it wrote a migration with those two, too. See [Troubleshooting](#troubleshooting).
 
 ### Step 4: Run it
 
@@ -240,16 +246,16 @@ sub Tasks() {
 ## Command options
 
 ```text
-lynp make:crud <Model> [dir] [--fields=...] [--virtual] [--auth] [--force]
+lynp make:crud <Model> [dir] [--fields=...] [--virtual] [--public] [--force]
 ```
 
 | Option | Meaning | Example |
 | --- | --- | --- |
 | `<Model>` | Singular name in `CamelCase`, or a model class | `Task`, `BlogPost`, `App::Model::Invoice` |
 | `[dir]` | The app folder (default: the current folder) | `lynp make:crud Task ./my-app` |
-| `--fields=...` | List the fields yourself instead of reading the table | `--fields=title:string,done:bool` |
+| `--fields=...` | List the fields yourself instead of reading the table. A table that isn't there gets a migration with them. `name:type` after the model says the same | `--fields=title:string,done:bool` |
 | `--virtual` | Scrolling list instead of pages (see below) | `lynp make:crud LogEntry --virtual` |
-| `--auth` | Only signed-in users can open the page or call its functions | `lynp make:crud Invoice --auth` |
+| `--public` | Everybody can open the page and call its functions. Without it one must be signed in, and be an admin for the table of accounts (`--auth` says that too) | `lynp make:crud Faq --public` |
 | `--force` | Overwrite an existing page (your edits are lost) | `lynp make:crud Task --force` |
 
 ### How names are chosen
@@ -310,7 +316,7 @@ lynp make:crud Ticket "--fields=title,status:enum(open|in progress|closed),cost:
 
 Every field is `required` unless it has `:nullable`. Quote the whole `--fields=...` argument when an `enum` option has a space, as in the `Ticket` example. Enum options may use letters, digits, spaces, `_`, `.` and `-`.
 
-`--fields` only changes the generated page. It does not create the table: you still need the table, with those column names, in the database.
+A type that isn't in the list is refused. When the table isn't in the database, and no migration makes it yet, `--fields` also writes `database/migrations/<time>_create_<table>.pl`: `lynp migrate` runs it.
 
 ### Paginated or virtual (`--virtual`)
 
@@ -323,16 +329,17 @@ Every field is `required` unless it has `:nullable`. Quote the whole `--fields=.
 
 Both modes search and sort in SQL.
 
-### Signed-in users only (`--auth`)
+### Who may open the page (`--public`)
 
-`--auth` adds `auth();` above every function and the page:
+`make:crud` writes `auth();` above every function and the page, and `auth('admin');` for the table of accounts (`users`).
+`--public` leaves them out:
 
 ```perl
 auth();
 sub list_tasks(...) { ... }
 ```
 
-A signed-out visitor then gets **401 Authentication required** (or is redirected to `login_path` from `lyn.json`), and each server function answers 401 too. Your app decides who is signed in, usually with `Lyn::Auth->session_middleware`. See [Auth & Sessions](auth-and-middleware.md).
+A signed-out visitor is sent to `login_path` from `lyn.json`, or to the app's page at `/login`; without either the answer is **401 Authentication required**. Each server function answers 401. Your app decides who is signed in, usually with `Lyn::Auth->session_middleware`. See [Auth & Sessions](auth-and-middleware.md).
 
 To allow only some users, put an ability in the parentheses: `auth('admin');` allows users whose `role`, `roles`, `abilities` or `permissions` include `admin`.
 
@@ -477,7 +484,7 @@ if (length($status // '')) {
 
 ### 8. Show each user only their own rows
 
-For a table with a `user_id` column, on a page generated with `--auth`. `Auth->user` is the signed-in user (a hashref such as `{ id => 7, name => 'Ana' }`), or `undef` when nobody is signed in.
+For a table with a `user_id` column, on a page generated without `--public`. `Auth->user` is the signed-in user (a hashref such as `{ id => 7, name => 'Ana' }`), or `undef` when nobody is signed in.
 
 ```perl
 # list_tasks: uncomment the example under "Add your own"
@@ -509,7 +516,7 @@ For `created_at`, a column default such as `created_at TEXT DEFAULT CURRENT_TIME
 
 ### 10. Admins only
 
-Generate with `--auth`, then change each `auth();` line to require an ability:
+Generate the page, then change each `auth();` line to require an ability:
 
 ```perl
 auth('admin');
@@ -592,22 +599,25 @@ You can change the page freely. These protections are built in and worth keeping
 | Hammering the save/delete endpoints | `rate_limit` on `save_*` (60/min) and `delete_*` (30/min) |
 | Requests from other websites | Lyn's RPC endpoint already requires its own header and rejects cross-site origins |
 | A broken page reaching your app | `make:crud` compiles the page before writing it |
-| Private data | Nothing by default: add `--auth`, and per-user filters (recipe 8) where needed |
+| Private data | One must be signed in (unless `--public`); add per-user filters (recipe 8) where needed |
 
 ## Troubleshooting
 
 **`Error: CRUD page already exists: ui/pages/tasks.lynp (pass --force to overwrite)`**
 The page was generated before. This protects your edits. Use `--force` only if you want to start over.
 
-**`Warning: no columns found for table 'tasks', so the page uses placeholder fields (name, status).`**
+**`Warning: the fields are examples (name, status), as the table 'tasks' isn't there and --fields wasn't given.`**
 `make:crud` couldn't read the table. Check that:
 1. `lyn.json` names the database (`"database": "database/app.sqlite"`), or `app/boot.pl` registers it (`Lyn::Db->register(...)`).
 2. The table exists and has the expected name (the plural: `tasks` for `Task`).
 3. You ran the command in the app folder, or passed the folder: `lynp make:crud Task ./my-app`.
 
-Then run again with `--force`. Or skip the database: `--fields=title:string,done:bool`.
+Then delete the migration it wrote and run again with `--force`. Or name the fields: `--fields=title:string,done:bool`.
 
-**`Warning: could not run app/boot.pl ... Can't locate Lyn/Db/Migrator.pm`**
+**`Error: 2026_..._create_tasks.pl makes the table 'tasks': run `lynp migrate` first`**
+The table has a migration that hasn't run. Run it, and `make:crud` reads its columns.
+
+**`Warning: could not run the app ... Can't locate Lyn/Db/Migrator.pm`**
 Write `use Lyn::Db;` only. `Lyn::Db::Migrator` is loaded by `Lyn::Db` and has no file of its own.
 
 **`Error: Invalid model name: 'Bad Name'`**
@@ -620,7 +630,7 @@ The page exists but the table doesn't. Make the migration (Step 2) and run `lynp
 Nothing told Lyn where the database is. Add `"database": "database/app.sqlite"` to `lyn.json`, or `Lyn::Db->register(...)` to `app/boot.pl`.
 
 **`401 Authentication required`**
-The page was generated with `--auth` and nobody is signed in. Sign in first (see [Auth & Sessions](auth-and-middleware.md)), or remove the `auth();` lines if the page should be public.
+The page is for signed-in people and the app has no page at `/login`. Add a sign-in (`lynp new` writes one: see [Auth & Sessions](auth-and-middleware.md)), or generate the page with `--public --force` if everybody may use it.
 
 **`429 Too Many Requests`**
 `rate_limit` stopped a burst of calls. Raise the limit (recipe 11) if real users hit it.
@@ -663,7 +673,7 @@ my $saved = $t->rpc('save_task', [ { title => 'Test me', priority => 2 } ])->ass
 $t->rpc('list_tasks', [ 'Test me' ])->assert_ok->assert_json_path('result.total', 1);
 $t->rpc('delete_task', [ $saved->{id} ])->assert_ok;
 
-# Pages generated with --auth
+# Without --public one must be signed in (put acting_as() first in the file then)
 $t->rpc('list_tasks', [])->assert_status(401);
 $t->acting_as({ id => 1, role => 'admin' });
 $t->rpc('list_tasks', [])->assert_ok;

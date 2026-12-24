@@ -1,6 +1,6 @@
 # Lyn Perl (`.lynp`)
 
-> **Zero-CPAN-dependency full-stack JSX-in-Perl framework (`v0.13.0`)** — part of the [LynJSX](https://lynjsx.com) family alongside **Lyn PHP** (`.lyn`), **Lyn Ruby** (`.lynr`), and **Lyn Go** (`.lyng`).
+> **Zero-CPAN-dependency full-stack JSX-in-Perl framework (`v0.14.0`)** — part of the [LynJSX](https://lynjsx.com) family alongside **Lyn PHP** (`.lyn`), **Lyn Ruby** (`.lynr`), and **Lyn Go** (`.lyng`).
 
 **[Lyn Perl on lynjsx.com](https://lynjsx.com/perl)** · [Guides](https://lynjsx.com/perl/docs) · [Live demos](https://lynjsx.com/perl/demo)
 

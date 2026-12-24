@@ -37,7 +37,7 @@ Check your installation:
 
 ```bash
 lynp version
-# lyn-perl v0.13.0 (Perl v5.34.1)
+# lyn-perl v0.14.0 (Perl v5.34.1)
 ```
 
 ## Create & Run Your First App

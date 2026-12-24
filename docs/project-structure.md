@@ -156,18 +156,6 @@ Some rules of the development tools became stricter in the version that brought 
 - **Names of environments.** A name in `LYN_ENV` or `APP_ENV` that Lyn doesn't know, such as `staging` or a misspelled
   `prodution`, counts as production, and the log says so once. It counted as development. If you develop with a name of
   your own, write `local`. Known are `development`, `dev`, `local`, `test`, `testing`, `production` and `prod`.
-- **What `lynp` refuses** (after 0.13.0). A command stops at an option it doesn't know, and at an argument too many: both were
-  passed over. In a folder without an app it says so and writes nothing. `lynp new` needs a new or empty folder: it added
-  its files to what was there.
-- **Pages of `lynp make:crud`** (after 0.13.0) are for who is signed in, and a page for the accounts is for admins. They were
-  open to everybody unless `--auth` was given. `--public` opens one. Pages that are there stay as they are.
-- **Migrations of `app/boot.pl`** (after 0.13.0). One that calls `Lyn::Db::Migrator->new->migrate(...)` does so when the app
-  is served. `lynp migrate`, `migrate:status` and `migrate:rollback` run what they say and no more. New files are named in
-  UTC, and always later than the newest one there.
-- **A built app is a production app** (after 0.13.0) where neither `LYN_ENV` nor `APP_ENV` says otherwise, also in `.env`:
-  `lynp build` (or `cache`) was run for a server. `lynp serve` stays for developing; `lynp clear` undoes it.
-- **Signed-out visitors** (after 0.13.0) of a page with `auth()` go to the app's page at `/login`, if it has one, also without a
-  `login_path`. A page without a title has the app's or the folder's name, no longer `Lyn Perl App`.
 - **Failed jobs.** `job_progress` and the live channels say `The job failed`, in development too. Studio, `failed_jobs`
   and the log have the reason.
 - **CRUD pages that `lynp make:crud` wrote before** send every column of the table to the browser, and show and change
@@ -185,6 +173,18 @@ Some rules of the development tools became stricter in the version that brought 
   computer that passes on only your own address is fine now. See [Lyn Studio](studio-lsp-testing.md#who-gets-in).
 - **An adapter of your own** that makes `Lyn::Http::Request->new(...)` for another web server must pass the address that
   connected as `remote_addr`. Without one, nobody counts as the developer (it used to be `127.0.0.1`).
+- **What `lynp` refuses** (after 0.13.0). A command stops at an option it doesn't know, and at an argument too many: both were
+  passed over. In a folder without an app it says so and writes nothing. `lynp new` needs a new or empty folder: it added
+  its files to what was there.
+- **Pages of `lynp make:crud`** (after 0.13.0) are for who is signed in, and a page for the accounts is for admins. They were
+  open to everybody unless `--auth` was given. `--public` opens one. Pages that are there stay as they are.
+- **Migrations of `app/boot.pl`** (after 0.13.0). One that calls `Lyn::Db::Migrator->new->migrate(...)` does so when the app
+  is served. `lynp migrate`, `migrate:status` and `migrate:rollback` run what they say and no more. New files are named in
+  UTC, and always later than the newest one there.
+- **A built app is a production app** (after 0.13.0) where neither `LYN_ENV` nor `APP_ENV` says otherwise, also in `.env`:
+  `lynp build` (or `cache`) was run for a server. `lynp serve` stays for developing; `lynp clear` undoes it.
+- **Signed-out visitors** (after 0.13.0) of a page with `auth()` go to the app's page at `/login`, if it has one, also without a
+  `login_path`. A page without a title has the app's or the folder's name, no longer `Lyn Perl App`.
 - **Roles must exist.** `Lyn::Permissions->set_group_roles`, `set_user_roles`, `create_user_group` and
   `update_user_group` die with `Role #7 not found.` for the id of a role that doesn't exist.
 - **The console's own names.** With a password from `.env` the Admin Console answers to `localhost`, to IP addresses and

@@ -83,6 +83,7 @@ sub _run ($class, @argv) {
         or die 'lynp has no command ' . _shown($said) . '. It has ' . join(', ', map { $_->[0] } @COMMANDS) . ": see lynp help\n";
     return $class->_usage($command) if $name ne 'help' && grep { $_ eq '--help' } @argv;
     my ($pos, $flags) = _arguments($command, @argv);
+    return $class->_cmd_clear(_app_folder($pos->[0])) if $name eq 'clear';
     my $method = '_cmd_' . $name =~ tr/:/_/r;
     return $class->$method($pos, $flags);
 }
@@ -415,8 +416,9 @@ sub _cmd_build ($class, $pos, @) {
     return 0;
 }
 
-sub _cmd_clear ($class, $pos, @) {
-    my $proj = Lyn::Project->new(_config($pos->[0]));
+sub _cmd_clear ($class, @argv) {
+    my $dir  = shift @argv // '.';
+    my $proj = Lyn::Project->new(Lyn::Config->load($dir));
     $proj->clear_cache;
     print "Cleared cache at " . $proj->config->cache_dir . "\n";
     return 0;

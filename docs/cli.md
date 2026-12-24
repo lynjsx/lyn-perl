@@ -10,9 +10,10 @@ The `lynp` executable ships with `lyn-perl` and runs on stock Perl 5.34+ with ze
 | `lynp serve [dir] [--port 8080] [--host 127.0.0.1]` | Start the pure-Perl `DevServer` with state-preserving HMR, CSS hot-swap, compile-error overlay, Lyn Studio (`/_lyn/studio`), and Lyn Admin (`/_lyn/admin`) |
 | `lynp serve [dir] --split=api` | Start a microservice role (`api`, `ui`, `worker`) setting `LYN_SPLIT_ROLE` |
 | `lynp check [dir] [--format text\|json\|github]` | Compile and check every `.lynp` and `.lpl` file (exit 1 on any error) |
+| `lynp build [dir]` | Pre-compile all source files into `.lyn-cache/` for a server (also: `lynp cache`). A built app runs in production where neither `LYN_ENV` nor `APP_ENV` says otherwise |
 | `lynp list [dir] [--json]` | List all discovered pages, JSON endpoints, and server RPCs |
 | `lynp compile <file.lynp> [--js]` | Inspect generated Perl SSR code or browser JS island code |
-| `lynp build [dir]` | Pre-compile all source files into `.lyn-cache/` for a server (also: `lynp cache`). A built app runs in production where neither `LYN_ENV` nor `APP_ENV` says otherwise |
+| `lynp cache [dir]` | Pre-compile all source files into `.lyn-cache/` |
 | `lynp clear [dir]` | Remove `.lyn-cache/` |
 | `lynp queue:work [dir] [--once]` | Process durable background jobs (`--once` drains queued jobs and exits) |
 | `lynp schedule:run [dir]` | Execute all due cron tasks registered in `Lyn::Schedule` |

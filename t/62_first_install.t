@@ -11,7 +11,6 @@ use lib "$RealBin/lib", "$RealBin/../lib";    # (whole paths: the tests change t
 use File::Temp qw(tempdir);
 use IO::Socket::INET;
 use POSIX ();
-use Time::HiRes qw(time sleep);
 use LynTest::App qw(app_dir spew slurp ask json have_sqlite quietly);
 
 use Lyn::Auth;
@@ -179,15 +178,15 @@ admin
 429
 SAID
 
-    # An address without an account is answered as late as one with: the fastest of a few tries in turns
+    # An address without an account is answered as late as one with: the least of a few tries in turns
     my $times = in_app('auth', sub ($app) {
         Lyn::Db->table('users')->insert({ name => 'Bo', email => 'bo@example.com', password => Lyn::Auth->hash_password('long enough', iterations => 600_000) });
         my %best;
         for (1 .. 3) {
             for my $who ('bo@example.com', 'none@example.com') {
-                my $from = time;
+                my ($from) = times;    # (this process's own time: a busy machine doesn't count)
                 Lyn::Auth->attempt($who, 'wrong');
-                my $took = time - $from;
+                my $took = (times)[0] - $from;
                 $best{$who} = $took if !defined $best{$who} || $took < $best{$who};
             }
         }

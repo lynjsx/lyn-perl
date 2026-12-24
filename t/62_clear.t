@@ -77,6 +77,7 @@ sub lynp (@args) {
 sub fill ($app) {
     is((lynp('cache', $app))[0], 0, 'lynp cache');
     my $path  = Lyn::Config->load($app)->cache_dir;
+    Lyn::Env->built(0);    # Studio is used with `lynp serve`, which is development, after a build too
     my $store = Lyn::Dev::ActivityStore->new($path)->start;
     $store->add_mail({ at => time, from => 'b@example.com', to => ['a@example.com'], cc => [], bcc => [], headers => [], attachments => [], subject => 'Hi', text => 'x', html => '', transport => 'log', status => 'logged' });
     $store->run_ended($store->run_started($TASK), 'ran', 1, undef, [$TASK]);

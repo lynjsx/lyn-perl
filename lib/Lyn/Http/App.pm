@@ -574,7 +574,8 @@ sub _page_guard ($self, $route, $req) {
     my $reg = $self->{project}->server_registry;
     my $fail = sub ($err) {
         my $status = (blessed($err) && $err->can('status')) ? $err->status : 403;
-        my $login = $self->{config}->login_path;
+        # (an app with a page at /login needs no "login_path")
+        my $login = $self->{config}->login_path // ($self->_has_page('/login') ? '/login' : undef);
         if ($status == 401 && defined($login) && length($login)) {
             my $next = $req->path;
             $next .= '?' . $req->query_string if length($req->query_string // '');
@@ -594,6 +595,8 @@ sub _page_guard ($self, $route, $req) {
     }
     return undef;
 }
+
+sub _has_page ($self, $pattern) { return scalar grep { $_->{pattern} eq $pattern } @{ $self->{project}->page_routes } }
 
 # `rate_limit(...)` on the page and its layouts (apart from _page_guard, which live polls run too)
 sub _throttle_page ($self, $route, $req) {

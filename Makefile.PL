@@ -46,3 +46,8 @@ WriteMakefile(
         },
     },
 );
+
+# (an app that connects another database through DBI does without)
+print "Note: the apps of `lynp new` keep their data in SQLite, and the sqlite3 tool is missing.\n"
+    . "  Ubuntu, Debian: sudo apt install sqlite3     macOS: brew install sqlite\n"
+    unless grep { length && -x "$_/sqlite3" } split /:/, $ENV{PATH} // '';

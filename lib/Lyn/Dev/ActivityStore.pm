@@ -342,10 +342,10 @@ sub _stamp ($at, $random = undef) {
     return sprintf('%016.0f-%s', int($at * 1_000_000), $random // unpack('H*', Lyn::Auth->random_bytes(4)));
 }
 
-# The names of a folder's files, oldest first
+# The names of the store's files in a folder, oldest first. ("cache" can be a folder where the app has a studio/ too)
 sub _names ($self, $folder, $ending) {
     opendir(my $dir, "$self->{dir}/$folder") or return;
-    return sort grep { substr($_, -length $ending) eq $ending } readdir $dir;
+    return sort grep { substr($_, -length $ending) eq $ending && ($ending eq '.tmp' || /\A[0-9]{16}-/) } readdir $dir;
 }
 
 sub _delete ($self, $name) { return unlink "$self->{dir}/$name" }

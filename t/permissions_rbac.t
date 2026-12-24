@@ -5,6 +5,7 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 
 use Test::More;
+BEGIN { plan skip_all => 'needs the sqlite3 command-line tool' unless grep { -x "$_/sqlite3" } split /:/, $ENV{PATH} // '' }
 use File::Path qw(make_path);
 use File::Temp qw(tempdir);
 use JSON::PP qw(encode_json);

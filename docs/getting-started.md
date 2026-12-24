@@ -5,23 +5,39 @@ Lyn Perl brings full-stack reactive JSX components (`.lynp` files) to modern **P
 ## Requirements
 
 - **Perl 5.34 or newer** (macOS built-in Perl 5.34+, Linux distro Perl 5.36/5.38/5.40, `perlbrew`, or `plenv`)
+- **The `sqlite3` command-line tool**: the apps that `lynp new` makes keep their data in SQLite. (An app that connects another
+  database through DBI does without)
+- `make` and `git`, to install Lyn
 - Zero CPAN runtime dependencies (core modules only)
 - No Node.js, Webpack, or Vite required to develop or deploy
+
+```bash
+sudo apt install perl make git sqlite3     # Ubuntu, Debian
+brew install perl sqlite                   # macOS (make and git come with Xcode's tools: xcode-select --install)
+```
 
 ## Installation
 
 ```bash
+git clone https://github.com/lynjsx/lyn-perl.git
+cd lyn-perl
 perl Makefile.PL
 make
-make test
-make install
+sudo make install
+cd ..
 ```
+
+`make test` runs Lyn's own tests, if you want them. Without `sudo` there are two ways:
+
+- use the clone: `mkdir -p ~/.local/bin && ln -s "$PWD/bin/lynp" ~/.local/bin/lynp` (in `lyn-perl`, with `~/.local/bin` on your `PATH`);
+- install into a folder of yours: `perl Makefile.PL INSTALL_BASE=~/perl5 && make install`, with `~/perl5/bin` on your `PATH`.
+  A server that runs `app.psgi` itself (Starman, plackup) then needs `export PERL5LIB=~/perl5/lib/perl5`.
 
 Check your installation:
 
 ```bash
 lynp version
-# lyn-perl v0.13.0 (Perl v5.34.1)
+# lyn-perl v0.14.0 (Perl v5.34.1)
 ```
 
 ## Create & Run Your First App
@@ -29,8 +45,13 @@ lynp version
 ```bash
 lynp new my-app
 cd my-app
+lynp migrate
 lynp serve
 ```
+
+`lynp new` prints these steps too. The app has sign-up (`/register`), sign-in (`/login`), sign-out and a `/dashboard`. Other
+starters: `--minimal` (one page), `--api` (JSON endpoints and no pages) and `--saas` (also `/projects`, where people see and
+change their own only, and `/settings`).
 
 Open:
 - **App**: `http://127.0.0.1:8080/` (live **state-preserving HMR**, CSS hot-swap, and compile-error overlay enabled automatically in dev — see [Hot Module Replacement](studio-lsp-testing.md#hot-module-replacement-hmr))
@@ -38,6 +59,46 @@ Open:
 - **Lyn Admin**: `http://127.0.0.1:8080/_lyn/admin`
 
 Edit any `.lynp` page or component under `ui/` to hot-swap markup and handlers while keeping island `state()` and scroll position intact, or edit `public/style.css` to reload styles without touching DOM state. In production (`LYN_ENV=production` or `dev => 0`), HMR is disabled completely (`/_lyn/hmr` returns `404`, no `<meta name="lyn-hmr">` or `hmr.js` is emitted, and static MPA pages ship 0 bytes of JS).
+
+## Your First Page
+
+This page keeps notes, and every open browser sees a new one. Make its model and table:
+
+```bash
+lynp make:model Note --migration
+lynp migrate
+```
+
+and write it over `ui/pages/index.lynp`:
+
+```perl
+# ui/pages/index.lynp
+use Note;
+
+sub save_note($text) {
+    my $clean = validate({ text => $text }, { text => 'required|min:2|max:140' });
+    Note->create({ title => $clean->{text} });
+    return Note->all;
+}
+
+sub Notes() {
+    my $notes = live('notes', Note->all);
+    my $draft = state('');
+    Page->title("Notes (" . scalar(@{$notes}) . ")");
+
+    return (
+        <section>
+            <input value={$draft} onInput={sub ($e) { $draft = $e->target->value; }} />
+            <button onClick={sub { $notes = save_note($draft); $draft = ''; }}>Add</button>
+            <ul>{map { <li>{$_->{title}}</li> } @{$notes}}</ul>
+        </section>
+    );
+}
+```
+
+`save_note` runs on the server; the button calls it as if it were next to it. [Components, state and handlers](components.md)
+goes on from here, and `lynp make:crud Product --fields=name:string,price:float` writes a whole page for a table, with the
+[migration](database.md) and a form.
 
 ## Environment Variables & `.env`
 
@@ -51,7 +112,7 @@ Lyn::Env->load(dirname(dirname(__FILE__)) . '/.env');   # the .env next to lyn.j
 
 my $port    = Lyn::Env->int('PORT', 8080);
 my $debug   = Lyn::Env->bool('LYN_DEBUG', 0);
-my $secret  = Lyn::Env->require_key('LYN_APP_SECRET');
+my $key     = Lyn::Env->require_key('APP_KEY');          # what signs sessions: Lyn::Auth->secret($key)
 my $db_path = Lyn::Env->get('DB_PATH', 'database/app.sqlite');
 ```
 
@@ -60,9 +121,9 @@ No `.env` is fine (a server may set the variables itself). One that can't be rea
 Example `.env`:
 
 ```dotenv
-# LYN_ENV=production          # on the server: no dev errors, HMR or Studio
+APP_ENV=development          # production on the server: no dev errors, HMR or Studio
+APP_KEY=change-me-to-32-random-bytes-from-openssl-rand   # `lynp new` writes one; a server needs its own: openssl rand -hex 32
 PORT=8080
-LYN_APP_SECRET=change-me-to-48-random-bytes-from-openssl-rand   # required in production (>= 32 bytes): openssl rand -hex 48
 DB_PATH=database/app.sqlite
 REDIS_HOST=127.0.0.1
 REDIS_PORT=6379
@@ -82,7 +143,7 @@ S3_SECRET_KEY=your-secret-key
 ```text
 my-app/
 ├── lyn.json              # The project's settings: name, folders, database, port
-├── .env                  # APP_ENV, APP_KEY (random), DB settings (gitignored)
+├── .env                  # APP_NAME, APP_ENV, APP_KEY (random), DB settings (gitignored, mode 0600)
 ├── app.psgi              # PSGI 1.1 entrypoint (lynp serve / Starman / Gazelle / plackup)
 ├── app/
 │   └── boot.pl           # Runs once at startup (Env, Db, Cache, Queue, Schedule); your modules live here too

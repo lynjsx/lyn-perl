@@ -4,6 +4,7 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 use utf8;
+use POSIX ();
 use Test::More;
 use Cwd qw(abs_path);
 use Encode ();
@@ -188,13 +189,14 @@ subtest 'lynp new' => sub {
     is($exit, 0, 'makes an app') or diag $err;
     is($err, '', 'quietly');
     my $dir = "$home/" . Encode::encode('UTF-8', 'мой магазин-2');
-    my @files = qw(.env .gitignore app.psgi app/boot.pl database/migrations/.gitkeep lyn.json public/style.css ui/components/Counter.lynp ui/pages/index.lynp ui/pages/layout.lynp);
+    my @files = qw(.env .gitignore app.psgi app/boot.pl database/migrations/DAY_000000_create_users.pl lyn.json public/style.css ui/components/Counter.lynp ui/pages/index.lynp ui/pages/layout.lynp ui/pages/dashboard.lynp ui/pages/login.lynp ui/pages/register.lynp);
+    s/DAY/POSIX::strftime('%Y_%m_%d', gmtime)/e for @files;
     is_deeply([ sort grep { length } map { s{\A\Q$dir\E/}{}r } split /\n/, qx(find "$dir" -type f) ], [ sort @files ], 'the standard layout');
     is_deeply(JSON::PP->new->decode(slurp("$dir/lyn.json") =~ s/(.*)/Encode::decode('UTF-8', $1)/sre), {
-        name => 'Мой Магазин 2', pages => 'ui/pages', components => 'ui/components', extension => 'lynp', public => 'public', cache => '.lyn-cache', navigation => 'spa',
+        name => 'Мой Магазин 2', pages => 'ui/pages', login_path => '/login', components => 'ui/components', extension => 'lynp', public => 'public', cache => '.lyn-cache', navigation => 'spa',
         bootstrap => 'app/boot.pl', database => 'database/app.sqlite', migrations => 'database/migrations', port => 8080,
     }, 'the standard keys, named after its folder');
-    like($out, qr/Run: lynp serve 'мой магазин-2'/, 'and how to start it');
+    like($out, qr{^Next steps:\n  cd 'мой магазин-2'\n  (\S+) migrate\n  \1 serve\n  Open http://127\.0\.0\.1:8080\n}m, 'and how to start it');
     is((stat "$dir/.env")[2] & 0777, 0600, "its key is for this user's eyes");
     my ($key) = slurp("$dir/.env") =~ /^(?:LYN_APP_SECRET|APP_KEY)=(\S+)$/m;
     like($key, qr/\A[0-9a-f]{64}\z/, 'a key of its own');
@@ -207,19 +209,20 @@ subtest 'lynp new' => sub {
     like($out, qr{/\s+-> <\w+ />}, 'with a page');
     is((lynp('check', $dir, { env => { PLACK_ENV => 'deployment' } }))[0], 0, 'also as a server runs it');
 
-    # A second time, and into a folder with files
+    # A second time, and into a folder with files: refused, and nothing is written
     spew("$dir/ui/pages/index.lynp", $PAGE);
-    ($exit, $out) = lynp('new', $dir);
-    is($exit, 0, 'again');
+    ($exit, undef, $err) = lynp('new', $dir);
+    is($exit, 1, 'not again');
+    like($err, qr/holds files already \(\.env\): lynp new needs a new or empty folder$/m, 'with the reason');
     is(slurp("$dir/ui/pages/index.lynp"), $PAGE, 'what is there stays');
-    is(slurp("$dir/.env") =~ /\Q$key\E/ ? 1 : 0, 1, 'its key too');
-    like($out, qr/Kept existing ui\/pages\/index\.lynp/, 'and is named');
     spew("$home/notes/readme.txt", 'mine');
-    is((lynp('new', "$home/notes"))[0], 0, 'beside other files');
-    is(slurp("$home/notes/readme.txt"), 'mine', 'which are left alone');
+    is((lynp('new', "$home/notes"))[0], 1, 'nor beside other files');
+    ok(!-e "$home/notes/lyn.json", 'nothing is written');
+    spew("$home/cloned/.git/HEAD", 'x');
+    is((lynp('new', "$home/cloned"))[0], 0, 'a new repository is an empty folder');
 
-    is_deeply([ (lynp('new'))[ 0, 2 ] ], [ 1, "Usage: lynp new <directory> [--ext=lynp|lpl]\n" ], 'without a name');
-    is((lynp('new', '--help'))[0], 1, 'an option is no name');
+    is_deeply([ (lynp('new'))[ 0, 2 ] ], [ 1, "Usage: lynp new <folder>   (lynp new my-app)\n" ], 'without a name');
+    is((lynp('new', '--name'))[0], 1, 'an option is no name');
     spew("$home/file", 'x');
     is_deeply([ (lynp('new', "$home/file"))[ 0, 2 ] ], [ 1, "Error: '$home/file' is a file, not a folder\n" ], 'a file in the way');
     is_deeply([ (lynp('new', "$home/file/app"))[0] ], [1], 'also further up');

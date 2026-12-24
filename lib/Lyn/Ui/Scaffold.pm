@@ -6,9 +6,11 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 
 use Cwd ();
+use File::Basename ();
 use Lyn::SourceFile;
 use File::Spec;
 use Lyn::Compiler::FileCompiler;
+use Lyn::Db::NewMigration;
 use Lyn::Ui::UiKit;
 
 # `lynp make:crud <Model>`: generates a database-backed CRUD page (.lynp) with server functions to list (search,
@@ -40,7 +42,7 @@ sub parse_fields ($class, $spec) {
     for my $part (split /,/, $spec // '') {
         $part =~ s/^\s+|\s+$//g;
         next unless length $part;
-        my ($name, $type, $flag) = map { my $s = $_ // ''; $s =~ s/^\s+|\s+$//g; $s } split /:/, $part;
+        my ($name, $type, $flag, $more) = map { my $s = $_ // ''; $s =~ s/^\s+|\s+$//g; $s } split /:/, $part;
         $name =~ s/[^A-Za-z0-9_]//g;
         next if $name eq '' || $name !~ $IDENT || $SKIP_COLUMNS{ lc $name } || $seen{ lc $name }++;
         my $options;
@@ -54,30 +56,45 @@ sub parse_fields ($class, $spec) {
             $type = 'enum';
         }
         $type = lc($type || 'string');
-        $type = 'string' unless $FIELD_TYPE{$type};
+        die "Unknown field type '" . _printable($type) . "' for $name. There are string, text, int, float, bool, email and enum(a|b), and :nullable after one for a field that may be empty\n"
+            unless $FIELD_TYPE{$type};
+        $flag = lc($flag // '');
+        die "Unknown option '" . _printable($flag) . "' for $name: only :nullable can follow the type\n" unless $flag =~ /\A(?:nullable|required|)\z/ && !defined $more;
         push @out, {
             name     => $name,
             type     => $type,
             label    => _label($name),
-            required => lc($flag // '') eq 'nullable' ? 0 : 1,
+            required => $flag eq 'nullable' ? 0 : 1,
             ($options ? (options => $options) : ()),
         };
     }
     return \@out;
 }
 
+sub _printable ($text) { return substr($text, 0, 40) =~ s/[^\x20-\x7e]/?/gr }
+
 # Writes the page; returns { path, component, table, route, fields, singular, plural, guessed_fields }.
 #
 # $model is a Lyn::Db::Model class, a table's name, or a new thing's name. A table that is there is used as it is: its
 # own name and columns. With `project` (a loaded Lyn::Project), a page that would take over another one's name, address
-# or functions isn't written.
+# or functions isn't written. With `migrations_dir`, a table that isn't there gets its migration too, unless one makes it
+# already.
+#
+# `auth => 1`: who is signed in may open the page and call its functions; `auth => 'admin'`: who has the role admin. A page
+# for the table of accounts is for admins, unless `public => 1`.
 sub generate_crud ($class, $model, %opts) {
     my $pages_dir = $opts{pages_dir} // die "generate_crud: pages_dir is required\n";
     for my $name ($model // '', map { $_->{name} } @{ $opts{fields} // [] }) {
         die "A name is " . length($name) . " characters long: $MAX_NAME is the most\n" if length($name) > $MAX_NAME;
     }
     die 'A page for ' . @{ $opts{fields} } . " fields: $MAX_FIELDS is the most\n" if @{ $opts{fields} // [] } > $MAX_FIELDS;
-    my ($singular, $table, $fields, $guessed, $plural, $kept) = $class->introspect($model, $opts{fields});
+    my ($singular, $table, $fields, $guessed, $plural, $kept, $exists) = $class->introspect($model, $opts{fields});
+    my $auth = $opts{auth} ? ($opts{auth} eq 'admin' ? 'admin' : 1) : 0;
+    $auth = $opts{public} ? 0 : 'admin' if $table eq _accounts_table();
+    my $dir    = $exists ? undef : $opts{migrations_dir};
+    my $making = defined $dir ? Lyn::Db::NewMigration->making($dir, $table) : undef;
+    die File::Basename::basename($making) . " makes the table '$table': run `lynp migrate` first, and the page gets its columns (or name them with --fields)\n"
+        if defined $making && $guessed;
 
     my $slug        = _snake($singular);
     my $plural_slug = _snake($plural);
@@ -108,7 +125,7 @@ sub generate_crud ($class, $model, %opts) {
         fields   => $fields,
         kept     => $kept,
         virtual  => $opts{virtual} ? 1 : 0,
-        auth     => $opts{auth} ? 1 : 0,
+        auth     => $auth,
         connection => _connection_name(),
     );
 
@@ -125,6 +142,7 @@ sub generate_crud ($class, $model, %opts) {
 
     # (the template is already UTF-8 bytes (▲ ✕): written as they are)
     Lyn::Ui::UiKit::write_new($path, $source, $opts{overwrite}, 'CRUD page');
+    my $migration = defined $dir && !defined $making ? Lyn::Db::NewMigration->write($dir, "create_$table", $fields) : undef;
 
     return {
         path      => $path,
@@ -135,7 +153,15 @@ sub generate_crud ($class, $model, %opts) {
         singular  => $singular,
         plural    => $plural,
         guessed_fields => $guessed ? 1 : 0,
+        auth      => $auth,
+        migration => $migration,                      # the file that was written, or undef
+        migrates  => defined $dir ? 1 : 0,            # whether the table waits for `lynp migrate`
     };
+}
+
+sub _accounts_table () {
+    require Lyn::Auth;
+    return Lyn::Auth->table_name;
 }
 
 # Whether the app has room for the page: components, functions and addresses are found by name, across files
@@ -165,7 +191,7 @@ sub _connection_name () {
     return defined $name && $name ne 'default' && $name =~ $IDENT ? $name : undef;
 }
 
-# ($singular, $table, $fields, $guessed, $plural, $kept) from a model class, a table or a new name, and an explicit field
+# ($singular, $table, $fields, $guessed, $plural, $kept, $exists) from a model class, a table or a new name, and an explicit field
 # list or the table's columns. $kept: [name, whether a new row needs it] of each column that is left out
 sub introspect ($class, $model, $explicit = undef) {
     my $raw = $model // '';
@@ -211,7 +237,7 @@ sub introspect ($class, $model, $explicit = undef) {
         { name => 'name',   type => 'string', label => 'Name',   required => 1 },
         { name => 'status', type => 'string', label => 'Status', required => 0 },
     ] if $guessed;
-    return ($singular, $table, $fields, $guessed, $plural, \@kept);
+    return ($singular, $table, $fields, $guessed, $plural, \@kept, $columns || ($db && $db->connection->dialect eq 'other') ? 1 : 0);
 }
 
 # A database Lyn can't list the tables of: the keys of one row are all there is to learn
@@ -297,7 +323,7 @@ sub render ($class, %a) {
     my @names  = map { $_->{name} } @$fields;
     my @search = map { $_->{name} } grep { $_->{type} =~ /\A(?:string|text|email|enum)\z/ } @$fields;
     my $per    = $a{virtual} ? 500 : 15;
-    my $auth   = $a{auth} ? "auth();\n" : '';
+    my $auth   = !$a{auth} ? '' : $a{auth} eq 'admin' ? "auth('admin');\n" : "auth();\n";
 
     my $cols_q   = join(', ', map { _q($_) } @names);
     my $search_q = join(', ', map { _q($_) } @search);

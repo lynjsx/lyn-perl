@@ -3,7 +3,7 @@ use v5.34;
 use strict;
 use warnings;
 use FindBin qw($RealBin);
-use lib "$RealBin/../lib";
+use lib "$RealBin/../lib", "$RealBin/../lib/perl5";    # a clone, or a folder of one's own (INSTALL_BASE)
 use Lyn::Cli;
 
 exit Lyn::Cli->main(@ARGV);

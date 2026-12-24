@@ -1,17 +1,18 @@
-# Lyn Perl (.lynp · v0.13.0)
+# Lyn Perl (.lynp · v0.14.0)
 
-> Version: v0.13.0 · Canonical: https://lynjsx.com/perl/llms.txt · Pinned: https://lynjsx.com/perl/v0.13.0/llms.txt
-> Zero-CPAN-dependency full-stack JSX-in-Perl framework (`v0.13.0`, Perl 5.34+, core modules only, no Node.js). Components are PascalCase Perl subroutines returning inline JSX in `.lynp` files; static components ship 0 bytes of JavaScript, reactive islands compile to tree-shaken JS (`__pe.pl`), and lowercase subroutines called from event handlers become CSRF-protected server RPCs at `POST /_lyn/rpc`. Runs standalone via built-in server or PSGI (`Starman`/`Gazelle`), embeds in Mojolicious & Dancer2, and ships a production-ready Application Admin Console (`/_lyn/admin`) with Granular RBAC.
+> Version: v0.14.0 · Canonical: https://lynjsx.com/perl/llms.txt · Pinned: https://lynjsx.com/perl/v0.14.0/llms.txt
+> Zero-CPAN-dependency full-stack JSX-in-Perl framework (`v0.14.0`, Perl 5.34+, core modules only, no Node.js). Components are PascalCase Perl subroutines returning inline JSX in `.lynp` files; static components ship 0 bytes of JavaScript, reactive islands compile to tree-shaken JS (`__pe.pl`), and lowercase subroutines called from event handlers become CSRF-protected server RPCs at `POST /_lyn/rpc`. Runs standalone via built-in server or PSGI (`Starman`/`Gazelle`), embeds in Mojolicious & Dancer2, and ships a production-ready Application Admin Console (`/_lyn/admin`) with Granular RBAC.
 
 ## Install & Verification Loop
 
 ```bash
-perl Makefile.PL && make && make test && make install   # or run from repo: perl -Ilib bin/lynp ...
-lynp new my-app && cd my-app                            # scaffold lyn.json, app.psgi, ui/pages/
+sudo apt install perl make git sqlite3                  # macOS: brew install perl sqlite
+perl Makefile.PL && make && sudo make install           # or a link to the clone's bin/lynp on the PATH
+lynp new my-app && cd my-app && lynp migrate            # with /register, /login, /dashboard; or --minimal, --api, --saas
 lynp check . --format json                              # compile & check every .lynp file (text|json|github; exit 0/1)
 lynp list . --json                                      # inspect pages, endpoints, server RPCs
 lynp serve --port 8080                                  # dev server + state-preserving HMR + Studio (/_lyn/studio) + Admin (/_lyn/admin)
-lynp cache .                                            # pre-compile .lynp files into .lyn-cache/
+lynp build .                                            # pre-compile .lynp files into .lyn-cache/ (production without LYN_ENV)
 prove -Ilib t/                                          # run Test::More / Lyn::Testing::AppTester suite
 # Production PSGI: starman --listen :8080 --workers 4 app.psgi
 ```
@@ -87,7 +88,7 @@ Online docs: https://lynjsx.com/perl/docs
 - [Shared Context, Page & z_index](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/context.md): cross-island `context()`, reactive `Page->*`, stacking layers
 - [Perl Functions in the Browser](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/browser-stdlib.md): supported `__pe.pl` builtins, `sort_by`/`slice`, server-only boundaries
 - [Shareable UI Kit](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/ui-kit.md): `DataTable`, `Pagination`, `VirtualList`, `CrudPanel`, `.lyn-ui.json` bundles (`lynp ui:*`)
-- [Generate a CRUD Page](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/crud-generator.md): `lynp make:crud` SQL search/sort/paging, typed validation, `--virtual`, `--auth`
+- [Generate a CRUD Page](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/crud-generator.md): `lynp make:crud` SQL search/sort/paging, typed validation, the migration of a new table, `--virtual`, `--public` (signed-in people otherwise)
 - [JSON Endpoints, Validation & Middleware](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/endpoints.md): `route()`, `validate()`, `Lyn::Http::Response`, `$app->use`
 - [Database, Query Builder, Models & Migrations](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/database.md): `Lyn::Db`, lazy `register`, WAL SQLite3 + `DBI`, `Model`, `Migrator`
 - [Cache & Zero-Dep Redis Driver](https://raw.githubusercontent.com/lynjsx/lyn-perl/main/docs/cache.md): `MemoryStore`, `FileStore`, pure-Perl RESP2 `RedisStore`

@@ -45,6 +45,7 @@ sub new ($class, %opts) {
         quiet => $opts{quiet} ? 1 : 0,
         # The developer's pages this app has, to name at the start
         tools => $opts{tools} // [qw(studio admin)],
+        note  => $opts{note},    # what to print first, once the port is taken
         sock  => undef,
         # Request limits: one slow or huge client must not pin the single-threaded dev server. `timeout` is for a
         # whole request to arrive, and for the client to take each next part of the answer.
@@ -92,6 +93,7 @@ sub run ($self, %opts) {
     my $psgi = ref($self->{app}) eq 'CODE' ? $self->{app} : $self->{app}->to_psgi;
 
     if (!$self->{quiet}) {
+        print $self->{note} // '';
         print "Lyn Perl dev server listening on http://$self->{host}:$self->{port}\n";
         # Both are for this computer: with --host 0.0.0.0 (a phone on the network), open them at localhost
         my $here = $self->{host} eq '0.0.0.0' ? 'localhost' : $self->{host};

@@ -932,6 +932,7 @@ sub _ui_crud ($self, $req) {
             auth      => $flag{auth},
             overwrite => $flag{force},
             project   => $self->{project},
+            migrations_dir => $config->migrations_dir,
         );
     });
     $self->_refresh;
@@ -942,7 +943,9 @@ sub _ui_crud ($self, $req) {
         component => $made->{component},
         table     => $made->{table},
         route     => $route ? $route->{pattern} : $made->{route},
-        mode      => $flag{virtual} ? 'VirtualList' : 'Paginated DataTable',
+        mode      => ($flag{virtual} ? 'VirtualList' : 'Paginated DataTable')
+            . ($made->{auth} ? $made->{auth} eq 'admin' ? ', for admins' : ', for signed-in people' : ', open to everybody')
+            . (defined $made->{migration} ? '; ' . $self->_rel_path($made->{migration}) . ' makes its table' : ''),
     });
 }
 

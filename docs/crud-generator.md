@@ -54,44 +54,46 @@ cd my-app
 
 ### Step 2: Create the table
 
-`make:crud` reads the table's columns from the database, so the table must exist first. Create `bootstrap.pl` in the app's root folder (next to `lyn.json`). Lyn runs this file once when the app starts, and `make:crud` runs it too:
+`make:crud` reads the table's columns from the database, so the table must exist first. A **migration** is a file with a
+change to the database's tables. Make one:
+
+```bash
+lynp make:migration create_tasks
+```
+
+Open the file it names (in `database/migrations/`) and write the columns in its `up`:
 
 ```perl
-# bootstrap.pl
-use strict;
-use warnings;
-use File::Basename qw(dirname);
-use Lyn::Db;    # also loads Lyn::Db::Migrator: there is no separate `use` for it
-
-my $root = dirname(__FILE__);
-
-# 1. Tell Lyn where the database lives. The file (and the storage/ folder) are created on first use.
-Lyn::Db->register(sub { Lyn::Db->connect("$root/storage/app.sqlite3") });
-
-# 2. Create the tables. Each migration runs once, in order, and is remembered in the database.
-Lyn::Db::Migrator->new->run([
-    ['001_create_tasks', <<'SQL'],
-        CREATE TABLE tasks (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            title      TEXT    NOT NULL,
-            priority   INTEGER NOT NULL DEFAULT 1,
-            done       BOOLEAN NOT NULL DEFAULT 0,
-            notes      TEXT,
-            created_at TEXT    DEFAULT CURRENT_TIMESTAMP
-        );
-SQL
-]);
-
-1;
+    up => sub ($schema, $db) {
+        $schema->create('tasks', sub ($t) {
+            $t->id;
+            $t->string('title');
+            $t->integer('priority')->default(1);
+            $t->boolean('done')->default(0);
+            $t->text('notes')->nullable;
+            $t->timestamps;
+        });
+    },
 ```
+
+Then run it:
+
+```bash
+lynp migrate
+```
+
+The table is now in `database/app.sqlite`, the file `lyn.json` names under `"database"`. It was created just now, on its
+first use.
 
 Things to notice:
 
 - The table name is the **plural, snake_case** form of the model name: `Task` → `tasks`, `BlogPost` → `blog_posts`. `make:crud` looks for exactly that name.
-- `NOT NULL` makes a field **required** in the form. Columns without it are optional.
+- A column is **required** in the form unless it is `->nullable`.
 - `id`, `created_at`, `updated_at` and `deleted_at` never appear in the form. The database fills them in, or you do in code.
 
-> **Never ran a migration before?** A migration is a named piece of SQL that changes the schema. `Migrator` keeps a list of the names it has already run (in a `_lyn_migrations` table), so restarting the app does not create the table twice. To change the table later, *add* a new entry such as `['002_add_due_date', 'ALTER TABLE tasks ADD COLUMN due_date TEXT;']`. Don't edit `001`: it has already run.
+> **Never ran a migration before?** The database remembers the names of the migrations it ran, so `lynp migrate` runs each one once. To change the table later, make *another* one, such as `lynp make:migration add_due_date_to_tasks`, and run `lynp migrate` again. Don't edit the first one: it has already run. See [Schema Migrations](database.md#schema-migrations).
+
+Your app was made before `lynp new` wrote these files, or its database is not SQLite? [Upgrading an existing project](project-structure.md#upgrading-an-existing-project) and [Database](database.md) show how to name a database.
 
 ### Step 3: Generate the page
 
@@ -117,7 +119,7 @@ Check the `Fields:` line. If it says `name:string, status:string (optional)` ins
 lynp serve
 ```
 
-Open `http://127.0.0.1:8083/tasks` and try everything:
+Open `http://127.0.0.1:8080/tasks` and try everything:
 
 1. Click **+ New task** and press **Save** with the form empty. You get `Title is required. Priority is required.`
 2. Fill in a title and priority, tick **Done**, and Save. The row appears at the top.
@@ -175,7 +177,9 @@ sub list_tasks($search = '', $sort_by = 'id', $sort_dir = 'desc', $page = 1, $pe
 }
 ```
 
-The query asks for `id` and `@columns` only, so nothing else of the table reaches the browser: a column you want in the page has to be in `@columns`. Whole numbers beyond 9007199254740991, which JavaScript would round, go there as text and come back digit by digit, so Edit and Delete find the row they were clicked on.
+The query asks for `id` and `@columns` only, so nothing else of the table reaches the browser: a column you want in the page has to be in `@columns`. Whole numbers
+beyond 9007199254740991, which JavaScript would round, go there as text and come back digit by digit, so Edit and Delete
+find the row they were clicked on.
 
 The browser sends the arguments, so the function treats them as untrusted input. A sort column outside `@columns` falls back to `id`, the direction is either `ASC` or `DESC`, `$per_page` stays between 1 and 500, and the search text is passed as a bound `?` parameter, never pasted into the SQL.
 
@@ -259,10 +263,10 @@ lynp make:crud <Model> [dir] [--fields=...] [--virtual] [--auth] [--force]
 | `News` | `news` | `news.lynp` → `/news` | `News` | `list_news`, `save_news`, ... |
 | `App::Model::Invoice` | its `table_name`, else `invoices` | `invoices.lynp` → `/invoices` | `Invoices` | `list_invoices`, ... |
 
-A model class (a `Lyn::Db::Model` subclass loaded by `bootstrap.pl`) can name its own table:
+A model class (a `Lyn::Db::Model` subclass loaded by `app/boot.pl`) can name its own table:
 
 ```perl
-# bootstrap.pl
+# app/boot.pl
 package App::Model::Todo {
     use parent -norequire, 'Lyn::Db::Model';
     sub table_name { 'tasks' }    # make:crud App::Model::Todo uses the `tasks` table, at /todos
@@ -273,7 +277,7 @@ Names may only use letters, digits and `_`, and must start with a letter. `Bad N
 
 ### Choosing the fields
 
-**From the database (default).** Without `--fields`, `make:crud` runs your `bootstrap.pl`, then reads the table's columns:
+**From the database (default).** Without `--fields`, `make:crud` runs your `app/boot.pl`, then reads the table's columns:
 
 | Column type in SQLite | Field type | Form input |
 | --- | --- | --- |
@@ -597,23 +601,23 @@ The page was generated before. This protects your edits. Use `--force` only if y
 
 **`Warning: no columns found for table 'tasks', so the page uses placeholder fields (name, status).`**
 `make:crud` couldn't read the table. Check that:
-1. `bootstrap.pl` is in the app's root folder and registers the database (`Lyn::Db->register(...)`).
+1. `lyn.json` names the database (`"database": "database/app.sqlite"`), or `app/boot.pl` registers it (`Lyn::Db->register(...)`).
 2. The table exists and has the expected name (the plural: `tasks` for `Task`).
 3. You ran the command in the app folder, or passed the folder: `lynp make:crud Task ./my-app`.
 
 Then run again with `--force`. Or skip the database: `--fields=title:string,done:bool`.
 
-**`Warning: could not run bootstrap.pl ... Can't locate Lyn/Db/Migrator.pm`**
+**`Warning: could not run app/boot.pl ... Can't locate Lyn/Db/Migrator.pm`**
 Write `use Lyn::Db;` only. `Lyn::Db::Migrator` is loaded by `Lyn::Db` and has no file of its own.
 
 **`Error: Invalid model name: 'Bad Name'`**
 Use one CamelCase word: `BadName`, or `Bad_Name`.
 
 **The page shows an error like `no such table: tasks`**
-The page exists but the table doesn't. Add the migration (Step 2) and restart `lynp serve`, because `bootstrap.pl` runs at startup.
+The page exists but the table doesn't. Make the migration (Step 2) and run `lynp migrate`.
 
 **`No Lyn::Db connection registered for 'default'`**
-Nothing told Lyn where the database is. Add `Lyn::Db->register(...)` to `bootstrap.pl`.
+Nothing told Lyn where the database is. Add `"database": "database/app.sqlite"` to `lyn.json`, or `Lyn::Db->register(...)` to `app/boot.pl`.
 
 **`401 Authentication required`**
 The page was generated with `--auth` and nobody is signed in. Sign in first (see [Auth & Sessions](auth-and-middleware.md)), or remove the `auth();` lines if the page should be public.
@@ -667,4 +671,4 @@ $t->rpc('list_tasks', [])->assert_ok;
 done_testing;
 ```
 
-Point the app at a test database while testing, for example with `Lyn::Env->get('DB_PATH', ...)` in `bootstrap.pl`. See [Lyn Studio, LSP & AppTester](studio-lsp-testing.md).
+Point the app at a test database while testing, for example with `Lyn::Env->get('DB_PATH', ...)` in `app/boot.pl`. See [Lyn Studio, LSP & AppTester](studio-lsp-testing.md).

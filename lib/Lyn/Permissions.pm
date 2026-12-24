@@ -47,13 +47,17 @@ sub _now_ts () {
     return strftime('%Y-%m-%d %H:%M:%S', gmtime);
 }
 
+# Whether the app's database holds the roles. One that can't be reached is an error, not "no database": a change would go to
+# this process's memory, be answered with success and be lost, and a role taken away would still be there afterwards.
 sub _use_db () {
     return 0 unless Lyn::Db->has_connection;
-    my $conn = eval { Lyn::Db->connection };
-    return 0 unless $conn;
+    my $conn = Lyn::Db->connection;
     return 0 if $conn->driver eq 'sqlite_cli' && ($conn->path // '') eq ':memory:';
     return 1;
 }
+
+# (dies when the database can't say; Lyn::Db->has_table would say no)
+sub _has_table ($name) { return Lyn::Db->connection->find_table($name) }
 
 # -----------------------------------------------------------------------------
 # Programmatic registration, overrides, cache & reset
@@ -263,79 +267,37 @@ sub is_active {
 
 sub has_tables {
     return 0 unless _use_db();
-    return (Lyn::Db->has_table(TABLE_ROLES) && Lyn::Db->has_table(TABLE_ROLE_PERMISSIONS)) ? 1 : 0;
+    return (_has_table(TABLE_ROLES) && _has_table(TABLE_ROLE_PERMISSIONS)) ? 1 : 0;
 }
 
 sub ensure_tables {
     return 1 unless _use_db();
     return 1 if $TABLES_ENSURED && has_tables();
 
-    my $conn = Lyn::Db->connection;
-    $conn->execute(
-        'CREATE TABLE IF NOT EXISTS ' . TABLE_PERMISSIONS . ' ('
-        . 'id INTEGER PRIMARY KEY AUTOINCREMENT, '
-        . 'perm_key TEXT UNIQUE NOT NULL, '
-        . "label TEXT NOT NULL DEFAULT '', "
-        . "category TEXT NOT NULL DEFAULT 'General', "
-        . "description TEXT DEFAULT '', "
-        . 'is_custom INTEGER NOT NULL DEFAULT 1, '
-        . 'created_at TEXT, '
-        . 'updated_at TEXT'
-        . ');'
+    my $conn    = Lyn::Db->connection;
+    my $dialect = $conn->dialect;
+    my $id = { pg => 'BIGSERIAL PRIMARY KEY', mysql => 'BIGINT AUTO_INCREMENT PRIMARY KEY', other => 'INTEGER PRIMARY KEY' }->{$dialect}
+        // 'INTEGER PRIMARY KEY AUTOINCREMENT';
+    my $ref = $dialect eq 'sqlite' ? 'INTEGER' : 'BIGINT';
+    my $key = $dialect eq 'mysql'  ? 'VARCHAR(190)' : 'TEXT';    # (MySQL can't index a TEXT, nor give it a default)
+    my $times = "created_at $key, updated_at $key";
+    my @tables = (
+        TABLE_PERMISSIONS,      "id $id, perm_key $key UNIQUE NOT NULL, label $key NOT NULL DEFAULT '', category $key NOT NULL DEFAULT 'General', "
+            . "description TEXT, is_custom INTEGER NOT NULL DEFAULT 1, $times",
+        TABLE_ROLES,            "id $id, slug $key UNIQUE NOT NULL, name $key NOT NULL, description TEXT, is_system INTEGER NOT NULL DEFAULT 0, $times",
+        TABLE_ROLE_PERMISSIONS, "id $id, role_id $ref NOT NULL, permission_key $key NOT NULL, UNIQUE(role_id, permission_key)",
+        TABLE_GROUPS,           "id $id, slug $key UNIQUE NOT NULL, name $key NOT NULL, description TEXT, $times",
+        TABLE_GROUP_MEMBERS,    "id $id, group_id $ref NOT NULL, user_id $key NOT NULL, UNIQUE(group_id, user_id)",
+        TABLE_GROUP_ROLES,      "id $id, group_id $ref NOT NULL, role_id $ref NOT NULL, UNIQUE(group_id, role_id)",
+        TABLE_USER_ROLES,       "id $id, user_id $key NOT NULL, role_id $ref NOT NULL, UNIQUE(user_id, role_id)",
     );
-    $conn->execute(
-        'CREATE TABLE IF NOT EXISTS ' . TABLE_ROLES . ' ('
-        . 'id INTEGER PRIMARY KEY AUTOINCREMENT, '
-        . 'slug TEXT UNIQUE NOT NULL, '
-        . 'name TEXT NOT NULL, '
-        . "description TEXT DEFAULT '', "
-        . 'is_system INTEGER NOT NULL DEFAULT 0, '
-        . 'created_at TEXT, '
-        . 'updated_at TEXT'
-        . ');'
-    );
-    $conn->execute(
-        'CREATE TABLE IF NOT EXISTS ' . TABLE_ROLE_PERMISSIONS . ' ('
-        . 'id INTEGER PRIMARY KEY AUTOINCREMENT, '
-        . 'role_id INTEGER NOT NULL, '
-        . 'permission_key TEXT NOT NULL, '
-        . 'UNIQUE(role_id, permission_key)'
-        . ');'
-    );
-    $conn->execute(
-        'CREATE TABLE IF NOT EXISTS ' . TABLE_GROUPS . ' ('
-        . 'id INTEGER PRIMARY KEY AUTOINCREMENT, '
-        . 'slug TEXT UNIQUE NOT NULL, '
-        . 'name TEXT NOT NULL, '
-        . "description TEXT DEFAULT '', "
-        . 'created_at TEXT, '
-        . 'updated_at TEXT'
-        . ');'
-    );
-    $conn->execute(
-        'CREATE TABLE IF NOT EXISTS ' . TABLE_GROUP_MEMBERS . ' ('
-        . 'id INTEGER PRIMARY KEY AUTOINCREMENT, '
-        . 'group_id INTEGER NOT NULL, '
-        . 'user_id TEXT NOT NULL, '
-        . 'UNIQUE(group_id, user_id)'
-        . ');'
-    );
-    $conn->execute(
-        'CREATE TABLE IF NOT EXISTS ' . TABLE_GROUP_ROLES . ' ('
-        . 'id INTEGER PRIMARY KEY AUTOINCREMENT, '
-        . 'group_id INTEGER NOT NULL, '
-        . 'role_id INTEGER NOT NULL, '
-        . 'UNIQUE(group_id, role_id)'
-        . ');'
-    );
-    $conn->execute(
-        'CREATE TABLE IF NOT EXISTS ' . TABLE_USER_ROLES . ' ('
-        . 'id INTEGER PRIMARY KEY AUTOINCREMENT, '
-        . 'user_id TEXT NOT NULL, '
-        . 'role_id INTEGER NOT NULL, '
-        . 'UNIQUE(user_id, role_id)'
-        . ');'
-    );
+    while (my ($table, $columns) = splice @tables, 0, 2) {
+        next if $conn->find_table($table);
+        eval { $conn->execute("CREATE TABLE $table ($columns)"); 1 } or do {
+            my $err = $@;
+            die $err unless $conn->has_table($table);    # (another process made it just now)
+        };
+    }
 
     $TABLES_ENSURED = 1;
     return 1;
@@ -395,7 +357,7 @@ sub discover_in_project {
             return (length($root) && index($abs, $root) == 0) ? substr($abs, length($root)) : $abs;
         };
 
-        # 1. Scan every .lynp file in the project
+        # 1. Scan every source file in the project
         my %seen_files;
         my @file_paths;
         for my $p (sort keys %{ $project->files // {} }) {
@@ -512,7 +474,7 @@ sub discover_in_project {
     }
 
     # 4. Custom DB-stored (or in-memory) permission objects
-    if (_use_db() && Lyn::Db->has_table(TABLE_PERMISSIONS)) {
+    if (_use_db() && _has_table(TABLE_PERMISSIONS)) {
         my $rows = Lyn::Db->table(TABLE_PERMISSIONS)->order_by('perm_key', 'ASC')->get;
         for my $row (@$rows) {
             my $k = normalize_key($row->{perm_key} // '');
@@ -626,8 +588,8 @@ sub delete_custom_permission {
     my $deleted = 0;
     if (_use_db()) {
         ensure_tables();
-        $deleted = Lyn::Db->table(TABLE_PERMISSIONS)->where('perm_key', $clean)->delete_count;
-        Lyn::Db->table(TABLE_ROLE_PERMISSIONS)->where('permission_key', $clean)->delete_rows;
+        $deleted = Lyn::Db->table(TABLE_PERMISSIONS)->where('perm_key', $clean)->count;
+        _change([ map { [ "DELETE FROM $$_[0] WHERE $$_[1] = ?", [$clean] ] } [ TABLE_PERMISSIONS, 'perm_key' ], [ TABLE_ROLE_PERMISSIONS, 'permission_key' ] ]);
     } else {
         $deleted = delete($MEM_PERMS{$clean}) ? 1 : 0;
         for my $r (values %MEM_ROLES) {
@@ -638,6 +600,52 @@ sub delete_custom_permission {
     return $deleted > 0 ? 1 : 0;
 }
 
+# Changes the tables with the given statements: all of them or none. `$else` says what is wrong when they can't be run
+# because another process took a role or a group away meanwhile.
+sub _change ($statements, $else = sub { undef }) {
+    my $conn = Lyn::Db->connection;
+    # (PostgreSQL lets two transactions check at once: the second waits here)
+    unshift @$statements, [ 'LOCK TABLE ' . TABLE_ROLES . ' IN SHARE ROW EXCLUSIVE MODE' ] if $conn->dialect eq 'pg';
+    return 1 if eval { $conn->all_or_nothing(@$statements); 1 };
+    my $err = $@;
+    my $why = $else->();
+    die CORE::defined($why) ? $why : $err;
+}
+
+# An id as the tables have them: 0 for what is none
+sub _id ($value) {
+    return CORE::defined($value) && !ref($value) && $value =~ /\A\s*([1-9][0-9]{0,17})(?:\.0*)?\s*\z/ ? 0 + $1 : 0;
+}
+
+sub _role_missing ($id)  { return get_role($id)       ? undef : "Role #$id not found.\n" }
+sub _group_missing ($id) { return get_user_group($id) ? undef : "User group #$id not found.\n" }
+
+# A row that points to a role or a group is only written if that exists: the column takes no NULL
+sub _of_role ()  { return '(SELECT id FROM ' . TABLE_ROLES . ' WHERE id = ?)' }
+sub _of_group () { return '(SELECT id FROM ' . TABLE_GROUPS . ' WHERE id = ?)' }
+
+sub _role_permission_statements ($role_id, $keys) {
+    return ([ 'DELETE FROM ' . TABLE_ROLE_PERMISSIONS . ' WHERE role_id = ?', [$role_id] ],
+        map { [ 'INSERT INTO ' . TABLE_ROLE_PERMISSIONS . ' (role_id, permission_key) VALUES (' . _of_role() . ', ?)', [ $role_id, $_ ] ] } @$keys);
+}
+
+sub _group_role_statements ($group_id, $role_ids) {
+    return ([ 'DELETE FROM ' . TABLE_GROUP_ROLES . ' WHERE group_id = ?', [$group_id] ],
+        map { [ 'INSERT INTO ' . TABLE_GROUP_ROLES . ' (group_id, role_id) VALUES (' . _of_group() . ', ' . _of_role() . ')', [ $group_id, $_ ] ] } @$role_ids);
+}
+
+sub _group_member_statements ($group_id, $user_ids) {
+    return ([ 'DELETE FROM ' . TABLE_GROUP_MEMBERS . ' WHERE group_id = ?', [$group_id] ],
+        map { [ 'INSERT INTO ' . TABLE_GROUP_MEMBERS . ' (group_id, user_id) VALUES (' . _of_group() . ', ?)', [ $group_id, $_ ] ] } @$user_ids);
+}
+
+# The ids of users, each once, as text
+sub _member_ids ($list) {
+    my %seen;
+    return [ grep { length($_) && !$seen{$_}++ } map { my $s = "$_"; $s =~ s/^\s+|\s+$//gr } grep { CORE::defined($_) && !ref($_) }
+        @{ ref($list) eq 'ARRAY' ? $list : [] } ];
+}
+
 sub list_roles {
     my @args = @_;
     _strip_class(\@args);
@@ -646,13 +654,14 @@ sub list_roles {
         return [] unless has_tables();
         my $roles   = Lyn::Db->table(TABLE_ROLES)->order_by('name', 'ASC')->get;
         my $rp_rows = Lyn::Db->table(TABLE_ROLE_PERMISSIONS)->get;
-        my $gr_rows = Lyn::Db->has_table(TABLE_GROUP_ROLES) ? Lyn::Db->table(TABLE_GROUP_ROLES)->get : [];
+        my $gr_rows = _has_table(TABLE_GROUP_ROLES) ? Lyn::Db->table(TABLE_GROUP_ROLES)->get : [];
 
+        my %is_group = map { $_->{id} => 1 } _has_table(TABLE_GROUPS) ? @{ Lyn::Db->table(TABLE_GROUPS)->select('id')->get } : ();
         my (%perms_by_role, %groups_by_role);
         for my $rp (@$rp_rows) {
             push @{ $perms_by_role{ int($rp->{role_id}) } }, $rp->{permission_key} // '';
         }
-        for my $gr (@$gr_rows) {
+        for my $gr (grep { $is_group{ $_->{group_id} } } @$gr_rows) {
             push @{ $groups_by_role{ int($gr->{role_id}) } }, int($gr->{group_id});
         }
 
@@ -707,7 +716,7 @@ sub list_roles {
 sub get_role {
     my @args = @_;
     _strip_class(\@args);
-    my $id = int(shift(@args) // 0);
+    my $id = _id(shift @args);
     for my $r (@{ list_roles() }) {
         return $r if $r->{id} == $id;
     }
@@ -761,14 +770,14 @@ sub create_role {
         if (CORE::defined(Lyn::Db->table(TABLE_ROLES)->where('slug', $clean_slug)->first)) {
             die "Role slug '$clean_slug' already exists.\n";
         }
-        $id = int(Lyn::Db->table(TABLE_ROLES)->insert({
-            slug        => $clean_slug,
-            name        => $clean_name,
-            description => $description,
-            is_system   => $is_system ? 1 : 0,
-            created_at  => _now_ts(),
-        }));
-        set_role_permissions($id, $permissions) if ref($permissions) eq 'ARRAY' && @$permissions;
+        my $new = '(SELECT id FROM ' . TABLE_ROLES . ' WHERE slug = ?)';
+        _change([
+            [ 'INSERT INTO ' . TABLE_ROLES . ' (slug, name, description, is_system, created_at) VALUES (?, ?, ?, ?, ?)',
+                [ $clean_slug, $clean_name, $description, $is_system ? 1 : 0, _now_ts() ] ],
+            map { [ 'INSERT INTO ' . TABLE_ROLE_PERMISSIONS . " (role_id, permission_key) VALUES ($new, ?)", [ $clean_slug, $_ ] ] }
+                @{ _normalize_list(ref($permissions) eq 'ARRAY' ? $permissions : []) },
+        ], sub { CORE::defined(Lyn::Db->table(TABLE_ROLES)->where('slug', $clean_slug)->first) ? "Role slug '$clean_slug' already exists.\n" : undef });
+        $id = _id(Lyn::Db->table(TABLE_ROLES)->where('slug', $clean_slug)->first->{id});
     } else {
         for my $r (values %MEM_ROLES) {
             die "Role slug '$clean_slug' already exists.\n" if $r->{slug} eq $clean_slug;
@@ -788,10 +797,15 @@ sub create_role {
     return get_role($id);
 }
 
+sub _update_statement ($table, $id, $values) {
+    my @columns = sort keys %$values;
+    return [ "UPDATE $table SET " . join(', ', map { "$_ = ?" } @columns) . ' WHERE id = ?', [ @$values{@columns}, $id ] ];
+}
+
 sub update_role {
     my @args = @_;
     _strip_class(\@args);
-    my $id = int(shift(@args) // 0);
+    my $id = _id(shift @args);
     my ($name, $description, $permissions, $slug);
     if (@args == 1 && ref($args[0]) eq 'HASH') {
         $name        = $args[0]{name};
@@ -830,8 +844,8 @@ sub update_role {
             }
             $upd{slug} = $clean_slug;
         }
-        Lyn::Db->table(TABLE_ROLES)->where('id', $id)->update(\%upd);
-        set_role_permissions($id, $permissions) if CORE::defined($permissions) && ref($permissions) eq 'ARRAY';
+        _change([ _update_statement(TABLE_ROLES, $id, \%upd),
+            ref($permissions) eq 'ARRAY' ? _role_permission_statements($id, _normalize_list($permissions)) : () ], sub { _role_missing($id) });
     } else {
         my $existing = $MEM_ROLES{$id} or die "Role #$id not found.\n";
         if (CORE::defined($slug) && $slug =~ /\S/) {
@@ -847,27 +861,24 @@ sub update_role {
     }
 
     clear_cache();
-    return get_role($id);
+    return get_role($id) // die "Role #$id not found.\n";
 }
 
+# Gives the role exactly these permissions; dies for a role that doesn't exist
 sub set_role_permissions {
     my @args = @_;
     _strip_class(\@args);
-    my $role_id = int(shift(@args) // 0);
+    my $role_id = _id(shift @args);
     my $keys    = shift @args;
     my $clean   = _normalize_list(ref($keys) eq 'ARRAY' ? $keys : []);
 
     if (_use_db()) {
         ensure_tables();
-        Lyn::Db->table(TABLE_ROLE_PERMISSIONS)->where('role_id', $role_id)->delete_rows;
-        for my $k (@$clean) {
-            Lyn::Db->table(TABLE_ROLE_PERMISSIONS)->insert({
-                role_id        => $role_id,
-                permission_key => $k,
-            });
-        }
+        if (my $why = _role_missing($role_id)) { die $why }
+        _change([ _role_permission_statements($role_id, $clean) ], sub { _role_missing($role_id) });
     } else {
-        $MEM_ROLES{$role_id}{permissions} = $clean if exists $MEM_ROLES{$role_id};
+        die "Role #$role_id not found.\n" unless exists $MEM_ROLES{$role_id};
+        $MEM_ROLES{$role_id}{permissions} = $clean;
     }
     clear_cache();
     return $clean;
@@ -876,15 +887,14 @@ sub set_role_permissions {
 sub delete_role {
     my @args = @_;
     _strip_class(\@args);
-    my $id = int(shift(@args) // 0);
+    my $id = _id(shift @args);
     my $deleted = 0;
 
     if (_use_db()) {
         ensure_tables();
-        Lyn::Db->table(TABLE_ROLE_PERMISSIONS)->where('role_id', $id)->delete_rows;
-        Lyn::Db->table(TABLE_GROUP_ROLES)->where('role_id', $id)->delete_rows;
-        Lyn::Db->table(TABLE_USER_ROLES)->where('role_id', $id)->delete_rows;
-        $deleted = Lyn::Db->table(TABLE_ROLES)->where('id', $id)->delete_count;
+        $deleted = Lyn::Db->table(TABLE_ROLES)->where('id', $id)->count;
+        _change([ map { [ "DELETE FROM $$_[0] WHERE $$_[1] = ?", [$id] ] } [ TABLE_ROLES, 'id' ],
+            map { [ $_, 'role_id' ] } TABLE_ROLE_PERMISSIONS, TABLE_GROUP_ROLES, TABLE_USER_ROLES ]);
     } else {
         $deleted = delete($MEM_ROLES{$id}) ? 1 : 0;
         for my $g (values %MEM_GROUPS) {
@@ -905,10 +915,10 @@ sub list_user_groups {
     my %roles_by_id = map { $_->{id} => $_ } @{ list_roles() };
 
     if (_use_db()) {
-        return [] unless Lyn::Db->has_table(TABLE_GROUPS);
+        return [] unless _has_table(TABLE_GROUPS);
         my $groups  = Lyn::Db->table(TABLE_GROUPS)->order_by('name', 'ASC')->get;
-        my $gr_rows = Lyn::Db->has_table(TABLE_GROUP_ROLES)   ? Lyn::Db->table(TABLE_GROUP_ROLES)->get   : [];
-        my $gm_rows = Lyn::Db->has_table(TABLE_GROUP_MEMBERS) ? Lyn::Db->table(TABLE_GROUP_MEMBERS)->get : [];
+        my $gr_rows = _has_table(TABLE_GROUP_ROLES)   ? Lyn::Db->table(TABLE_GROUP_ROLES)->get   : [];
+        my $gm_rows = _has_table(TABLE_GROUP_MEMBERS) ? Lyn::Db->table(TABLE_GROUP_MEMBERS)->get : [];
 
         my (%rids_by_g, %mids_by_g);
         for my $gr (@$gr_rows) {
@@ -941,7 +951,7 @@ sub list_user_groups {
 
 sub _build_group_record ($gid, $slug, $name, $desc, $raw_rids, $raw_mids, $roles_by_id) {
     my (%sr, %sm);
-    my @rids = grep { $_ > 0 && !$sr{$_}++ } map { int($_) } @$raw_rids;
+    my @rids = grep { $roles_by_id->{$_} && !$sr{$_}++ } map { int($_) } @$raw_rids;    # (a role that is gone isn't listed)
     my @mids = grep { length($_) && !$sm{$_}++ } map { "$_" } @$raw_mids;
     my (@role_objs, @eff_perms);
     for my $rid (@rids) {
@@ -971,7 +981,7 @@ sub _build_group_record ($gid, $slug, $name, $desc, $raw_rids, $raw_mids, $roles
 sub get_user_group {
     my @args = @_;
     _strip_class(\@args);
-    my $id = int(shift(@args) // 0);
+    my $id = _id(shift @args);
     for my $g (@{ list_user_groups() }) {
         return $g if $g->{id} == $id;
     }
@@ -1018,6 +1028,7 @@ sub create_user_group {
     die "User group name is required.\n" unless length($clean_name);
     my $clean_slug = _slugify(CORE::defined($slug) && $slug =~ /\S/ ? $slug : $clean_name);
     $description =~ s/^\s+|\s+$//g;
+    my @roles = _existing_roles($role_ids);    # (before anything is saved)
 
     my $id;
     if (_use_db()) {
@@ -1025,14 +1036,16 @@ sub create_user_group {
         if (CORE::defined(Lyn::Db->table(TABLE_GROUPS)->where('slug', $clean_slug)->first)) {
             die "User group slug '$clean_slug' already exists.\n";
         }
-        $id = int(Lyn::Db->table(TABLE_GROUPS)->insert({
-            slug        => $clean_slug,
-            name        => $clean_name,
-            description => $description,
-            created_at  => _now_ts(),
-        }));
-        set_group_roles($id, $role_ids)     if ref($role_ids) eq 'ARRAY' && @$role_ids;
-        set_group_members($id, $member_ids) if ref($member_ids) eq 'ARRAY' && @$member_ids;
+        my $new = '(SELECT id FROM ' . TABLE_GROUPS . ' WHERE slug = ?)';
+        _change([
+            [ 'INSERT INTO ' . TABLE_GROUPS . ' (slug, name, description, created_at) VALUES (?, ?, ?, ?)', [ $clean_slug, $clean_name, $description, _now_ts() ] ],
+            (map { [ 'INSERT INTO ' . TABLE_GROUP_ROLES . " (group_id, role_id) VALUES ($new, " . _of_role() . ')', [ $clean_slug, $_ ] ] } @roles),
+            (map { [ 'INSERT INTO ' . TABLE_GROUP_MEMBERS . " (group_id, user_id) VALUES ($new, ?)", [ $clean_slug, $_ ] ] } @{ _member_ids($member_ids) }),
+        ], sub {
+            _existing_roles($role_ids);
+            return CORE::defined(Lyn::Db->table(TABLE_GROUPS)->where('slug', $clean_slug)->first) ? "User group slug '$clean_slug' already exists.\n" : undef;
+        });
+        $id = _id(Lyn::Db->table(TABLE_GROUPS)->where('slug', $clean_slug)->first->{id});
     } else {
         for my $g (values %MEM_GROUPS) {
             die "User group slug '$clean_slug' already exists.\n" if $g->{slug} eq $clean_slug;
@@ -1057,7 +1070,7 @@ sub create_user_group {
 sub update_user_group {
     my @args = @_;
     _strip_class(\@args);
-    my $id = int(shift(@args) // 0);
+    my $id = _id(shift @args);
     my ($name, $description, $role_ids, $member_ids, $slug);
     if (@args == 1 && ref($args[0]) eq 'HASH') {
         $name        = $args[0]{name};
@@ -1080,6 +1093,7 @@ sub update_user_group {
     $clean_name =~ s/^\s+|\s+$//g;
     die "User group name is required.\n" unless length($clean_name);
     $description =~ s/^\s+|\s+$//g;
+    my @roles = _existing_roles($role_ids);    # (before anything is saved)
 
     if (_use_db()) {
         ensure_tables();
@@ -1098,9 +1112,10 @@ sub update_user_group {
             }
             $upd{slug} = $clean_slug;
         }
-        Lyn::Db->table(TABLE_GROUPS)->where('id', $id)->update(\%upd);
-        set_group_roles($id, $role_ids)     if CORE::defined($role_ids) && ref($role_ids) eq 'ARRAY';
-        set_group_members($id, $member_ids) if CORE::defined($member_ids) && ref($member_ids) eq 'ARRAY';
+        _change([ _update_statement(TABLE_GROUPS, $id, \%upd),
+            ref($role_ids) eq 'ARRAY'   ? _group_role_statements($id, \@roles)                      : (),
+            ref($member_ids) eq 'ARRAY' ? _group_member_statements($id, _member_ids($member_ids)) : (),
+        ], sub { _existing_roles($role_ids); _group_missing($id) });
     } else {
         my $existing = $MEM_GROUPS{$id} or die "User group #$id not found.\n";
         if (CORE::defined($slug) && $slug =~ /\S/) {
@@ -1117,28 +1132,33 @@ sub update_user_group {
     }
 
     clear_cache();
-    return get_user_group($id);
+    return get_user_group($id) // die "User group #$id not found.\n";
+}
+
+# The ids of a list, each once. Dies for a role that doesn't exist: whoever holds its id would silently get the role that
+# is given this id later.
+sub _existing_roles ($role_ids) {
+    my %seen;
+    my @ids = grep { $_ > 0 && !$seen{$_}++ } map { _id($_) } @{ ref($role_ids) eq 'ARRAY' ? $role_ids : [] };
+    my %is  = @ids ? map { $_->{id} => 1 } @{ list_roles() } : ();
+    for my $id (@ids) { die "Role #$id not found.\n" unless $is{$id} }
+    return @ids;
 }
 
 sub set_group_roles {
     my @args = @_;
     _strip_class(\@args);
-    my $group_id = int(shift(@args) // 0);
+    my $group_id = _id(shift @args);
     my $role_ids = shift @args;
-    my %seen;
-    my @clean = grep { $_ > 0 && !$seen{$_}++ } map { int($_) } @{ ref($role_ids) eq 'ARRAY' ? $role_ids : [] };
+    my @clean = _existing_roles($role_ids);
 
     if (_use_db()) {
         ensure_tables();
-        Lyn::Db->table(TABLE_GROUP_ROLES)->where('group_id', $group_id)->delete_rows;
-        for my $rid (@clean) {
-            Lyn::Db->table(TABLE_GROUP_ROLES)->insert({
-                group_id => $group_id,
-                role_id  => $rid,
-            });
-        }
+        if (my $why = _group_missing($group_id)) { die $why }
+        _change([ _group_role_statements($group_id, \@clean) ], sub { _existing_roles($role_ids); _group_missing($group_id) });
     } else {
-        $MEM_GROUPS{$group_id}{roleIds} = \@clean if exists $MEM_GROUPS{$group_id};
+        die "User group #$group_id not found.\n" unless exists $MEM_GROUPS{$group_id};
+        $MEM_GROUPS{$group_id}{roleIds} = \@clean;
     }
     clear_cache();
     return \@clean;
@@ -1147,32 +1167,19 @@ sub set_group_roles {
 sub set_group_members {
     my @args = @_;
     _strip_class(\@args);
-    my $group_id   = int(shift(@args) // 0);
-    my $member_ids = shift @args;
-    my %seen;
-    my @clean;
-    for my $v (@{ ref($member_ids) eq 'ARRAY' ? $member_ids : [] }) {
-        next unless CORE::defined($v);
-        my $s = "$v";
-        $s =~ s/^\s+|\s+$//g;
-        next unless length($s) && !$seen{$s}++;
-        push @clean, $s;
-    }
+    my $group_id   = _id(shift @args);
+    my $clean      = _member_ids(shift @args);
 
     if (_use_db()) {
         ensure_tables();
-        Lyn::Db->table(TABLE_GROUP_MEMBERS)->where('group_id', $group_id)->delete_rows;
-        for my $uid (@clean) {
-            Lyn::Db->table(TABLE_GROUP_MEMBERS)->insert({
-                group_id => $group_id,
-                user_id  => $uid,
-            });
-        }
+        if (my $why = _group_missing($group_id)) { die $why }
+        _change([ _group_member_statements($group_id, $clean) ], sub { _group_missing($group_id) });
     } else {
-        $MEM_GROUPS{$group_id}{memberIds} = \@clean if exists $MEM_GROUPS{$group_id};
+        die "User group #$group_id not found.\n" unless exists $MEM_GROUPS{$group_id};
+        $MEM_GROUPS{$group_id}{memberIds} = $clean;
     }
     clear_cache();
-    return \@clean;
+    return $clean;
 }
 
 sub set_user_roles {
@@ -1181,18 +1188,13 @@ sub set_user_roles {
     my $uid      = shift(@args) // '';
     my $role_ids = shift @args;
     my $uid_str  = "$uid";
-    my %seen;
-    my @clean = grep { $_ > 0 && !$seen{$_}++ } map { int($_) } @{ ref($role_ids) eq 'ARRAY' ? $role_ids : [] };
+    my @clean = _existing_roles($role_ids);
 
     if (_use_db()) {
         ensure_tables();
-        Lyn::Db->table(TABLE_USER_ROLES)->where('user_id', $uid_str)->delete_rows;
-        for my $rid (@clean) {
-            Lyn::Db->table(TABLE_USER_ROLES)->insert({
-                user_id => $uid_str,
-                role_id => $rid,
-            });
-        }
+        _change([ [ 'DELETE FROM ' . TABLE_USER_ROLES . ' WHERE user_id = ?', [$uid_str] ],
+            map { [ 'INSERT INTO ' . TABLE_USER_ROLES . ' (user_id, role_id) VALUES (?, ' . _of_role() . ')', [ $uid_str, $_ ] ] } @clean,
+        ], sub { _existing_roles($role_ids); undef });
     } else {
         $MEM_USER_ROLES{$uid_str} = \@clean;
     }
@@ -1203,14 +1205,14 @@ sub set_user_roles {
 sub delete_user_group {
     my @args = @_;
     _strip_class(\@args);
-    my $id = int(shift(@args) // 0);
+    my $id = _id(shift @args);
     my $deleted = 0;
 
     if (_use_db()) {
         ensure_tables();
-        Lyn::Db->table(TABLE_GROUP_ROLES)->where('group_id', $id)->delete_rows;
-        Lyn::Db->table(TABLE_GROUP_MEMBERS)->where('group_id', $id)->delete_rows;
-        $deleted = Lyn::Db->table(TABLE_GROUPS)->where('id', $id)->delete_count;
+        $deleted = Lyn::Db->table(TABLE_GROUPS)->where('id', $id)->count;
+        _change([ map { [ "DELETE FROM $$_[0] WHERE $$_[1] = ?", [$id] ] } [ TABLE_GROUPS, 'id' ],
+            map { [ $_, 'group_id' ] } TABLE_GROUP_ROLES, TABLE_GROUP_MEMBERS ]);
     } else {
         $deleted = delete($MEM_GROUPS{$id}) ? 1 : 0;
     }
@@ -1226,7 +1228,7 @@ sub inspect_user {
     my $pw_col  = Lyn::Auth->password_column;
     my $user;
 
-    if (_use_db() && Lyn::Db->has_table(Lyn::Auth->table_name)) {
+    if (_use_db() && _has_table(Lyn::Auth->table_name)) {
         my $row = Lyn::Db->table(Lyn::Auth->table_name)->where($id_col, $user_id)->first;
         if (CORE::defined($row) && ref($row) eq 'HASH') {
             my %copy = %$row;
@@ -1250,7 +1252,7 @@ sub inspect_user {
         }
     }
 
-    if (_use_db() && Lyn::Db->has_table(TABLE_USER_ROLES)) {
+    if (_use_db() && _has_table(TABLE_USER_ROLES)) {
         for my $ur (@{ Lyn::Db->table(TABLE_USER_ROLES)->where('user_id', $uid_str)->get }) {
             push @{ $role_sources{ int($ur->{role_id}) } }, 'direct assignment';
         }
@@ -1295,11 +1297,18 @@ sub inspect_user {
 # -----------------------------------------------------------------------------
 # Matching, Normalization & Internals
 
+# The id of a user who is a hash. (The configured column when there is one, also when it is empty: another one called
+# `id` is somebody else's.)
+sub _id_of ($user) {
+    my $column = Lyn::Auth->id_column;
+    return exists $user->{$column} ? $user->{$column} : $user->{id} // $user->{sub};
+}
+
 sub _extract_user_identity ($user) {
     my $id_col = Lyn::Auth->id_column;
     my ($uid, $role_slug);
     if ((reftype($user) // '') eq 'HASH') {
-        $uid       = $user->{$id_col} // $user->{id} // $user->{sub};
+        $uid       = _id_of($user);
         $role_slug = $user->{role};
     } elsif (blessed($user)) {
         $uid       = $user->can($id_col) ? $user->$id_col : ($user->can('id') ? $user->id : undef);
@@ -1314,15 +1323,17 @@ sub _user_role_ids_db ($user) {
 
     if (CORE::defined($uid) && !ref($uid) && length("$uid")) {
         my $uid_str = "$uid";
-        if (Lyn::Db->has_table(TABLE_GROUP_MEMBERS) && Lyn::Db->has_table(TABLE_GROUP_ROLES)) {
+        if (!grep { !_has_table($_) } TABLE_GROUPS, TABLE_GROUP_MEMBERS, TABLE_GROUP_ROLES) {
             my $gm = Lyn::Db->table(TABLE_GROUP_MEMBERS)->where('user_id', $uid_str)->get;
             my @gids = map { int($_->{group_id}) } @$gm;
+            # (what is left of a group that is gone gives nothing)
+            @gids = map { int($_->{id}) } @{ Lyn::Db->table(TABLE_GROUPS)->where_in('id', \@gids)->select('id')->get } if @gids;
             if (@gids) {
                 my $gr = Lyn::Db->table(TABLE_GROUP_ROLES)->where_in('group_id', \@gids)->get;
                 push @role_ids, map { int($_->{role_id}) } @$gr;
             }
         }
-        if (Lyn::Db->has_table(TABLE_USER_ROLES)) {
+        if (_has_table(TABLE_USER_ROLES)) {
             my $ur = Lyn::Db->table(TABLE_USER_ROLES)->where('user_id', $uid_str)->get;
             push @role_ids, map { int($_->{role_id}) } @$ur;
         }
@@ -1335,8 +1346,10 @@ sub _user_role_ids_db ($user) {
         push @role_ids, int($row->{id}) if CORE::defined($row);
     }
 
+    # (nor does what is left of a role that is gone)
+    my %is = @role_ids ? map { int($_->{id}) => 1 } @{ Lyn::Db->table(TABLE_ROLES)->where_in('id', \@role_ids)->select('id')->get } : ();
     my %seen;
-    return [ grep { !$seen{$_}++ } @role_ids ];
+    return [ grep { $is{$_} && !$seen{$_}++ } @role_ids ];
 }
 
 sub _user_role_ids_mem ($user) {
@@ -1367,8 +1380,7 @@ sub _user_role_ids_mem ($user) {
 
 sub _user_cache_key ($user) {
     return undef unless (reftype($user) // '') eq 'HASH';
-    my $id_col = Lyn::Auth->id_column;
-    my $uid    = $user->{$id_col} // $user->{id} // $user->{sub};
+    my $uid    = _id_of($user);
     my $role   = $user->{role} // '';
     return undef unless CORE::defined($uid) && !ref($uid);
     # What the user record grants itself is part of the key: two tokens of one account may carry different lists
@@ -1452,7 +1464,7 @@ sub humanize_key {
     my $key = shift(@args) // '';
     return 'Full Access (All Permissions)' if $key eq '*';
     my @parts = split /[.:]+/, $key;
-    return join(' — ', map { _humanize_word($_) } @parts);
+    return join(" \x{2014} ", map { _humanize_word($_) } @parts);
 }
 
 sub _humanize_word ($w) {
@@ -1471,12 +1483,12 @@ sub _slugify ($text) {
 }
 
 sub _map_sub_line_ranges ($code) {
+    require Lyn::Compiler::Analyzer;
     my @out;
-    while ($code =~ /\bsub\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*\{/g) {
-        push @out, {
-            name => $1,
-            line => 1 + (() = substr($code, 0, $-[1]) =~ /\n/g),
-        };
+    while ($code =~ /(?:^|[;{}])[ \t]*(?=sub\s+[A-Za-z_])/mg) {
+        my $at = pos($code);
+        my ($name) = Lyn::Compiler::Analyzer::_sub_head(substr($code, $at)) or next;
+        push @out, { name => $name, line => 1 + (() = substr($code, 0, $at) =~ /\n/g) };
     }
     return \@out;
 }

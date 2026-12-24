@@ -476,7 +476,7 @@ A bundle uses the same `lyn-ui/v1` schema as Lyn PHP, tagged `"lang": "lynp"`:
 
 ## In Lyn Studio
 
-**Studio → UI Kit** (`/_lyn/studio`) shows the catalog with an Add/Reinstall button per component. It can also export any of the project's `.lynp` files as a bundle (shown as JSON, ready to save) and install a pasted bundle. Studio only exports files the project has loaded and only installs pasted JSON, never a server path.
+**Studio → UI & Generator** (`/_lyn/studio`) shows the catalog with an Add/Reinstall button per component, and the components of a GitHub repository (`lynjsx/perl-components` by default) with their source, documentation and a live demo ([how it keeps you safe](studio-lsp-testing.md#ui--generator)). It can also export any of the project's `.lynp` files as a bundle (shown as JSON, ready to save) and install a pasted bundle. Studio only exports files the project has loaded and only installs pasted JSON, never a server path.
 
 ## Browser Helpers the Kit Uses
 

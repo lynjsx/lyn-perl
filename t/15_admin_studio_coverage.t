@@ -45,7 +45,7 @@ subtest 'Lyn::Admin and Lyn::Studio coverage' => sub {
     my $app = Lyn::Http::App->new(root => $dir, dev => 1, studio => 1);
     my $t   = Lyn::Testing::AppTester->new(app => $app);
 
-    $t->get('/_lyn/studio/api/live', remote_addr => '127.0.0.1');
+    $t->get('/_lyn/studio/api/live', remote_addr => '127.0.0.1', headers => { 'X-Lyn-Studio' => '1' });
     is($t->status, 200, 'Studio GET /api/live returns 200');
     like($t->body, qr/"events"/, 'Studio /api/live includes events');
 
@@ -230,14 +230,14 @@ LYNP
     is($deny_remote->status, 403, 'non-loopback denied in dev mode');
 
     # Non-loopback in _access_error directly (line 1169) and allow_loopback_dev => 0 fallback (line 1177)
-    my $err_1169 = $ap_strict->_access_error(Lyn::Http::Request->new(method => 'GET', path => '/_lyn/admin', remote_addr => '203.0.113.5'), 1, undef);
+    my $err_1169 = $ap_strict->_access_error(Lyn::Http::Request->new(method => 'GET', path => '/_lyn/admin', remote_addr => '203.0.113.5'), 1);
     is($err_1169->status, 403, '_access_error rejects non-loopback in dev');
     my $ap_closed = Lyn::AdminPanel->new(project => $app->project, allow_loopback_dev => 0);
-    my $err_1177 = $ap_closed->_access_error(Lyn::Http::Request->new(method => 'GET', path => '/_lyn/admin', remote_addr => '127.0.0.1'), 1, undef);
+    my $err_1177 = $ap_closed->_access_error(Lyn::Http::Request->new(method => 'GET', path => '/_lyn/admin', remote_addr => '127.0.0.1'), 1);
     is($err_1177->status, 403, '_access_error returns 403 when closed');
 
-    # _is_loopback_ip false case + Origin / Host helpers
-    is(Lyn::AdminPanel::_is_loopback_ip('example.com'), 0, '_is_loopback_ip false for remote domain');
+    # Origin / Host helpers
+    is(Lyn::Http::LocalVisitor->is_loopback('example.com'), 0, 'a remote domain is no loopback address');
     is(Lyn::AdminPanel::_normalize_host('[::1]:8080', 'http://[::1]:8080'), '[::1]:8080', '_normalize_host IPv6 with port');
     is(Lyn::AdminPanel::_normalize_host('example.com', 'https://example.com'), 'example.com:443', '_normalize_host https default 443');
 

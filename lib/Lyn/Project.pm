@@ -6,13 +6,16 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 
 use File::Find;
+use Lyn::SourceFile;
 use File::Spec;
 use File::Path qw(make_path remove_tree);
-use File::Basename qw(dirname basename);
+use File::Basename qw(dirname);
 use Digest::SHA qw(sha1_hex);
+use POSIX ();
 use Time::HiRes ();
 use JSON::PP qw(encode_json decode_json);
 
+use Lyn::Db;
 use Lyn::Env;
 use Lyn::Errors;
 use Lyn::Permissions;
@@ -29,6 +32,7 @@ use Lyn::Runtime::RawHtml;
 our $ACTIVE_PROJECT;
 our %BOOTSTRAPPED_FILES;
 our $PKG_SEQ = 0;
+my $SOURCES = join '|', map { quotemeta ".$_" } Lyn::SourceFile->extensions;
 
 my %HMR_SKIP_DIRS  = map { $_ => 1 } qw(.git node_modules vendor .lyn-cache blib local);
 my $HMR_MAX_FILES  = 5000;
@@ -71,6 +75,8 @@ sub render_component ($name, $props = {}) {
 }
 
 sub load ($self) {
+    my $config = $self->{config};
+    die 'Lyn: ' . $config->fatal . "\n" if defined $config->fatal;
     $self->_use_app_lib;
     $self->_run_bootstrap;
     $self->rebuild;
@@ -78,15 +84,24 @@ sub load ($self) {
     return $self;
 }
 
-# The app's own modules (`lib/*.pm`) load like a CPAN module's: `use MyApp::Parse;` in a .lynp file or bootstrap.pl
+# The app's own modules (`app/*.pm`, or `lib/*.pm`, Perl's usual folder) load like a CPAN module's:
+# `use MyApp::Parse;` in a .lynp file or app/boot.pl
 sub _use_app_lib ($self) {
-    my $lib = File::Spec->catdir($self->{config}->root, 'lib');
-    unshift @INC, $lib if -d $lib && !grep { !ref($_) && $_ eq $lib } @INC;
-    return $lib;
+    my @dirs = map { File::Spec->catdir($self->{config}->root, $_) } qw(app lib);
+    for my $dir (reverse grep { -d } @dirs) {
+        unshift @INC, $dir unless grep { !ref($_) && $_ eq $dir } @INC;
+    }
+    return @dirs;
 }
 
-# Runs bootstrap.pl once per process (again with $again: hot reload after it changed)
+# Runs app/boot.pl once per process (again with $again: hot reload after it changed). lyn.json's database is there for
+# it to use, unless it connects one itself.
 sub _run_bootstrap ($self, $again = 0) {
+    Lyn::Db->use_project_database($self->{config}->database);
+    return $self->_run_boot_file($again);
+}
+
+sub _run_boot_file ($self, $again) {
     my $boot = $self->{config}->bootstrap;
     return unless defined $boot && -f $boot;
     return if $self->{bootstrapped} && !$again;
@@ -98,23 +113,27 @@ sub _run_bootstrap ($self, $again = 0) {
     my $abs = File::Spec->rel2abs($boot);
     my $ok = do $abs;
     die "Bootstrap $boot failed: " . ($@ || $!) unless defined $ok;
+    # Production always wins, also when it is the .env file app/boot.pl loads that says so (APP_ENV=production)
+    @{ $self->{config} }{qw(dev studio)} = (0, 0) if Lyn::Env->is_production;
     return;
 }
 
-# Dev hot reload of what isn't a .lynp file: lyn.json (the config, read again), bootstrap.pl (run again) and the
-# app's lib/*.pm (the modules that changed are loaded again). After any of them, every .lynp file is compiled again,
+# Dev hot reload of what isn't a .lynp file: lyn.json (the config, read again), app/boot.pl (run again) and the app's
+# app/*.pm and lib/*.pm (the modules that changed are loaded again). After any of them, every .lynp file is compiled again,
 # since a compiled page holds the subs it imported. True when something changed.
 sub _reload_app_files ($self) {
     my $cfg  = $self->{config};
     my $root = $cfg->root;
-    my $lib  = $self->_use_app_lib;
-    my (%sig, @pms);
-    _scan_dir_files($lib, qr/\.pm\z/i, {}, \@pms) if -d $lib;
+    my @libs = $self->_use_app_lib;
+    my (%sig, @pms, %seen);
+    _scan_dir_files($_, qr/\.pm\z/i, \%seen, \@pms) for @libs;
     my $json = File::Spec->catfile($root, 'lyn.json');
     for my $p (grep { defined && -f } $json, $cfg->bootstrap, @pms) {
         my @st = Time::HiRes::stat($p);
         $sig{$p} = join(':', $st[9] // 0, $st[7] // 0, $st[1] // 0);
     }
+    # (what a failed `require` leaves in %INC: Perl would refuse the module for good, also once it is mended)
+    delete @INC{ grep { my $mod = $_; !defined $INC{$mod} && grep { -f "$_/$mod" } @libs } keys %INC };
     my $prev = $self->{app_file_sigs};
     $self->{app_file_sigs} = \%sig;
     return 0 unless $prev;    # (the first look: what was loaded)
@@ -122,23 +141,35 @@ sub _reload_app_files ($self) {
     push @changed, grep { !exists $sig{$_} } keys %$prev;
     return 0 unless @changed;
 
-    my %is = map { $_ => 1 } @changed;
-    if ($is{$json} && $cfg->can('reload')) {
-        $cfg->reload;
-    }
-    # Modules from lib/ that changed: out of %INC and required again
-    my $lib_canon = File::Spec->canonpath($lib);
-    for my $mod (sort keys %INC) {
-        my $file = $INC{$mod};
-        next unless defined($file) && !ref($file) && $is{ File::Spec->canonpath($file) };
-        next unless index(File::Spec->canonpath($file), "$lib_canon/") == 0;
+    # Until all of it has worked, the changed files stay changed: the next request tries again, and shows the error again
+    return 1 if eval { $self->_reload_changed({ map { $_ => 1 } @changed }, $json); 1 };
+    my $err = $@;
+    $self->{app_file_sigs} = { %sig, map { $_ => '' } @changed };
+    die $err;
+}
+
+sub _reload_changed ($self, $is, $json) {
+    my $cfg = $self->{config};
+    $cfg->reload if $is->{$json} && $cfg->can('reload');
+    # Modules of the app that changed: out of %INC and required again. (One that failed before isn't in %INC.)
+    my $failed = $self->{failed_modules} //= {};
+    my %file   = (%$failed, map { $_ => $INC{$_} } grep { defined $INC{$_} && !ref $INC{$_} } keys %INC);
+    for my $mod (sort keys %file) {
+        my $path = $file{$mod};
+        next unless $failed->{$mod} || ($path =~ /\.pm\z/i && $is->{ File::Spec->canonpath($path) });
         delete $INC{$mod};
+        delete $failed->{$mod};
+        next unless -f $path;    # (taken away: what still uses it says so)
         local $SIG{__WARN__} = sub ($w) { warn $w unless $w =~ /\ASubroutine .* redefined/ };
-        eval { require $mod; 1 } or die $@;
+        next if eval { require $mod; 1 };
+        my $err = $@;
+        delete $INC{$mod};
+        $failed->{$mod} = $path;
+        die $err;
     }
-    $self->_run_bootstrap(1) if defined($cfg->bootstrap) && $is{ $cfg->bootstrap };
-    $self->{files} = {};    # (every .lynp file is compiled again)
-    return 1;
+    $self->_run_bootstrap(1) if defined($cfg->bootstrap) && $is->{ $cfg->bootstrap };
+    $self->{files} = {};    # (every source file is compiled again)
+    return;
 }
 
 sub _file_sig_parts ($self, $path) {
@@ -195,13 +226,12 @@ sub hmr_fingerprint ($self) {
     my $root = $cfg->root;
 
     my (%seen_code, @code_paths);
-    _scan_dir_files($cfg->ui_dir, qr/\.(?:lynp|pm|pl)\z/i, \%seen_code, \@code_paths);
-    _scan_dir_files(File::Spec->catdir($root, 'lib'), qr/\.(?:pm|pl)\z/i, \%seen_code, \@code_paths);
+    _scan_dir_files($_, qr/(?:\.(?i:pm|pl)|$SOURCES)\z/, \%seen_code, \@code_paths) for $cfg->source_dirs;
+    _scan_dir_files(File::Spec->catdir($root, $_), qr/\.(?:pm|pl)\z/i, \%seen_code, \@code_paths) for qw(app lib);
 
     for my $single (
         File::Spec->catfile($root, 'lyn.json'),
         $cfg->bootstrap,
-        File::Spec->catfile($root, 'bootstrap.pl'),
     ) {
         next unless defined($single) && -f $single;
         my $canon = File::Spec->canonpath($single);
@@ -269,18 +299,28 @@ sub reload_if_changed ($self) {
 sub refresh ($self) { $self->reload_if_changed }
 
 sub _discover_files ($self) {
-    my $ui = $self->{config}->ui_dir;
-    return [] unless -d $ui;
-    my @paths;
+    my @dirs = grep { -d } $self->{config}->source_dirs;
+    return [] unless @dirs;
+    my %paths;
     find(sub {
-        return unless -f $_ && /\.lynp\z/;
-        push @paths, File::Spec->canonpath($File::Find::name);
-    }, $ui);
-    @paths = sort @paths;
-    return \@paths;
+        return unless -f $_ && Lyn::SourceFile->is($_);
+        $paths{ File::Spec->canonpath($File::Find::name) } = 1;
+    }, @dirs);
+    return [ sort keys %paths ];
+}
+
+# What the last compile did, for Studio: { durationMs, compiledFiles, totalFiles, time, timestamp }, or undef
+sub last_compile ($self) { $self->{last_compile} }
+
+# The pages folder (undef: an app without pages), as File::Find spells the paths in it
+sub _pages_dir ($self) {
+    my $dir = $self->{config}->pages_dir;
+    return defined($dir) ? File::Spec->canonpath($dir) : undef;
 }
 
 sub rebuild ($self) {
+    my $start = Time::HiRes::time();
+    my $compiled_files = 0;
     my $paths = $self->_discover_files;
 
     # Build into locals first so a compile error in one file never half-wipes routes or poisons mtimes.
@@ -313,6 +353,7 @@ sub rebuild ($self) {
                 $compiled = $cur->{compiled};
             } else {
                 $PKG_SEQ++;
+                $compiled_files++;
                 my $pkg = 'Lyn::Compiled::M_' . $PKG_SEQ . '_' . substr(sha1_hex("$path:$mt:$sha"), 0, 10);
                 $compiled = Lyn::Compiler::FileCompiler->compile_file($path, package => $pkg);
                 $self->_eval_compiled($compiled);
@@ -479,6 +520,14 @@ sub rebuild ($self) {
     @{ $self->{page_routes} } = sort { _route_weight($a->{pattern}) <=> _route_weight($b->{pattern}) || $a->{pattern} cmp $b->{pattern} } @{ $self->{page_routes} };
     @{ $self->{endpoints} }   = sort { _route_weight($a->{pattern}) <=> _route_weight($b->{pattern}) || $a->{pattern} cmp $b->{pattern} } @{ $self->{endpoints} };
 
+    my $now = Time::HiRes::time();
+    $self->{last_compile} = {
+        durationMs    => 0 + sprintf('%.2f', ($now - $start) * 1000),
+        compiledFiles => $compiled_files,
+        totalFiles    => scalar(@$paths),
+        time          => POSIX::strftime('%H:%M:%S', localtime $now),
+        timestamp     => 0 + sprintf('%.3f', $now),
+    };
     return $self;
 }
 
@@ -502,15 +551,15 @@ sub _error_line ($err, $file) {
 }
 
 sub _build_file_routes ($self, $paths) {
-    my $pages_dir = File::Spec->catdir($self->{config}->ui_dir, 'pages');
-    return unless -d $pages_dir;
+    my $pages_dir = $self->_pages_dir;
+    return unless defined($pages_dir) && -d $pages_dir;
 
     my %explicit_files = map { $_->{file} => 1 } grep { $_->{explicit} } @{ $self->{page_routes} };
 
     for my $path (@$paths) {
         my $rel = File::Spec->abs2rel($path, $pages_dir);
         next if $rel =~ /\A\.\./;
-        my $base = basename($path, '.lynp');
+        my $base = Lyn::SourceFile->name($path);
 
         my $compiled = $self->{files}{$path}{compiled};
         my $comps = $compiled->{components};
@@ -545,9 +594,8 @@ sub _build_file_routes ($self, $paths) {
 
 # The URL of a file under `ui/pages/`, from its path there (`index.lynp` -> `/`, `users/[id].lynp` -> `/users/:id`)
 sub _page_url ($rel) {
-    my $url = '/' . $rel;
+    my $url = '/' . Lyn::SourceFile->without_extension($rel);
     $url =~ s{\\}{/}g;
-    $url =~ s/\.lynp\z//;
     $url =~ s{/index\z}{};
     $url = '/' unless length($url);
     $url =~ s{\[\.\.\.([A-Za-z_]\w*)\]}{*$1}g;
@@ -561,14 +609,14 @@ sub _page_url ($rel) {
 #   - rate_limit() counts requests, and an admin item is a function: neither means anything on a component in a page
 sub _check_component_guards ($self, $files) {
     $self->_check_same_names($files);
-    my $pages_dir = File::Spec->canonpath(File::Spec->catdir($self->{config}->ui_dir, 'pages'));
+    my $pages_dir = $self->_pages_dir;
     my (%last, %routed);
     for my $path (sort keys %$files) {
         my $comps = $files->{$path}{components} // [];
         $last{ $_->{name} } = $path for @$comps;
         $routed{$path}{ $_->{name} } = 1 for grep { defined $_->{route} } @$comps;
         $routed{$path}{ $comps->[-1]{name} } = 1
-            if @$comps && index(File::Spec->canonpath($path), "$pages_dir/") == 0 && (!$routed{$path} || basename($path) eq 'layout.lynp');
+            if @$comps && defined($pages_dir) && index(File::Spec->canonpath($path), "$pages_dir/") == 0 && (!$routed{$path} || Lyn::SourceFile->name($path) eq 'layout');
     }
     for my $path (sort keys %$files) {
         for my $comp (@{ $files->{$path}{components} // [] }) {
@@ -586,8 +634,33 @@ sub _check_component_guards ($self, $files) {
                 if ref($comp->{admin}) eq 'HASH' && defined $comp->{admin}{ability};
         }
     }
+    $self->_check_same_addresses($files);
     $self->_check_extern_calls($files);
     return 1;
+}
+
+# Two layouts of a folder, two "not found" pages and two page files of one address (about.lynp and about.lpl, or
+# about.lynp and about/index.lynp): one of them would never show. A compile error that names both.
+sub _check_same_addresses ($self, $files) {
+    my $pages_dir = $self->_pages_dir // return;
+    my %seen;
+    for my $path (sort keys %$files) {
+        my $rel = File::Spec->abs2rel($path, $pages_dir);
+        next if $rel =~ /\A\.\./ || !@{ $files->{$path}{components} // [] };
+        my $name = Lyn::SourceFile->name($path);
+        my $what;
+        if    ($name eq 'layout')    { $what = 'the layout of ' . (dirname($rel) eq '.' ? 'the pages folder' : dirname($rel)) }
+        elsif ($name eq 'not_found') { $what = 'the page for addresses that lead nowhere' }
+        elsif (!grep { defined $_->{route} } @{ $files->{$path}{components} }) { $what = 'the page at ' . _page_url($rel) }
+        else                         { next }
+        # (users/[id].lynp and users/[name].lynp have the same addresses)
+        my $key = $what =~ s/:\w+/:/gr =~ s/\*\w+/*/gr;
+        if (my $first = $seen{$key}) {
+            die Lyn::CompileError->new("$first is $what already: keep one of the two files", file => $path, line => 1, col => 1);
+        }
+        $seen{$key} = $path;
+    }
+    return;
 }
 
 # Components and server functions are known by their name in the whole app: of two with one name, the one of the file
@@ -645,19 +718,18 @@ sub _check_extern_calls ($self, $files) {
 # The layouts around a page file, outermost first ($files: path => { compiled => { components } }, the loaded files
 # unless given)
 sub _layouts_for_file ($self, $file, $files = $self->{files}) {
-    my $pages_dir = File::Spec->canonpath(File::Spec->catdir($self->{config}->ui_dir, 'pages'));
+    my $pages_dir = $self->_pages_dir // return [];
     my $dir = File::Spec->canonpath(dirname($file));
     my @layouts;
 
-    # Walk from pages_dir down to file's dir collecting any layout.lynp
+    # Walk from pages_dir down to file's dir collecting any layout file
     my $rel = File::Spec->abs2rel($dir, $pages_dir);
     my @segs = ($rel eq '.' || $rel =~ /\A\.\./) ? () : File::Spec->splitdir($rel);
 
     my $cur = $pages_dir;
     for my $step ('', @segs) {
         $cur = length($step) ? File::Spec->catdir($cur, $step) : $pages_dir;
-        my $lf = File::Spec->canonpath(File::Spec->catfile($cur, 'layout.lynp'));
-        if (exists $files->{$lf}) {
+        for my $lf (grep { exists $files->{$_} } map { File::Spec->canonpath(File::Spec->catfile($cur, "layout.$_")) } Lyn::SourceFile->extensions) {
             my $comps = $files->{$lf}{compiled}{components};
             push @layouts, $comps->[-1]{name} if @$comps;
         }
@@ -794,6 +866,17 @@ sub runtime_scripts_for_ctx ($self, $ctx, %opts) {
     );
 }
 
+# Why pages are sent without the visitor's permissions: every page would say the same while the database is down
+sub _say_once_a_minute ($err) {
+    state $said = 0;
+    my $now = time;
+    return if abs($now - $said) < 60;
+    $said = $now;
+    require Lyn::Dev::ErrorPage;
+    Lyn::Dev::ErrorPage->log("pages are sent without the visitor's permissions, which can't be read", $err);
+    return;
+}
+
 sub _inject_document_head_and_scripts ($self, $html, $ctx, $page_snap, $layouts) {
     my $is_full_doc = ($html =~ /<html\b/i) ? 1 : 0;
     my $spa = ($self->{config}->navigation eq 'spa') ? 1 : 0;
@@ -807,8 +890,14 @@ sub _inject_document_head_and_scripts ($self, $html, $ctx, $page_snap, $layouts)
     if (@$layouts) {
         push @metas, qq{<meta name="lyn-layouts" content="} . join(',', @$layouts) . qq{">};
     }
-    if (Lyn::Permissions->is_active || grep { $_ eq 'is_allowed' } @{ $ctx->used_pl }) {
-        my $eff = Lyn::Permissions::effective_permissions($ctx->user);
+    # Only the browser code of a page that asks for a permission reads the list: others don't look for the roles.
+    # (Such a page doesn't fail with the database: its browser code then has no permission)
+    my $eff = eval { (grep { $_ eq 'is_allowed' } @{ $ctx->used_pl }) ? Lyn::Permissions::effective_permissions($ctx->user) : 0 };
+    if (!defined $eff) {
+        _say_once_a_minute($@);
+        $eff = [];
+    }
+    if ($eff) {
         my $pjson = Lyn::Runtime::Helpers::_lyn_attr(encode_json($eff));
         push @metas, qq{<meta name="lyn-permissions" content="$pjson">};
     }
@@ -865,7 +954,7 @@ HTML
 sub write_cache ($self) {
     my $dir = $self->{config}->cache_dir;
     make_path($dir);
-    my $count = 0;
+    my ($count, %kept) = (0);
     for my $path (sort keys %{ $self->{files} }) {
         my $c = $self->{files}{$path}{compiled};
         my $out_pm = File::Spec->catfile($dir, "$c->{package}.pm");
@@ -874,6 +963,12 @@ sub write_cache ($self) {
         print $fh $c->{perl_code};
         close $fh;
         $count++;
+        $kept{$out_pm} = 1;
+    }
+    # (what the last run wrote for a file that is gone, renamed or changed since)
+    opendir my $dh, $dir or return $count;
+    for my $old (map { File::Spec->catfile($dir, $_) } grep { /\ALyn_Compiled_M_[0-9]+_[0-9a-f]+\.pm\z/ } readdir $dh) {
+        unlink $old unless $kept{$old};
     }
     return $count;
 }
@@ -895,10 +990,15 @@ sub check_all ($self) {
     my $paths = $self->_discover_files;
     my @diags;
     my %files;
-    # What the app loads before its pages: lib/ on @INC, then bootstrap.pl
+    my $config = $self->{config};
+    my $json   = File::Spec->catfile($config->root, 'lyn.json');
+    push @diags, { file => $json, line => $_->{line} // 1, col => 1, severity => 'error', message => $_->{message} } for @{ $config->problems };
+    push @diags, { file => $json, line => 1, col => 1, severity => 'error', message => $config->fatal }
+        if defined($config->fatal) && !grep { $_->{message} eq $config->fatal } @diags;
+    # What the app loads before its pages: app/ and lib/ on @INC, then app/boot.pl
     $self->_use_app_lib;
     if (!eval { $self->_run_bootstrap; 1 }) {
-        push @diags, { file => $self->{config}->bootstrap, line => _error_line("$@", $self->{config}->bootstrap) // 1,
+        push @diags, { file => $config->bootstrap, line => _error_line("$@", $config->bootstrap) // 1,
             col => 1, severity => 'error', message => "$@" =~ s/\s+\z//r };
     }
     # (the last round checks the files together)
@@ -936,6 +1036,7 @@ sub check_all ($self) {
     }
     return {
         files       => scalar(@$paths),
+        checked     => $paths,
         diagnostics => \@diags,
         ok          => (@diags == 0 ? 1 : 0),
     };

@@ -233,7 +233,8 @@ ENV
         $res->headers->{'X-Custom-Mw'} = 'yes';
         return $res;
     });
-    $t->get('/_lyn/studio/api/queue')->assert_ok->assert_json_path('completed', 1);
+    $t->get('/_lyn/studio/api/queue')->assert_ok->assert_json_path('stats.failed', 1);
+    is_deeply([ map { "$_->{status} $_->{progress}" } @{ $t->json_body->{progress} } ], ['completed 100'], 'the job that reported its progress is listed');
     is($t->header('X-Custom-Mw'), 'yes', 'App->use middleware executed');
 }
 

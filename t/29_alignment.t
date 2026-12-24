@@ -280,7 +280,7 @@ subtest 'with a DBI handle, insert gives the new id and create the new row' => s
 
 subtest 'MySQL/MariaDB and PostgreSQL through a DBI handle' => sub {
     require Lyn::Db;
-    for my $case ([ mysql => '`notes`', 'DATABASE()' ], [ MariaDB => '`notes`', 'DATABASE()' ], [ Pg => '"notes"', 'current_schema()' ]) {
+    for my $case ([ mysql => '`notes`', 'table_schema = DATABASE()' ], [ MariaDB => '`notes`', 'table_schema = DATABASE()' ], [ Pg => '"notes"', 'pg_table_is_visible(c.oid)' ]) {
         my ($driver, $quoted, $schema) = @$case;
         my $dbh = AlignFakeDbh->new($driver);
         my $conn = Lyn::Db::Connection->new(driver => 'dbi', native => $dbh);
@@ -289,7 +289,7 @@ subtest 'MySQL/MariaDB and PostgreSQL through a DBI handle' => sub {
         like($dbh->{log}[-1], qr/\AINSERT INTO \Q$quoted\E/, "$driver: quoted in SQL");
         $dbh->{rows} = [ { name => 'notes' } ];
         ok($conn->has_table('notes'), "$driver: has_table");
-        like($dbh->{log}[-1], qr/information_schema\.tables WHERE table_name = \? AND table_schema = \Q$schema\E/, "$driver: from information_schema");
+        like($dbh->{log}[-1], qr/information_schema\.tables WHERE table_name = \? AND .*\Q$schema\E/, "$driver: from information_schema");
         $dbh->{rows} = [ { name => 'id' }, { name => 'title' } ];
         is_deeply($conn->columns('notes'), [qw(id title)], "$driver: columns");
         like($dbh->{log}[-1], qr/information_schema\.columns .* ORDER BY ordinal_position/, "$driver: in their order");
@@ -349,11 +349,11 @@ subtest 'the live log keeps its last events when it rotates' => sub {
     my $dir = tempdir(CLEANUP => 1);
     my $a = Lyn::Runtime::LiveHub->new(max_events => 5)->use_directory($dir, max_bytes => 300);
     my $b = Lyn::Runtime::LiveHub->new(max_events => 5)->use_directory($dir, max_bytes => 300);
-    $a->notify('c', { n => $_ }) for 1 .. 20;
-    is($b->cursor, 20, 'the other hub sees every id');
-    is_deeply([ map { $_->{payload}{n} } @{ $b->since(15, ['c']) } ], [ 16 .. 20 ], 'and the last events');
+    my @id = map { $a->notify('c', { n => $_ })->{id} } 1 .. 20;
+    is($b->cursor, $id[19], 'the other hub sees every id');
+    is_deeply([ map { $_->{payload}{n} } @{ $b->since($id[14], ['c']) } ], [ 16 .. 20 ], 'and the last events');
     $b->notify('c', { n => 21 });
-    is_deeply([ map { $_->{payload}{n} } @{ $a->since(19, ['c']) } ], [ 20, 21 ], 'both ways');
+    is_deeply([ map { $_->{payload}{n} } @{ $a->since($id[18], ['c']) } ], [ 20, 21 ], 'both ways');
     ok(-s "$dir/events.log" < 1000, 'the log stays small');
     is((stat "$dir/events.log")[2] & 0777, 0600, 'owner-only');
 };
@@ -678,11 +678,16 @@ subtest 'mail: STARTTLS, AUTH, text and HTML, attachments, queue => 1' => sub {
     require Lyn::Mail;
     my $dir = tempdir(CLEANUP => 1);
     my ($cert, $key) = ("$dir/cert.pem", "$dir/key.pem");
-    system("openssl req -x509 -newkey rsa:2048 -nodes -keyout '$key' -out '$cert' -days 1 -subj /CN=127.0.0.1 "
-        . "-addext subjectAltName=IP:127.0.0.1 >/dev/null 2>&1") == 0 or plan skip_all => 'no openssl';
-    eval { require IO::Socket::SSL; 1 } or plan skip_all => 'IO::Socket::SSL is not installed';
+    # (settings of its own: an openssl built for another folder doesn't find the system's)
+    open(my $conf, '>', "$dir/openssl.cnf") or die $!;
+    print $conf "[req]\ndistinguished_name = dn\nx509_extensions = ext\nprompt = no\n[dn]\nCN = 127.0.0.1\n[ext]\nsubjectAltName = IP:127.0.0.1\nbasicConstraints = critical, CA:TRUE\n";
+    close $conf;
+    my $skip = sub ($why) { diag "STARTTLS isn't tested: $why"; plan skip_all => $why };
+    my $said = `openssl req -x509 -newkey rsa:2048 -nodes -keyout '$key' -out '$cert' -days 1 -config '$dir/openssl.cnf' 2>&1`;
+    $skip->('openssl made no certificate: ' . substr($said // '', -600)) if $? != 0;
+    eval { require IO::Socket::SSL; 1 } or $skip->("IO::Socket::SSL doesn't load: $@");
     my $log = "$dir/smtp.log";
-    my $pid = smtp_server(4741, 2, $log, $cert, $key) or plan skip_all => 'port 4741 is taken';
+    my $pid = smtp_server(4741, 2, $log, $cert, $key) or $skip->('port 4741 is taken');
     my $smtp = Lyn::Mail::SmtpDriver->new(host => '127.0.0.1', port => 4741, encryption => 'starttls', ca_file => $cert,
         username => 'ada', password => 's3cret');
     Lyn::Mail->use_driver($smtp);
@@ -713,6 +718,97 @@ subtest 'mail: STARTTLS, AUTH, text and HTML, attachments, queue => 1' => sub {
     is(Lyn::Mail::SmtpDriver->new(port => 465)->{encryption}, 'tls', 'port 465: TLS');
     Lyn::Mail->reset;
     Lyn::Queue->reset;
+};
+
+# What the SMTP driver says to a server here that answers EHLO with $caps and a command with $answers{its first word}
+# (else 250), without TLS: (the error or '', everything the server read)
+sub smtp_talk ($caps, $answers, $message, %opts) {
+    require IO::Socket::INET;
+    require Lyn::Mail;
+    my $log = File::Temp->new;
+    my $srv = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Proto => 'tcp', Listen => 1) or die "listen: $!";
+    my $pid = fork() // die "fork: $!";
+    if (!$pid) {
+        alarm 20;
+        my $c = $srv->accept or POSIX::_exit(1);
+        print $c "220 mock\r\n";
+        while (my $line = <$c>) {
+            print $log $line;
+            my ($word) = $line =~ /\A(\w+)/;
+            if ($line =~ /\AEHLO/) { print $c join('', map { "250-$_\r\n" } 'mock', @$caps) . "250 HELP\r\n" }
+            elsif ($line =~ /\ADATA/) {
+                print $c "354 go\r\n";
+                while (my $d = <$c>) { print $log $d; last if $d eq ".\r\n" }
+                print $c "250 queued\r\n";
+            }
+            else { print $c shift(@{ $answers->{ $word // '' } // [] }) // '250 ok', "\r\n" }
+        }
+        close $log;
+        POSIX::_exit(0);
+    }
+    my $port = $srv->sockport;
+    close $srv;
+    my $ok = eval { Lyn::Mail::SmtpDriver->new(host => '127.0.0.1', port => $port, %opts)->deliver($message); 1 };
+    my $error = $ok ? '' : $@;
+    waitpid($pid, 0);
+    return ($error, do { open my $fh, '<:raw', "$log" or die $!; local $/; <$fh> // '' });
+}
+
+subtest 'mail: signing in, attachments and refusals, on a plain connection to this computer' => sub {
+    my $dir  = tempdir(CLEANUP => 1);
+    my @from = (from => 'a@example.com', to => [ 'b@example.com', 'c@example.com' ]);
+    my @user = (username => "Zo\x{eb}\x{416}", password => "p\x{e4}\x{416}");
+    my $b64  = sub ($text) { require MIME::Base64; utf8::encode($text); return MIME::Base64::encode_base64($text, '') };
+
+    my ($error, $got) = smtp_talk(['AUTH PLAIN LOGIN'], { AUTH => ['235 ok'] }, { @from, text => 'x' }, @user);
+    is($error, '', 'AUTH PLAIN');
+    like($got, qr/^AUTH PLAIN \Q${\ $b64->("\0$user[1]\0$user[3]")}\E\r$/m, 'name and password, as UTF-8');
+    like($got, qr/^RCPT TO:<b\@example\.com>\r\nRCPT TO:<c\@example\.com>\r$/m, 'every recipient');
+
+    ($error, $got) = smtp_talk(['AUTH LOGIN'], { AUTH => ['334 VXNlcm5hbWU6'], $b64->($user[1]) =~ /\A(\w+)/ => ['334 UGFzc3dvcmQ6'],
+        $b64->($user[3]) =~ /\A(\w+)/ => ['235 ok'] }, { @from, text => 'x' }, @user);
+    is($error, '', 'AUTH LOGIN, where the server has no PLAIN');
+    like($got, qr/^AUTH LOGIN\r\n\Q${\ $b64->($user[1])}\E\r\n\Q${\ $b64->($user[3])}\E\r\nMAIL FROM/m, 'one after the other');
+
+    for my $case ([ ['AUTH PLAIN'], { AUTH => ['535 no'] }, qr/SMTP error: 535 no/, 'a wrong password' ], [ [], {}, qr/offers no AUTH/, 'a server without AUTH' ],
+        [ ['AUTH CRAM-MD5'], {}, qr/no AUTH mechanism Lyn speaks .*CRAM-MD5/, 'only other ways to sign in' ]) {
+        ($error, $got) = smtp_talk($case->[0], $case->[1], { @from, text => 'x' }, @user);
+        like($error, $case->[2], $case->[3]);
+        unlike($got, qr/MAIL FROM/, '... sends nothing');
+    }
+    ($error) = smtp_talk([], { RCPT => [ '250 ok', '550 nobody here' ] }, { @from, text => 'x' });
+    like($error, qr/SMTP error: 550 nobody here/, 'a recipient the server refuses');
+
+    # Text and HTML, and files: bytes as they are, names and types that are safe in a header
+    open(my $fh, '>:raw', "$dir/pic.png") or die $!;
+    print $fh "\x89PNG\r\n\0\xff";
+    close $fh;
+    ($error, $got) = smtp_talk([], {}, { @from, subject => "Gr\x{fc}\x{416}", text => "Hi\n.\nbye", html => '<p>Hi</p>', headers => { 'Reply-To' => "h\@example.com\r\nBcc: x\@y.z", 'Bad Name' => 1, Bcc => 'x@y.z' },
+        attachments => [ { path => "$dir/pic.png", type => 'image/png' }, { filename => "a\"\r\nX: 1.txt", content => "\x{416}", type => "text/x\r\nX: 1" }, 'junk', {} ] });
+    is($error, '', 'text, HTML and attachments');
+    like($got, qr{Content-Type: image/png; name="pic\.png"\r\n.*?\r\n\r\n\Q${\ MIME::Base64::encode_base64("\x89PNG\r\n\0\xff", '')}\E\r\n}s, 'a file, by its own name');
+    like($got, qr{Content-Type: application/octet-stream; name="a_X_ 1\.txt"\r\n.*?\r\n\r\n0JY=\r\n}s, 'a name and a type that would add headers');
+    like($got, qr{name="attachment"}, 'one without a name');
+    like($got, qr{Content-Type: multipart/mixed; .*Content-Type: multipart/alternative; .*Hi\r\n\.\.\r\nbye.*<p>Hi</p>}s, 'both texts; a line with a dot alone doesn\'t end the mail');
+    unlike($got, qr/^(?:Bcc|X|Bad Name):/m, 'no other headers');
+
+    ($error) = smtp_talk([], {}, { @from, text => 'x', attachments => [ { path => "$dir/none.pdf" } ] });
+    like($error, qr/\AMail attachment \Q$dir\E\/none\.pdf: No such file/, 'a file that isn\'t there');
+
+    # Queued: the file is read when the mail is written, not when it is sent
+    require Lyn::Queue;
+    Lyn::Queue->reset;
+    my $sent = Lyn::Mail->use_driver(Lyn::Mail::ArrayDriver->new)->sent;
+    Lyn::Mail->deliver(@from, text => 'x', queue => 1, attachments => [ { path => "$dir/pic.png", filename => 'p.png' } ]);
+    unlink "$dir/pic.png";
+    is(Lyn::Queue->work_next->{status}, 'completed', 'a queued mail with a file that is gone by then');
+    is_deeply($sent->[0]{attachments}, [ { filename => 'p.png', content => "\x89PNG\r\n\0\xff" } ], '... has its bytes');
+    Lyn::Mail->reset;
+    Lyn::Queue->reset;
+
+    like(eval { Lyn::Mail::SmtpDriver->new(encryption => 'ssl'); 1 } ? '' : $@, qr/encryption must be starttls, tls or none/, 'an encryption there isn\'t');
+    ($error, $got) = smtp_talk([], {}, { @from, text => 'x' }, encryption => 'starttls') if eval { require IO::Socket::SSL; 1 };
+    like($error, qr/does not offer STARTTLS/, 'a server without STARTTLS gets no mail in clear') if $INC{'IO/Socket/SSL.pm'};
 };
 
 subtest 'mail: TLS is optional, loaded only when asked for' => sub {
@@ -867,7 +963,7 @@ subtest 'lynp migrate, migrate:status, migrate:rollback, make:migration, make:mo
     is($rc, 1, 'a name that is a path is refused');
     ($out, $rc) = $lynp->('migrate', app_dir({ 'ui/pages/index.lynp' => "sub Home() { return <p>hi</p>; }\n" }));
     is($rc, 1, 'no database');
-    like($out, qr/no database: register one in bootstrap\.pl/, 'says what to do');
+    like($out, qr/no database: set \"database\" in lyn\.json .*or connect one in app\/boot\.pl/, 'says what to do');
 };
 
 {

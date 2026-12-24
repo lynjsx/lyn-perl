@@ -6,8 +6,10 @@ use ExtUtils::MakeMaker;
 
 my %PM;
 find(sub {
-    return unless -f $_ && (/\.(?:pm|lynp)\z/ || $_ eq q(studio-graph.js));    # .lynp: the built-in UI kit components (lib/Lyn/Ui/components); studio-graph.js: Studio's component graph
     my $src = $File::Find::name;
+    # Besides the modules: .lynp, the built-in UI kit components (lib/Lyn/Ui/components), and the pages of Studio and the
+    # Admin Console (lib/Lyn/Dev)
+    return unless -f $_ && (/\.(?:pm|lynp)\z/ || ($src =~ m{\Alib/Lyn/Dev/} && /\.(?:html|js|json)\z/));
     (my $rel = $src) =~ s{\Alib/}{};
     $PM{$src} = "\$(INST_LIB)/$rel";
 }, 'lib');

@@ -126,6 +126,38 @@ check 'H-53 emptying the cache keeps sign-outs and used nonces' => sub {
     }
 };
 
+check 'a sign-in that was ended stays so when its file can\'t be read' => sub {
+    my $dir = tempdir(CLEANUP => 1);
+    Lyn::Cache->use_store(Lyn::Cache::FileStore->new($dir));
+    my ($one, $all, $other) = map { Lyn::Auth->encode_session({ id => $_ }) } 1 .. 3;
+    Lyn::Auth->revoke_session($one);
+    Lyn::Auth->revoke_user_sessions(2);
+    my @files = glob("$dir/*.cache");
+    is(scalar(@files), 2, 'one file for each');
+    local $SIG{__WARN__} = sub { };
+    my $signed_in = sub { join ' ', map { Lyn::Auth->decode_session($_) ? 1 : 0 } @_ };
+    for my $damage ('', '{', '[]', '{"exp":null}') {
+        for my $f (@files) { open my $fh, '>', $f or die $!; print $fh $damage; close $fh }
+        is($signed_in->($one, $all, $other), '0 0 1', "with '$damage' in it");
+    }
+    if ($>) {
+        chmod 0, @files;
+        is($signed_in->($one, $all, $other), '0 0 1', 'without the right to read it');
+        chmod 0600, $dir;
+        is($signed_in->($one, $all), '0 0', 'nor to enter the folder');
+        chmod 0700, $dir;
+        # An entry that has expired refuses nobody, also where its file can't be deleted
+        my $store = Lyn::Cache::FileStore->new($dir);
+        $store->put('lyn:revoked-user:3', time() + 1000, ttl => -1);
+        chmod 0500, $dir;
+        is($signed_in->($other), '1', 'expired');
+        chmod 0700, $dir;
+    }
+    Lyn::Auth->revoke_user_sessions(2);
+    sleep 0.01;
+    is($signed_in->(Lyn::Auth->encode_session({ id => 2 })), '1', 'ended anew, the file is whole again');
+};
+
 check 'H-53 "sign out everywhere" outlives a 90 day session' => sub {
     my $tok = Lyn::Auth->encode_session({ id => 2 }, ttl => 90 * 86_400);
     Lyn::Auth->revoke_user_sessions(2);
@@ -203,8 +235,23 @@ check 'LYN_ENV=prod is production' => sub {
         local $ENV{ $_->[0] } = $_->[1];
         is(Lyn::Env->is_production, 1, "$_->[0]=$_->[1]");
     }
-    local $ENV{LYN_ENV} = 'staging';
-    is(Lyn::Env->is_production, 0, 'staging as before');
+    # A name that isn't known is production, and the log says so once
+    local *STDERR;
+    open STDERR, '>', \my $log or die $!;
+    for my $name (qw(staging prodution docker), "x\n[lyn] y\e") {
+        local $ENV{APP_ENV} = $name;
+        is(Lyn::Env->is_production, 1, 'an unknown name') for 1 .. 2;
+        like(Lyn::Env->unknown_stage, qr/\AAPP_ENV=[\x20-\x7e]+ counts as production\. Where you develop, write local/, 'is named, on one line');
+    }
+    is(scalar(() = $log =~ /counts as production/g), 4, 'each once in the log');
+    for my $name (qw(development dev local test testing DEV), ' Local ') {
+        local $ENV{APP_ENV} = $name;
+        is(Lyn::Env->is_production, 0, "$name is development");
+        ok(!defined Lyn::Env->unknown_stage, 'nothing to say');
+    }
+    local $ENV{APP_ENV} = 'prodution';
+    ok(!eval { Lyn::Http::App->new(root => $DIR, dev => 1)->studio(allowed_hosts => ['a.test']); 1 }, 'Studio refuses');
+    like($@, qr/production\. APP_ENV=prodution counts/, 'and says why');
 };
 
 check 'trusted_proxies: the client address behind a proxy' => sub {
@@ -435,8 +482,9 @@ check 'H-53 sessions of an authenticate callback work as before' => sub {
 
 check 'dev sign-in: not for a rebound host name, and never valid in production' => sub {
     seed_users();
-    my $app = admin_app(ability => 'admin');
+    my $app = admin_app();
     is(admin_call($app, 'POST', 'api/dev-login', { id => 1 }, Host => 'evil.example:8083')->status, 403, 'a page of another host name that resolves to 127.0.0.1');
+    is(admin_call(admin_app(ability => 'admin'), 'POST', 'api/dev-login', { id => 1 })->status, 403, 'not where an ability says who may come in');
     my $ok = admin_call($app, 'POST', 'api/dev-login', { id => 1 });
     is($ok->status, 200, 'localhost');
     my ($c) = ($ok->header('Set-Cookie') // '') =~ /\A([^;]+)/;
@@ -537,13 +585,15 @@ check 'H-40 database errors do not repeat the statement' => sub {
     like($@, qr/syntax error/, 'but the reason');
 };
 
-check 'H-40 production does not tell browsers why a job failed' => sub {
+check 'H-40 browsers are not told why a job failed' => sub {
     Lyn::Queue->define('sync', sub { die "connect to db://root:hunter2\@10.0.0.5 failed\n" }, max_attempts => 1);
     my $id = Lyn::Queue->dispatch('sync');
     Lyn::Queue->work_next;
-    like(Lyn::Queue->progress($id)->{error}, qr/hunter2/, 'development shows it');
-    local $ENV{LYN_ENV} = 'production';
-    unlike(encode_json(Lyn::Queue->progress($id)), qr/hunter2|10\.0/, 'production does not');
+    for my $env (qw(development production)) {
+        local $ENV{LYN_ENV} = $env;
+        is(Lyn::Queue->progress($id)->{error}, 'The job failed', "$env says that it failed");
+        unlike(encode_json(Lyn::Queue->progress($id)), qr/hunter2|10\.0/, 'and nothing else');
+    }
     like(Lyn::Queue->failed_jobs->[0]{error}, qr/hunter2/, 'failed_jobs does');
     Lyn::Queue->reset;
 };
@@ -625,7 +675,7 @@ LYNP
 
 check 'H-44 exported cells are not formulas' => sub {
     my $js = Lyn::AdminPanel->new(project => Lyn::Http::App->new(root => $DIR, dev => 1)->project)->_render_html;
-    my ($fn) = $js =~ /(const escCsv = v => .*?;\n)  const lines/s;
+    my ($fn) = $js =~ /(const csvText = [^\n]*;\n\s*const escCsv = [^\n]*;\n)/;
     ok($fn, 'escCsv found') or return;
     my $node = (grep { -x "$_/node" } split /:/, $ENV{PATH} // '')[0];
     SKIP: {

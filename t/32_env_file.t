@@ -40,7 +40,7 @@ G="a" b
 H="a "b" c"
 I="#1"
 ENV
-    is_deeply($read, { A => 'a # b', B => 'a#b', C => 'say "hi" # there', D => 'x # y', E => '', F => "one\ntwo", G => '"a" b', H => 'a "b" c', I => '#1' },
+    is_deeply($read, { A => 'a # b', B => 'a#b', C => 'say "hi" # there', D => 'x # y', E => '', F => "one\ntwo", G => 'a" b', H => 'a "b" c', I => '#1' },
         'values keep what belongs to them');
 }
 

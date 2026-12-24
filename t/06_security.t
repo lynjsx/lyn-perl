@@ -104,7 +104,7 @@ $t->get('/_lyn/studio')->assert_status(404);
     my $proxied = Lyn::Http::Request->new(method => 'GET', path => '/_lyn/studio/api/overview',
         remote_addr => '127.0.0.1', headers => { 'X-Forwarded-For' => '203.0.113.9' });
     is($dev->app->handle($proxied)->status, 403, '#3 Studio refuses proxied clients');
-    $dev->post_json('/_lyn/studio/api/live/notify', { channel => 'x' })->assert_status(403);
+    $dev->post_json('/_lyn/studio/api/live/send', { channel => 'x' })->assert_status(403);
 }
 
 # --- #6 RPC requires X-Lyn-Rpc and same-origin ----------------------------------------------------
@@ -160,6 +160,15 @@ $t->post_json('/_lyn/rpc', { batch => [ map { { fn => 'ping' } } 1 .. 26 ] }, he
     my $res = $psgi->({ REQUEST_METHOD => 'POST', PATH_INFO => '/_lyn/rpc', CONTENT_LENGTH => 1000,
                         CONTENT_TYPE => 'application/json', 'psgi.input' => $in, HTTP_X_LYN_RPC => '1' });
     is($res->[0], 413, '#19 oversized body -> 413 without reading it');
+
+    # The visitor went away in the middle: half a request is not the request
+    for ([ '{"fn":"ping"}', 13, 200 ], [ '{"fn":"ping"}', 14, 400 ], [ '', 14, 400 ]) {
+        my ($came, $length, $status) = @$_;
+        open my $part, '<', \$came;
+        my $r = $small->to_psgi->({ REQUEST_METHOD => 'POST', PATH_INFO => '/_lyn/rpc', CONTENT_LENGTH => $length,
+                                   CONTENT_TYPE => 'application/json', 'psgi.input' => $part, HTTP_X_LYN_RPC => '1' });
+        is($r->[0], $status, length($came) . " of $length bytes of a body came");
+    }
 }
 
 # --- #4 / #5 live channels -------------------------------------------------------------------------

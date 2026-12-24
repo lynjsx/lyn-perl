@@ -100,7 +100,7 @@ subtest 'guests, email lookup and bad requests' => sub {
     is($t->json_body->{impersonatorId}, undef, 'a guest can impersonate too');
     is(whoami($t, cookie_of($t)), 'Grace', 'found by email');
     is(start($t, {})->status, 400, 'no id or email: 400');
-    is(start($t, { id => [2] })->status, 400, 'an id that is not a scalar: 400');
+    is(start($t, { id => [2] })->status, 422, 'an id that is not a scalar: 422');
     is(start($t, { id => 99 })->status, 404, 'unknown id: 404');
     is($t->header('Set-Cookie'), undef, 'and no cookie');
     is(start($t, { id => "2' OR '1'='1" })->status, 404, 'the id is a value, not SQL');

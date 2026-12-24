@@ -138,11 +138,11 @@ sub analyze ($self) {
         }
 
         # Top-level `sub Name(...) { ... }`
-        if ($rest =~ /\Asub\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(([^)]*)\))?\s*\{/) {
-            my ($name, $sig_raw) = ($1, $2 // '');
-            my $has_sig = defined($2) ? 1 : 0;
-            # The body's `{` ends the match: a signature default such as `$opts = {}` has a `{` of its own
-            my $brace_start = $pos + length($&) - 1;
+        if (my ($name, $sig_raw, $head) = _sub_head($rest)) {
+            my $has_sig = defined($sig_raw) ? 1 : 0;
+            $sig_raw //= '';
+            # The body's `{` ends the head: a signature default such as `$opts = {}` has a `{` of its own
+            my $brace_start = $pos + $head - 1;
             my $brace_end = _find_matching_brace($src, $brace_start);
             if ($brace_end < 0) {
                 die Lyn::CompileError->new("Unclosed block for sub $name", file => $self->{file}, line => $line, col => 1);
@@ -599,6 +599,21 @@ sub _parse_perl_literal ($raw) {
         return \%h;
     }
     return _unquote($s);
+}
+
+# `sub Name(signature) {` at the start of $code: its name, its signature without comments (undef when it has none) and the
+# length up to the body's `{`; an empty list for anything else. A default such as `time()` or `'a)'` has brackets of its own.
+sub _sub_head ($code) {
+    $code =~ /\Asub\s+([A-Za-z_][A-Za-z0-9_]*)\s*/ or return;
+    my ($name, $at, $sig) = ($1, length($&), undef);
+    if (substr($code, $at, 1) eq '(') {
+        my $end = Lyn::Compiler::Flow::_match($code, $at);
+        return if $end < 0;
+        $sig = Lyn::Compiler::Flow::_decomment(substr($code, $at + 1, $end - $at - 2));
+        $at = $end;
+    }
+    return unless substr($code, $at) =~ /\A(?:\s|#[^\n]*\n)*\{/;
+    return ($name, $sig, $at + length($&));
 }
 
 sub _parse_params ($raw) {

@@ -208,7 +208,7 @@ ok(!-e File::Spec->catfile($tmp, 'evil.lynp') && !-e File::Spec->catfile($comp_d
 {
     my $dev = Lyn::Testing::AppTester->from_dir($app, dev => 1);
     my $hdr = { 'X-Lyn-Studio' => '1' };
-    $dev->get('/_lyn/studio/api/ui')->assert_ok;
+    $dev->get('/_lyn/studio/api/ui/catalog')->assert_ok;
     my $d = $dev->json_body;
     is($d->{componentsDir}, 'ui/components', 'Studio reports the components dir');
     is(scalar(grep { $_->{installed} } @{ $d->{catalog} }), 4, 'Studio sees the four installed components');
@@ -222,8 +222,8 @@ ok(!-e File::Spec->catfile($tmp, 'evil.lynp') && !-e File::Spec->catfile($comp_d
     $dev->post_json('/_lyn/studio/api/ui/export', { file => 'ui/pages/posts.lynp', version => '3.0.0' }, headers => $hdr)->assert_ok;
     is($dev->json_body->{bundle}{version}, '3.0.0', 'Studio export returns the bundle');
     for my $f ('../../../../etc/passwd', 'lyn.json', File::Spec->catfile($tmp, 'src', 'Badge.lynp')) {
-        $dev->post_json('/_lyn/studio/api/ui/export', { file => $f }, headers => $hdr)->assert_status(400);
-        like($dev->json_body->{error}, qr/Only \.lynp files of this project/, "Studio export refuses $f");
+        $dev->post_json('/_lyn/studio/api/ui/export', { file => $f }, headers => $hdr)->assert_status($f =~ /\.\./ ? 400 : 404);
+        like($dev->json_body->{error}, $f =~ /\.\./ ? qr/Valid project \.lynp or \.lpl file/ : qr/Only \.lynp and \.lpl files of this project/, "Studio export refuses $f");
     }
     $dev->post_json('/_lyn/studio/api/ui/install', { bundle => $out_json }, headers => $hdr)->assert_status(400);
     like($dev->json_body->{error}, qr/JSON text/, 'Studio install takes JSON text, never a server path');

@@ -3,7 +3,8 @@ name: tests
 # Every push and pull request: the test suite on the oldest Perl Makefile.PL and cpanfile allow (5.34), one in
 # between and the newest. The suite uses the sqlite3 command-line tool (Lyn::Db's zero-dependency driver) and
 # runs the browser runtime's tests in Node; DBI and DBD::SQLite are installed so the transaction tests also run
-# against a real driver (they are skipped without it).
+# against a real driver (they are skipped without it). jsdom, for the tests of Studio's and the Admin Console's pages,
+# is the only thing from npm; an app needs neither.
 
 on:
   push:
@@ -47,7 +48,82 @@ jobs:
         run: |
           cpanm --notest --installdeps .
           cpanm --notest DBI DBD::SQLite
+      - name: jsdom
+        run: npm ci --ignore-scripts
       - name: live() in several tabs
         run: node t/js/live_tabs.mjs
       - name: Tests
         run: prove -l t
+
+  # A remote component's demo is kept in by the operating system: macOS's sandbox, and on Linux a filter that is another
+  # one for each processor (the jobs above are x86-64). With the perl of the system.
+  sandbox:
+    name: Sandbox (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: 'macOS', os: macos-latest }
+          - { name: 'Linux ARM64', os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Demos of remote components
+        run: /usr/bin/prove -l t/39_remote_components.t
+
+  # Lyn's own tables, and what Studio reads of a database, on a real PostgreSQL (the one the runner has)
+  postgresql:
+    name: PostgreSQL
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: DBD::Pg and a database
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbd-pg-perl libdbd-sqlite3-perl sqlite3
+          sudo systemctl start postgresql
+          sudo -u postgres createuser --superuser "$USER"
+          createdb lyn_test
+      - name: Tests
+        run: /usr/bin/prove -l t/46_admin_access.t t/47_studio_connections.t
+        env:
+          LYN_TEST_PG: 'dbi:Pg:dbname=lyn_test'
+
+  # The same suite once more, counting which lines of lib/ it runs. It fails when less of the library is tested than the
+  # number below, which is just under what was measured: raise it when more is.
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: shogo82148/actions-setup-perl@5ea674d4659deeadfc66a192e90a239404c012f2 # v1.44.6
+        with:
+          perl-version: '5.38'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: sqlite3 command-line tool
+        run: |
+          if ! command -v sqlite3 >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y sqlite3
+          fi
+          sqlite3 -version
+      - name: Dependencies
+        run: |
+          cpanm --notest --installdeps .
+          cpanm --notest DBI DBD::SQLite Devel::Cover
+      - name: jsdom
+        run: npm ci --ignore-scripts
+      - name: Tests, with coverage
+        run: prove -l -j3 t
+        env:
+          HARNESS_PERL_SWITCHES: '-MDevel::Cover=-db,cover_db,-silent,1,-select,/lib/Lyn,-ignore,^t/,-coverage,statement'
+      - name: At least 97.4% of the lines of lib/
+        run: perl tools/coverage.pl cover_db --min 97.4 2>/dev/null

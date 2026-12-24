@@ -6,4 +6,4 @@ use FindBin qw($RealBin);
 use lib "$RealBin/../lib";
 use Lyn::Cli;
 
-exit Lyn::Cli->run(@ARGV);
+exit Lyn::Cli->main(@ARGV);

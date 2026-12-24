@@ -16,6 +16,10 @@ use Lyn::Config;
 use Lyn::Project;
 use Lyn::Errors;
 use Lyn::Env;
+use Lyn::Db;
+use Lyn::Dev::ActivityStore;
+use Lyn::Dev::ErrorPage;
+use Lyn::Dev::Profiler;
 use Lyn::Studio;
 use Lyn::AdminPanel;
 use Lyn::Permissions;
@@ -67,9 +71,9 @@ sub new ($class, %opts) {
     require Lyn::Auth;
     Lyn::Auth->use_dev_secret_file(File::Spec->catfile($config->cache_dir, 'dev-secret'))
         if !Lyn::Env->is_production && !defined(Lyn::Auth->dev_secret_file);
-    my $project = $opts{project} // Lyn::Project->new($config)->load;
-    my $profiler = Lyn::RequestProfiler->new;
-    my $studio   = Lyn::Studio->new($project, $profiler);
+    my $project  = $opts{project} // Lyn::Project->new($config)->load;
+    my $profiler = Lyn::Dev::Profiler->new(cache_dir => $config->cache_dir, project => $project);
+    my $middlewares = [];
     my $admin;
     if ($config->dev && $config->admin && !Lyn::Env->is_production) {
         $admin = Lyn::AdminPanel->new(
@@ -83,9 +87,9 @@ sub new ($class, %opts) {
         config      => $config,
         project     => $project,
         profiler    => $profiler,
-        studio      => $studio,
+        studio      => Lyn::Studio->new($project, $profiler, middlewares => sub { @$middlewares }),
         admin       => $admin,
-        middlewares => [],
+        middlewares => $middlewares,
     }, $class;
 }
 
@@ -141,7 +145,7 @@ sub use ($self, $mw) {
 }
 
 # Named middleware, for the pages, layouts, endpoints and server functions that ask for it with middleware('name'):
-# `$app->middleware(audit => sub ($req, $next) { ...; return $next->($req) })`, or for every app (bootstrap.pl)
+# `$app->middleware(audit => sub ($req, $next) { ...; return $next->($req) })`, or for every app (app/boot.pl)
 # `Lyn::Http::App->define_middleware(audit => sub ...)`
 our %NAMED_MIDDLEWARE;
 sub define_middleware ($class, %pairs) {
@@ -215,12 +219,28 @@ sub from_dir ($class, $dir = '.', %overrides) {
 sub config ($self)   { $self->{config} }
 sub project ($self)  { $self->{project} }
 sub profiler ($self) { $self->{profiler} }
-sub studio ($self)   { $self->{studio} }
+
+# Lyn Studio. With options, who may use it besides the developer at this computer:
+#   guard => sub ($req) { ... }        only a request it returns 1 for (then from anywhere)
+#   allowed_hosts => ['myapp.test']    names Studio answers to besides localhost and IP addresses (or LYN_STUDIO_HOSTS)
+sub studio ($self, %opts) {
+    return $self->{studio} unless %opts;
+    my $why = Lyn::Env->unknown_stage;
+    die 'Lyn::Http::App->studio: Lyn Studio is a development tool and stays off in production' . (defined $why ? ". $why" : '') . "\n"
+        if Lyn::Env->is_production;
+    my ($bad) = grep { !/\A(?:guard|allowed_hosts)\z/ } sort keys %opts;
+    die "Lyn::Http::App->studio: unknown option $bad (guard, allowed_hosts)\n" if defined $bad;
+    my $middlewares = $self->{middlewares};
+    $self->{studio} = Lyn::Studio->new($self->{project}, $self->{profiler}, middlewares => sub { @$middlewares }, %opts);
+    $self->{config}{studio} = 1;
+    return $self;
+}
 
 # Standard PSGI callable sub ($env) { ... }
 sub to_psgi ($self) {
     return sub ($env) {
         my $req = Lyn::Http::Request->from_psgi($env, max_body => $self->{config}->max_body_size);
+        Lyn::Dev::ActivityStore->served($self->{config}, $env);
         $req->{_lyn_psgi_secure} = 1 if lc($env->{'psgi.url_scheme'} // '') eq 'https';
         # A login made while the app started is nobody's on the web
         local $Lyn::Auth::CURRENT_USER;
@@ -277,8 +297,8 @@ sub _respond ($self, $req) {
         my $res;
         if (!$cfg->dev || $cfg->is_production) {
             $res = Lyn::Http::Response->text('Not found', status => 404);
-        } elsif (!$self->_dev_tool_allowed($req)) {
-            $res = Lyn::Http::Response->json({ error => 'HMR is only available from localhost' }, status => 403);
+        } elsif (my $refused = $self->{studio}->refuse($req)) {
+            $res = $refused;
         } elsif ($req->method ne 'GET' && $req->method ne 'HEAD') {
             $res = Lyn::Http::Response->json({ error => 'Method not allowed' }, status => 405, headers => { 'Allow' => 'GET' });
         } else {
@@ -292,9 +312,15 @@ sub _respond ($self, $req) {
     }
 
     my $res;
+    my $error;
+    my $profile = $cfg->dev && $cfg->studio && !$cfg->is_production && $path !~ m{\A/_lyn/(?:studio|assets|hmr)(?:/|\z)};
+    my @queries;
+    local $Lyn::Db::ON_QUERY = sub ($query) { push @queries, $query } if $profile;
     my $max  = $cfg->max_body_size;
     if ($req->body_too_large || ($max && length($req->raw_body // '') > $max)) {
         $res = Lyn::Http::Response->json({ error => 'Request body too large' }, status => 413);
+    } elsif ($req->body_cut_short) {
+        $res = Lyn::Http::Response->json({ error => 'The request body ended early' }, status => 400);
     } else {
         my $chain = sub ($r) { $self->_dispatch($r) };
         for my $mw (reverse @{ $self->{middlewares} }) {
@@ -310,31 +336,37 @@ sub _respond ($self, $req) {
                     $self->{project}->reload_if_changed;
                 }
                 # Before the middlewares, so they see the same user as the app does
-                if ($self->_impersonation_allowed($req)) {
-                    my $account = Lyn::Auth->impersonated_account($req);
-                    $req->impersonate($account) if defined $account;
-                }
+                $self->_impersonate($req);
             }
             $chain->($req);
         };
         if (my $err = $@) {
-            $res = $self->_handle_error($err, $req);
+            $res   = $self->_handle_error($err, $req);
+            $error = blessed($err) && $err->can('message') ? $err->message : "$err" if $res->status >= 500;
         }
         $res = Lyn::Http::Response->new(status => 204)
             unless blessed($res) && $res->isa('Lyn::Http::Response');
     }
     $self->_apply_security_headers($res, $req) if $cfg->security_headers;
 
-    my $ms = (time() - $t0) * 1000;
-    if ($path !~ m{\A/_lyn/(?:studio|assets|hmr)}) {
-        $self->{profiler}->record(
-            method      => $req->method,
-            path        => $path,
-            status      => $res->status,
-            duration_ms => $ms,
-        );
-    }
+    # A profiler that can't write must not cost the visitor the page
+    eval {
+        $self->{profiler}->record(request => $req, response => $res, duration_ms => (time() - $t0) * 1000,
+            route => $req->{_lyn_route}, queries => \@queries, error => $error);
+        1;
+    } or warn "[lyn] Studio's profiler: $@" if $profile;
     return $res;
+}
+
+# Answers as the account chosen in Studio, for the one who may use Studio only
+sub _impersonate ($self, $req) {
+    my $cfg = $self->{config};
+    return if $req->is_impersonating || !$cfg->dev || !$cfg->studio || $cfg->is_production;
+    my $account = eval { Lyn::Auth->impersonated_account($req) };
+    # (the account can't be read: Studio goes on without it, and the app isn't shown as somebody else)
+    die $@ if !defined $account && $@ && $req->path !~ m{\A/_lyn/studio(?:/|\z)};
+    $req->impersonate($account) if defined $account && $self->{studio}->is_developer($req);
+    return;
 }
 
 sub _apply_security_headers ($self, $res, $req = undef) {
@@ -354,11 +386,8 @@ sub _dispatch ($self, $req) {
     my $path   = $req->path;
     my $method = $req->method;
 
-    # Populate request user from signed lyn_admin_session cookie when admin panel is active
-    if ($self->{admin} && !defined($req->real_user)) {
-        my $admin_u = $self->{admin}->decode_admin_cookie($req);
-        $req->user($admin_u) if defined $admin_u;
-    }
+    # (again: Studio's guard may look at the user the middlewares signed in)
+    $self->_impersonate($req);
 
     # 1. Health endpoint (version details only in dev)
     if ($path eq '/_lyn/health') {
@@ -375,14 +404,12 @@ sub _dispatch ($self, $req) {
 
     # 2. Lyn Studio (`/_lyn/studio*`): a dev tool, served to loopback clients only unless `studio_remote`
     if ($self->{config}->studio && ($path eq '/_lyn/studio' || $path =~ m{\A/_lyn/studio/})) {
-        return Lyn::Http::Response->json({ error => 'Lyn Studio is only available from localhost' }, status => 403)
-            unless $self->_dev_tool_allowed($req);
         return $self->{studio}->handle($req);
     }
 
     # 2b. Built-in Application Admin Console (`/_lyn/admin*` or custom prefix)
     if ($self->{admin} && $self->{admin}->handles($path)) {
-        return $self->{admin}->handle($req);
+        return $self->{admin}->handle($req, $self->_rpc_middleware($req));
     }
 
     # 3. Runtime JS assets (`/_lyn/assets/*.js`)
@@ -426,13 +453,14 @@ sub _dispatch ($self, $req) {
     my ($ep, $ep_params) = $self->{project}->match_endpoint($method, $path);
     if ($ep) {
         $req->route_params($ep_params);
+        $req->{_lyn_route} = { kind => 'endpoint', pattern => $ep->{pattern}, handler => $ep->{name}, params => $ep_params };
         return $self->_with_middleware($ep->{middleware}, $req, sub ($r) { $self->_handle_endpoint($ep, $ep_params, $r) })
             if @{ $ep->{middleware} // [] };
         return $self->_handle_endpoint($ep, $ep_params, $req);
     }
 
     # 8. Static files from `public/`
-    if ($method eq 'GET' || $method eq 'HEAD') {
+    if (($method eq 'GET' || $method eq 'HEAD') && !$self->{not_static}{$path}) {
         my $static_res = $self->_serve_static($path);
         return $static_res if defined $static_res;
     }
@@ -442,6 +470,10 @@ sub _dispatch ($self, $req) {
         my ($route, $params) = $self->{project}->match_page($path);
         my ($props, $bad) = $route ? $self->_page_props($route, $params, $req) : ();
         if ($route && ($props || defined $bad)) {
+            # public/ was asked first and has no file here. Outside development that is asked once for each address a
+            # page names in full (/about, not /posts/7): such a file comes with a deploy, not in between.
+            $self->{not_static}{$path} = 1 if $route->{pattern} eq $path && (!$self->{config}->dev || $self->{config}->is_production);
+            $req->{_lyn_route} = { kind => 'page', pattern => $route->{pattern}, handler => $route->{comp}, params => $params };
             if (my $deny = $self->_page_guard($route, $req)) {
                 return $deny;
             }
@@ -488,51 +520,6 @@ sub _dispatch ($self, $req) {
 
 # ------------------------------------------------------------------------------------------------
 # Guards
-
-sub _is_loopback ($addr) {
-    return 0 unless defined($addr) && length($addr);
-    return 1 if $addr =~ /\A127\.\d{1,3}\.\d{1,3}\.\d{1,3}\z/;
-    return 1 if $addr eq '::1' || lc($addr) =~ /\A::ffff:127\./;
-    return 0;
-}
-
-# Studio and HMR are developer tools: only direct loopback clients. A forwarding header means a reverse proxy
-# is relaying an outside client, so loopback REMOTE_ADDR alone proves nothing. The Host header must name the
-# local machine (a DNS-rebinding page reaches 127.0.0.1 under its own host name), and cross-site browser
-# requests are refused whatever the peer.
-sub _dev_tool_allowed ($self, $req) {
-    return 0 if lc($req->header('sec-fetch-site') // '') eq 'cross-site';
-    my $origin = $req->header('origin');
-    return 0 if defined($origin) && length($origin) && $self->_is_cross_site($req);
-    return $self->_dev_peer_allowed($req);
-}
-
-# The peer half of that check, for requests that other sites may link to (a page of the app itself).
-sub _dev_peer_allowed ($self, $req) {
-    return 1 if $self->{config}->studio_remote;
-    return 0 if $req->is_proxied;
-    return 0 unless _is_local_host_header($req->header('host'));
-    return _is_loopback($req->remote_addr);
-}
-
-# Studio's impersonation cookie counts only where Studio itself would answer: dev, Studio on, a local client.
-sub _impersonation_allowed ($self, $req) {
-    my $cfg = $self->{config};
-    return 0 unless $cfg->dev && $cfg->studio && !$cfg->is_production;
-    return $self->_dev_peer_allowed($req);
-}
-
-sub _studio_client_allowed ($self, $req) { $self->_dev_tool_allowed($req) }
-
-sub _is_local_host_header ($host) {
-    return 1 unless defined($host) && length($host);   # HTTP/1.0 tools; browsers always send Host
-    my $h = lc($host);
-    $h =~ s/:\d+\z// unless $h =~ /\A\[[^\]]*\]\z/;
-    $h =~ s/\A\[(.*)\]\z/$1/;
-    return 1 if $h eq 'localhost' || $h =~ /\.localhost\z/ || $h eq '::1';
-    return 1 if $h =~ /\A127\.\d{1,3}\.\d{1,3}\.\d{1,3}\z/;
-    return 0;
-}
 
 # Same-origin check for browser requests: `Sec-Fetch-Site: cross-site` or an `Origin` whose host differs
 # from `Host` is a cross-site request.
@@ -620,12 +607,22 @@ sub _throttle_page ($self, $route, $req) {
 # ------------------------------------------------------------------------------------------------
 # Handlers
 
+# Who signs in to the Admin Console is signed in there, not in the app. Only an endpoint or server function that the
+# console lists as its own sees them as the user, when nobody is signed in to the app: its page calls those itself.
+sub _console_user ($self, $entry, $req, $path = undef) {
+    my $admin = $self->{admin} or return;
+    return if defined($req->user) || !$admin->is_console_item($entry, $path);
+    my $user = $admin->console_user($req);
+    $req->user($user) if defined $user;
+    return;
+}
+
 # Whether the Admin Console would let this client use an item with the given ability: in development it needs no login
 # on the developer's own machine.
 sub _console_allows ($self, $ability, $req) {
     my $admin = $self->{admin} or return 0;
     return eval {
-        !defined($admin->_access_error($req, 1, $req->peer_addr))
+        !defined($admin->_access_error($req, 1))
             && $admin->_can_user_access_item({ ability => $ability }, $admin->_active_admin_user($req));
     } ? 1 : 0;
 }
@@ -635,12 +632,23 @@ sub _handle_rpc ($self, $req) {
     return Lyn::Http::Response->json({ ok => JSON::PP::false, error => 'Invalid JSON body' }, status => 400)
         unless ref($payload) eq 'HASH' && (defined($payload->{fn}) || ref($payload->{batch}) eq 'ARRAY');
 
+    if (ref($payload->{batch}) ne 'ARRAY' && !ref $payload->{fn}) {    # (the console's page sends one call at a time)
+        my $fn = $self->{project}->server_registry->get($payload->{fn});
+        $self->_console_user($fn, $req) if $fn;
+    }
     my $ctx = Lyn::Runtime::ComponentContext->new(
         live_hub => $self->{project}->live_hub,
         user     => $req->user,
         request  => $req,
     );
 
+    $req->{_lyn_route} = {
+        kind    => 'rpc',
+        pattern => $self->{config}->rpc_path,
+        handler => join(', ', map { defined($_) && !ref($_) ? "$_()" : '?' }
+            ref($payload->{batch}) eq 'ARRAY' ? map { ref($_) eq 'HASH' ? $_->{fn} : undef } @{ $payload->{batch} } : $payload->{fn}),
+        params  => {},
+    };
     local $Lyn::Project::ACTIVE_PROJECT = $self->{project};
     my $waived = sub ($ability) { $self->_console_allows($ability, $req) };
 
@@ -669,7 +677,7 @@ sub _handle_rpc ($self, $req) {
                 });
             };
             if (my $err = $@) {
-                my ($status, $body) = $self->_error_payload($err);
+                my ($status, $body) = $self->_error_payload($err, $req);
                 push @results, { ok => JSON::PP::false, status => $status, %$body };
             } else {
                 push @results, { ok => JSON::PP::true, result => $res };
@@ -754,8 +762,8 @@ sub _handle_live ($self, $req) {
 
     # SSE mode (`?stream=1`)
     if (($req->query('stream') // '') eq '1' || ($req->header('accept') // '') =~ m{text/event-stream}i) {
-        my $events = $hub->since($cursor, \@channels);
-        my $payload = Lyn::Json->encoder->utf8(1)->encode({ cursor => $hub->cursor, events => $events });
+        my ($up_to, $events) = $hub->news($cursor, \@channels);
+        my $payload = Lyn::Json->encoder->utf8(1)->encode({ cursor => $up_to, events => $events });
         my $sse = "event: batch\ndata: $payload\n\n";
         return Lyn::Http::Response->new(
             status  => 200,
@@ -777,9 +785,7 @@ sub _handle_live ($self, $req) {
         );
     }
 
-    # The cursor first: an event that comes between the two reads is in the next answer too, not lost
-    my $up_to  = $hub->cursor;
-    my $events = $hub->since($cursor, \@channels);
+    my ($up_to, $events) = $hub->news($cursor, \@channels);
     return Lyn::Http::Response->json(
         { cursor => $up_to, events => $events },
         headers => { 'ETag' => $etag, 'Cache-Control' => 'private, no-cache' },
@@ -795,6 +801,7 @@ sub _handle_endpoint ($self, $ep, $params, $req) {
         return Lyn::Http::Response->json({ error => 'Cross-site request rejected' }, status => 403);
     }
     my $reg = $self->{project}->server_registry;
+    $self->_console_user($ep, $req, $ep->{pattern});
     $reg->authorize($ep->{auth}, $req->user, $req);
     $reg->authorize_permissions($ep->{permissions}, $req->user);
     $reg->authorize_admin_item($ep->{admin}, $req->user, sub ($ability) { $self->_console_allows($ability, $req) });
@@ -916,8 +923,8 @@ sub _serve_static ($self, $path) {
 # Errors
 
 # Maps an exception to (status, JSON body). Lyn errors keep their status and message; anything else is an
-# internal error whose details are shown only in dev (and logged to STDERR otherwise).
-sub _error_payload ($self, $err) {
+# internal error: STDERR has its details, and so has the answer for a developer at this computer (Lyn::Dev::ErrorPage).
+sub _error_payload ($self, $err, $req) {
     if (blessed($err) && $err->isa('Lyn::ValidationError')) {
         # (also as data.errors: what an RPC error carries beyond its message, which call() gives as its error data)
         return (422, { error => $err->message, errors => $err->errors, data => { errors => $err->errors } });
@@ -927,14 +934,13 @@ sub _error_payload ($self, $err) {
         $body{data} = $err->data if defined($err->data) && $err->isa('Lyn::RateLimitError');
         return ($err->status || 500, \%body);
     }
-    my $msg = (blessed($err) && $err->can('message')) ? $err->message : "$err";
-    return (500, { error => $msg }) if $self->{config}->dev;
-    warn '[lyn] internal error: ' . Lyn::Errors::log_line($msg) . "\n";
+    Lyn::Dev::ErrorPage->log('internal error', $err);
+    return (500, Lyn::Dev::ErrorPage->details($err, $self->{config})) if Lyn::Dev::ErrorPage->is_allowed($self->{config}, $req);
     return (500, { error => 'Internal server error' });
 }
 
 sub _handle_error ($self, $err, $req) {
-    my ($status, $body) = $self->_error_payload($err);
+    my ($status, $body) = $self->_error_payload($err, $req);
     my %hdrs;
     if (blessed($err) && $err->isa('Lyn::RateLimitError') && ref($err->data) eq 'HASH' && defined $err->data->{retry_after}) {
         $hdrs{'Retry-After'} = int($err->data->{retry_after});
@@ -945,9 +951,13 @@ sub _handle_error ($self, $err, $req) {
     if ($is_api) {
         return Lyn::Http::Response->json($body, status => $status, headers => \%hdrs);
     }
+    $hdrs{'Cache-Control'} //= 'no-store' if $status >= 500;
+    if ($self->{config}->dev && !(blessed($err) && $err->isa('Lyn::RpcError'))) {
+        return Lyn::Http::Response->html($body->{exception} ? Lyn::Dev::ErrorPage->html($err, $self->{config}) : Lyn::Dev::ErrorPage->plain,
+            status => $status, headers => \%hdrs);
+    }
     my $safe = Lyn::Runtime::Helpers::_lyn_esc($body->{error});
     my $title = $status >= 500 ? "$status Error" : $status;
-    $hdrs{'Cache-Control'} //= 'no-store' if $status >= 500;
     return Lyn::Http::Response->html(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>Lyn error</title></head><body style=\"font-family:system-ui;padding:32px;background:#1e1e1e;color:#f4f4f4\"><h1>$title</h1><pre style=\"background:#111;padding:16px;border-radius:6px;overflow:auto\">$safe</pre></body></html>",
         status  => $status,

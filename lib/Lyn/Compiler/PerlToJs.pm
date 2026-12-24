@@ -43,8 +43,9 @@ my %UNSUPPORTED_FUNCS = map { $_ => 1 } qw(
 # JS functions a handler may call as they are
 my %BROWSER_GLOBALS = map { $_ => 1 } qw(alert confirm prompt);
 
-# Assignable target: `$name` plus any `->{...}`, `->[...]`, `->prop` chain
-my $ASSIGN_LHS_RE = qr/\$[A-Za-z_][A-Za-z0-9_]*(?:->(?:(\{(?:[^{}]++|(?-1))*\})|\[[^\[\]]*\]|[A-Za-z_][A-Za-z0-9_]*))*/;
+# Assignable target: `$name` plus any `->{...}`, `->[...]`, `->prop` chain, with the arrows Perl lets one leave out
+# (`$h->{a}{b}`, `$rows->[0]{name}`, and `$h{k}`, `$a[0]` of `my %h`, `my @a`)
+my $ASSIGN_LHS_RE = qr/\$[A-Za-z_][A-Za-z0-9_]*(?:(?:->)?(?:(\{(?:[^{}]++|(?-1))*\})|\[(?:[^\[\]]++|\[[^\[\]]*\])*\])|->[A-Za-z_][A-Za-z0-9_]*)*/;
 
 sub new ($class, %opts) {
     return bless {
@@ -125,11 +126,17 @@ sub emit_handler ($self, $raw_code, $default_param = 'e') {
         }
     }
 
-    my (@params, $body_raw) = ((), $code);
+    my @params;
+    my $body_raw = '';
     if ($code =~ /\Asub\s*(?:\(([^)]*)\))?\s*\{(.*)\}\s*\z/s) {
         my ($sig, $inner) = ($1 // '', $2);
         @params = ($sig =~ /\$([A-Za-z_][A-Za-z0-9_]*)/g);
         $body_raw = $inner;
+    } elsif ($code !~ /\A(?:undef)?\z/) {
+        # (run as it stands it would be no function, or one that does nothing)
+        my $shown = $code =~ s/\s+/ /gr;
+        $shown = substr($shown, 0, 60) . '...' if length $shown > 60;
+        $self->_fail("`$shown` is no handler: write `sub { ... }`, or a variable that holds one (`my \$save = sub { ... };`)");
     }
 
     my %saved_locals = %{ $self->{locals} };
@@ -565,9 +572,8 @@ sub emit_stmt ($self, $st, %opts) {
             if _has_top_comma($rhs);
         my ($expr, $once);
         if ($op eq '=' || $op eq '//=') {
-            my $lhs_js = $self->_transpile_tokens("$lhs $op");
-            $lhs_js =~ s/\s+\z//;
-            $expr = $lhs_js . ' ' . $self->emit_expr($rhs);
+            my $lhs_js = $self->_transpile_tokens("$lhs =") =~ s/\s*=\s*\z//r;
+            $expr = "$lhs_js " . ($op eq '=' ? '= ' : '??= ') . $self->emit_expr($rhs);
         } else {
             # `$x .= $y` is `$x = $x . ($y)`: the operator with Perl's coercions (JS's += would add "1" and 2 as "12")
             ($once, $lhs) = $self->_subscripts_once($lhs);
@@ -804,8 +810,8 @@ sub _split_semicolons ($code) {
 # something or change a variable go in a constant first. Returns the constants' JS ("" when none) and the element.
 sub _subscripts_once ($self, $lhs) {
     my ($once, $n) = ('', 0);
-    $lhs =~ s{->(?<sub>(?<b>\{(?:[^{}]++|(?&b))*\})|\[[^\[\]]*\])}{
-        my $sub = $+{sub};
+    $lhs =~ s{(?<arrow>->)?(?<sub>(?<b>\{(?:[^{}]++|(?&b))*\})|\[[^\[\]]*\])}{
+        my ($sub, $arrow) = ($+{sub}, $+{arrow} // '');
         my $inner = substr($sub, 1, -1);
         if ($inner =~ /\(|\+\+|--/) {
             my $name = '__lyn_k' . $n++;
@@ -813,7 +819,7 @@ sub _subscripts_once ($self, $lhs) {
             $self->{locals}{$name} = 1;
             $sub = substr($sub, 0, 1) . "\$$name" . substr($sub, -1);
         }
-        "->$sub";
+        "$arrow$sub";
     }gex;
     return ($once, $lhs);
 }
@@ -1069,13 +1075,15 @@ sub _transpile_tokens ($self, $code) {
             if (defined $paren) {
                 if (substr($rest, $mlen) =~ /\A(\s*)\)/) { $end += length($1) + 1; } else { $ok = 0; }
             }
-            if ($ok && $target =~ /\A(.+)->(\{(?:[^{}]++|(?-1))*\}|\[[^\[\]]*\])\z/s) {
-                my ($container, $sub) = ($1, $2);
+            if ($ok && $target =~ /\A(.+?)(->)?(\{(?:[^{}]++|(?-1))*\}|\[(?:[^\[\]]++|\[[^\[\]]*\])*\])\z/s) {
+                my ($container, $arrow, $sub) = ($1, $2, $3);
+                my $named = !$arrow && $container =~ /\A\$(\w+)\z/ ? $1 : undef; # `delete $h{k}` of `my %h`
                 my $inner = substr($sub, 1, -1);
                 $inner =~ s/^\s+|\s+$//g;
                 my $k_js = substr($sub, 0, 1) eq '{' && $inner =~ /\A[A-Za-z_][A-Za-z0-9_-]*\z/ ? _j($inner) : $self->emit_expr($inner);
                 $self->{used_pl}{delete} = 1;
-                $out .= '__pe.pl.delete(' . $self->emit_expr($container) . ", $k_js)";
+                my $kind = substr($sub, 0, 1) eq '{' ? 'hash' : 'array';
+                $out .= '__pe.pl.delete(' . (!defined $named ? $self->emit_expr($container) : $kind eq 'hash' ? $self->_hash_name($named) : $self->_array_name($named)) . ", $k_js, \"$kind\")";
                 $i = $end;
                 next;
             }
@@ -1191,6 +1199,7 @@ sub _transpile_tokens ($self, $code) {
             # Consume postfix `->{...}`, `->[...]`, `->ident`, `->method(...)`
             # (the arrow is optional between two subscripts: `$h->{a}{b}`, `$rows->[0]{name}`)
             my $first_implicit = @chain ? 1 : 0;
+            my $known = $first_implicit; # `$h{k}`, `$a[0]`: a hash or an array by its name
             @chain = ();
             while ($i < $len && substr($code, $i) =~ (($first_implicit || (@chain && $chain[-1][0] =~ /\A(?:key|p?idx)\z/)) ? qr/\A(->|(?=[\{\[]))/ : qr/\A(->)/)) {
                 $first_implicit = 0;
@@ -1239,6 +1248,13 @@ sub _transpile_tokens ($self, $code) {
             for (my $ci = 0; $ci < @chain; $ci++) {
                 my $step = $chain[$ci];
                 my $is_last_lhs = $is_lhs && ($ci == $#chain);
+                # Written into: a hash has keys and an array has indexes. JavaScript would put a key on an array, where
+                # nothing shows it; Perl dies ("Not a HASH reference"), and so do hv() and av()
+                if ($is_last_lhs && $step->[0] =~ /\A(?:key|p?idx)\z/ && !($known && $ci == 0)) {
+                    my $fn = $step->[0] eq 'key' ? 'hv' : 'av';
+                    $self->{used_pl}{$fn} = 1;
+                    $expr_js = "__pe.pl.$fn($expr_js)";
+                }
                 if ($step->[0] eq 'key' || $step->[0] eq 'idx') {
                     $expr_js = $is_last_lhs ? "${expr_js}[$step->[1]]" : "($expr_js?.[$step->[1]] ?? null)";
                 } elsif ($step->[0] eq 'pidx') {

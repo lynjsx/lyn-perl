@@ -7,6 +7,7 @@ no warnings 'experimental::signatures';
 
 use Time::HiRes qw(time);
 use Digest::SHA qw(sha1_hex);
+use Lyn::Json;
 
 our $GLOBAL;
 
@@ -154,7 +155,7 @@ sub use_directory ($self, $dir, %opts) {
 sub directory ($self) { $self->{dir} }
 
 my $JSON_LINE;
-sub _json_line () { $JSON_LINE //= do { require JSON::PP; JSON::PP->new->utf8(1)->canonical(1)->allow_nonref(1)->allow_blessed(1)->convert_blessed(1) } }
+sub _json_line () { $JSON_LINE //= Lyn::Json->encoder->utf8(1)->canonical(1)->allow_blessed(1) }
 
 sub _with_lock ($self, $cb) {
     require Fcntl;
@@ -164,6 +165,15 @@ sub _with_lock ($self, $cb) {
     my @r = $cb->();
     close $lock;
     return wantarray ? @r : $r[0];
+}
+
+# The number of the next event: one more than the last, and never below the clock (in milliseconds). A page that has seen
+# number 40 asks for what comes after 40, so counting from 1 again after a restart, or with a new folder, would keep every
+# change from the pages that are open.
+sub _next_id ($self, $last = 0) {
+    my $next = 1 + ($last > $self->{cursor} ? $last : $self->{cursor});
+    my $now  = int(time() * 1000);
+    return $next > $now ? $next : $now;
 }
 
 # Reads the events other processes (and this one) appended since the last read
@@ -181,7 +191,7 @@ sub _sync ($self) {
     while (defined(my $line = <$fh>)) {
         last unless $line =~ /\n\z/;    # (a line being written)
         $self->{log_pos} += length($line);
-        my $ev = eval { _json_line()->decode($line) };
+        my $ev = eval { Lyn::Json->decode_request($line, 512) };
         next unless ref($ev) eq 'HASH' && defined($ev->{id}) && $ev->{id} > $self->{cursor};
         push @{ $self->{events} }, $ev;
         $self->{cursor} = $ev->{id};
@@ -200,12 +210,13 @@ sub _trim ($self) {
 sub _append ($self, $channel, $payload) {
     return $self->_with_lock(sub {
         my $path = "$self->{dir}/events.log";
+        # (the log counts as well: events.seq can be lost or damaged)
+        $self->_sync;
         my $last = 0;
-        if (open(my $seq, '<', "$self->{dir}/events.seq")) { $last = int(<$seq> // 0); close $seq; }
-        my $ev = { id => $last + 1, channel => "$channel", payload => $payload, ts => int(time() * 1000) };
+        if (open(my $seq, '<', "$self->{dir}/events.seq")) { $last = int($1) if (<$seq> // '') =~ /\A([0-9]{1,15})\s*\z/; close $seq; }
+        my $ev = { id => $self->_next_id($last), channel => "$channel", payload => $payload, ts => int(time() * 1000) };
         my $line = _json_line()->encode($ev) . "\n";
         if (-e $path && -s _ > $self->{log_max}) {    # rotate: keep the last events
-            $self->_sync;
             my $tmp = "$path.tmp$$";
             open(my $out, '>:raw', $tmp) or die "LiveHub log failed: $!\n";
             chmod 0600, $tmp;
@@ -230,7 +241,7 @@ sub _append ($self, $channel, $payload) {
 
 sub notify ($self, $channel, $payload = undef) {
     return $self->_append($channel, $payload) if defined $self->{dir};
-    $self->{cursor}++;
+    $self->{cursor} = $self->_next_id;
     my $ev = {
         id      => $self->{cursor},
         channel => "$channel",
@@ -242,7 +253,20 @@ sub notify ($self, $channel, $payload = undef) {
     return $ev;
 }
 
-sub cursor ($self) { $self->_sync; $self->{cursor} }
+# The names and patterns the app gave with allow() and authorize(), by name. (A page may follow any other channel too: it
+# gets a grant for those its own components use.)
+sub channel_names ($self) {
+    my %names = map { $_ => 1 } keys %{ $self->{allowed} }, map { $_->{pattern} } @{ $self->{authorizers} };
+    return [ sort keys %names ];
+}
+
+# The events kept, newest first
+sub kept ($self) { $self->_sync; return [ reverse @{ $self->{events} } ] }
+
+sub cursor ($self) {
+    $self->_sync if defined $self->{dir};
+    return $self->{cursor};
+}
 
 # Events after `$after_cursor` on the given channels. An empty channel list matches nothing: callers must
 # name (and be authorized for) every channel they read.
@@ -257,6 +281,21 @@ sub since ($self, $after_cursor, $channels = []) {
         push @matched, $ev;
     }
     return \@matched;
+}
+
+# What a page that has seen the events up to $after_cursor needs, in one step: the number of the newest event, and the events
+# since then on its channels. When some of those may be gone (another process gave that number, or more came than are kept),
+# it is told once that every channel has changed: an event without a payload, for which the page reads its value again.
+sub news ($self, $after_cursor, $channels = []) {
+    $self->_sync;
+    my ($kept, $cursor) = @$self{qw(events cursor)};
+    my %want = map { $_ => 1 } @{ $channels // [] };
+    my @news = grep { $_->{id} > $after_cursor && $want{ $_->{channel} } } @$kept;
+    if ($after_cursor > 0 && @$kept && $after_cursor < $kept->[0]{id} - 1) {
+        delete @want{ map { $_->{channel} } @news };
+        unshift @news, map { +{ id => $after_cursor + 1, channel => $_, payload => undef, ts => int(time() * 1000) } } sort keys %want;
+    }
+    return ($cursor, \@news);
 }
 
 sub etag_for ($self, $channels = []) {

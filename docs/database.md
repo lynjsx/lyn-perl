@@ -7,7 +7,7 @@
 Use `Lyn::Db->register` so requests that never touch the database incur **zero** connection or SQLite PRAGMA overhead, and keep `wal => 1` opt-in:
 
 ```perl
-# bootstrap.pl
+# app/boot.pl
 use Lyn::Db;
 use Lyn::Env;
 
@@ -138,7 +138,7 @@ Note->related($notes->[0], 'comments')->where('approved', 1)->count;            
 User->visible(User->find(7));                                                                # without the hidden columns
 ```
 
-Rows stay plain hashrefs, so `find`, `get` and `all` still return every column: use `visible` before you send a row to a page. `lynp make:model Note --migration` writes `lib/Note.pm` and its migration.
+Rows stay plain hashrefs, so `find`, `get` and `all` still return every column: use `visible` before you send a row to a page. `lynp make:model Note --migration` writes `app/Note.pm` and its migration.
 
 ## Transactions
 
@@ -197,9 +197,9 @@ $schema->drop_if_exists('entries');
 $schema->raw('CREATE VIEW open_notes AS SELECT * FROM notes WHERE done = 0');
 ```
 
-The commands connect as the app does, through `bootstrap.pl`. With a DBI handle a migration that fails is rolled back (not on MySQL, which commits every schema change); the sqlite3 CLI keeps the steps that ran before the error. `drop_column` needs SQLite 3.35, and SQLite enforces foreign keys only after `PRAGMA foreign_keys = ON` on the connection.
+The commands connect as the app does, through `app/boot.pl` (or the `"database"` of lyn.json). With a DBI handle a migration that fails is rolled back (not on MySQL, which commits every schema change); the sqlite3 CLI keeps the steps that ran before the error. `drop_column` needs SQLite 3.35, and SQLite enforces foreign keys only after `PRAGMA foreign_keys = ON` on the connection.
 
-### From `bootstrap.pl`
+### From `app/boot.pl`
 
 ```perl
 Lyn::Db::Migrator->new->run([

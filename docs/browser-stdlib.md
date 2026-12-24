@@ -74,6 +74,9 @@ code through Perl and, compiled, through the browser runtime in Node, and compar
 - **A comparison gives `1` or `""`**, as Perl's do, so `{$a == $b}` renders `1` or nothing on both sides.
 - **`||`, `&&`, `or`, `and` give one of their operands** and go by Perl's truthiness (`"0" || "d"` is `"d"`,
   `"0.0" || "d"` is `"0.0"`); `!` and `not` give `1` or `""`.
+- **What is written into is what the arrow says**: `$list->{x} = 1`, `$hash->[0] = 1` and `delete $list->{x}` die with Perl's
+  "Not a HASH reference" and "Not an ARRAY reference" (in `$@` after an `eval`). Reading `$list->{x}` gives `undef`. A hash
+  inside a hash has to be there: `$h->{a} //= {}; $h->{a}{b} = 1`.
 - **Two references are equal only when they are the same one** (`$e->{target} == $e->{currentTarget}`): a DOM
   element, an event or a hash is compared by identity, as Perl compares addresses. Only plain objects are hashes;
   other objects are passed through copies and spreads untouched.

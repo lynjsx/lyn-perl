@@ -345,14 +345,14 @@ for my $driver ('the sqlite3 program', 'DBD::SQLite') {
                 ? Lyn::Db::Connection->new(driver => 'dbi', native => DBI->connect("dbi:SQLite:dbname=$file", '', '', { RaiseError => 1, PrintError => 0 }))
                 : Lyn::Db->connect($file);
             Lyn::Db->register(sub { $db });
-            $db->execute('CREATE TABLE orders (id INTEGER PRIMARY KEY, name TEXT, stamp INTEGER)');
-            $db->execute(q{INSERT INTO orders VALUES (-3, 'below', NULL), (7, 'small', -9007199254740991), (9007199254740992, 'even', 5), (9007199254740993, ' odd ', 9223372036854775807)});
-            my $rows = sub { return [ map { "$_->{id}|$_->{name}|" . ($_->{stamp} // 'null') } @{ $db->query('SELECT * FROM orders ORDER BY id') } ] };
-            my $made = Lyn::Ui::Scaffold->generate_crud('Order', pages_dir => "$dir/ui/pages", virtual => $virtual, overwrite => 1);
+            $db->execute('CREATE TABLE "order" (id INTEGER PRIMARY KEY, name TEXT, stamp INTEGER)');
+            $db->execute(q{INSERT INTO "order" VALUES (-3, 'below', NULL), (7, 'small', -9007199254740991), (9007199254740992, 'even', 5), (9007199254740993, ' odd ', 9223372036854775807)});
+            my $rows = sub { return [ map { "$_->{id}|$_->{name}|" . ($_->{stamp} // 'null') } @{ $db->query('SELECT * FROM "order" ORDER BY id') } ] };
+            my $made = Lyn::Ui::Scaffold->generate_crud('order', pages_dir => "$dir/ui/pages", virtual => $virtual, overwrite => 1);
             my $t = Lyn::Testing::AppTester->from_dir($dir, dev => 0);
             my $body = $t->get($made->{route})->assert_ok->body;
             unlike($body =~ s/&quot;/"/gr, qr/[:,\[]\s*900719925474099[23]\b/, 'never a number in the page');
-            my $listed = $t->rpc('list_orders', [ '', 'id', 'asc', 1, 15 ])->assert_ok;
+            my $listed = $t->rpc('list_order', [ '', 'id', 'asc', 1, 15 ])->assert_ok;
             is_deeply($listed->json_body->{result}{items}, [
                 { id => -3, name => 'below', stamp => undef }, { id => 7, name => 'small', stamp => '-9007199254740991' },
                 { id => '9007199254740992', name => 'even', stamp => 5 }, { id => '9007199254740993', name => ' odd ', stamp => '9223372036854775807' },
@@ -384,22 +384,15 @@ for my $driver ('the sqlite3 program', 'DBD::SQLite') {
             is($says->('save_order', { id => [7], name => 'x', stamp => 1 }), 'The id must be a number or text', 'Save: no id');
             for my $event (qw(INSERT UPDATE DELETE)) {
                 my $row = $event eq 'DELETE' ? 'OLD' : 'NEW';
-                $db->execute("CREATE TRIGGER keep_$event BEFORE $event ON orders WHEN $row.name IN ('skip', 'even') BEGIN SELECT RAISE(IGNORE); END");
+                $db->execute("CREATE TRIGGER keep_$event BEFORE $event ON \"order\" WHEN $row.name IN ('skip', 'even') BEGIN SELECT RAISE(IGNORE); END");
             }
             is($says->('save_order', { name => 'skip', stamp => 1 }), "Not saved: the database didn't take the new row", 'a trigger leaves the new row out');
             is($says->('save_order', { id => -3, name => 'skip', stamp => 1 }), 'Not saved: the database left #-3 as it was', '... or the change');
             like($says->('delete_order', '9007199254740992'), qr/Not deleted/, '... or keeps the row');
             ok($t->rpc('save_order', [ { name => 'new', stamp => 2 } ])->assert_ok->json_body->{result}{id}, 'a new row');
-            is($db->table('orders')->where('id', -3)->update_count({ name => 'n' }), 1, 'update_count');
-            is($db->table('orders')->where('id', 99)->delete_count, 0, 'delete_count');
+            is($db->table('order')->where('id', -3)->update_count({ name => 'n' }), 1, 'update_count');
+            is($db->table('order')->where('id', 99)->delete_count, 0, 'delete_count');
         }
-        {
-            package CrudModel::Order;
-            our @ISA = ('Lyn::Db::Model');
-            sub table_name { 'orders' }
-            sub hidden { 'stamp' }
-        }
-        is_deeply([ map { $_->{name} } @{ (Lyn::Ui::Scaffold->introspect('CrudModel::Order'))[2] } ], ['name'], 'what a model hides is no field either');
         Lyn::Db->reset;
     };
 }

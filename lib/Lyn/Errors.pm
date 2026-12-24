@@ -15,6 +15,16 @@ sub log_line ($text) {
     return $t;
 }
 
+# Why IO::Socket::INET->new($sock's address, Timeout => ...) didn't connect, or undef when it did. (With a Timeout, some
+# systems, macOS among them, give a socket for a refused connection too, and $! says something else then.)
+sub connect_problem ($sock) {
+    return ($! ? "$!" : 'no answer') unless $sock;
+    return undef if $sock->connected;
+    require Socket;
+    my $why = $sock->sockopt(Socket::SO_ERROR());
+    return $why ? do { local $! = $why; "$!" } : 'no answer';
+}
+
 package Lyn::Error {
     use overload '""' => sub ($self, @) { $self->{message} // 'Lyn Error' }, fallback => 1;
     sub new ($class, $message, %extra) {

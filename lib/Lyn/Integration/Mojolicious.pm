@@ -75,8 +75,10 @@ sub attach ($class, $mojo_app, %opts) {
                 headers      => $req_headers,
                 body         => $c->req->body // '',
                 user         => $c->stash->{'lyn.user'},
-                # Real peer address: rate limits and Studio's loopback check depend on it
-                remote_addr  => _peer_address($c),
+                # Rate limits count by this address
+                remote_addr  => _address($c, 'remote_address'),
+                # (with MOJO_REVERSE_PROXY the one above comes from X-Forwarded-For)
+                peer_addr    => _address($c, 'original_remote_address', 'remote_address'),
                 secure       => ($c->req->can('is_secure') && $c->req->is_secure) ? 1 : 0,
             );
             my $lyn_res = $lyn_app->handle($lyn_req);
@@ -93,10 +95,11 @@ sub attach ($class, $mojo_app, %opts) {
     return $lyn_app;
 }
 
-sub _peer_address ($c) {
-    return '' unless $c->can('tx');
-    my $tx = $c->tx;
-    return ($tx && $tx->can('remote_address')) ? ($tx->remote_address // '') : '';
+# What the first of these methods that the transaction has says, or ''
+sub _address ($c, @methods) {
+    my $tx = $c->can('tx') ? $c->tx : undef;
+    my ($method) = grep { $tx && $tx->can($_) } @methods;
+    return defined $method ? $tx->$method // '' : '';
 }
 
 1;

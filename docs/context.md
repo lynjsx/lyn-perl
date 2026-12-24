@@ -23,7 +23,7 @@ sub BuyButton($sku = 'PERL-1') {
 ### Server context and access policies
 
 ```perl
-# bootstrap.pl
+# app/boot.pl
 Lyn::Context->define('cart',   resolve => sub ($req, $user) { Cart->items_for($user) });   # once per page
 Lyn::Context->define('plan',   default => 'free', allow => ['billing.view']);              # or allow => sub ($user) { ... }
 Lyn::Context->define('tenant', resolve => sub ($req, $user) { Tenant->of($req) }, server_only => 1);

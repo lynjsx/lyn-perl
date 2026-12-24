@@ -30,6 +30,20 @@ subtest 'define forms, resolver, grant override, direct & blessed users' => sub 
     is($defs->{'orders.read'}{label}, 'Read Orders', 'define hashref form');
     is($defs->{'simple'}{description}, 'A general perm', 'define positional form');
 
+    # The subs of a file, whatever the comments and defaults of their heads hold
+    is_deeply(Lyn::Permissions::_map_sub_line_ranges(<<'P'), [ map { +{ name => $_->[0], line => $_->[1] } } [ A => 1 ], [ B => 2 ], [ C => 7 ], [ d => 9 ], [ e => 10 ] ], '_map_sub_line_ranges');
+sub A { 1 }
+sub B(
+    $n = int(7.5), # it's the size (really
+    $t = 'a)',
+) {
+}
+sub C() # it's the end {
+{ 1 }
+    sub d ($x = {}) { my $f = sub { 2 }; }
+sub e { } # sub f {
+# sub g {
+P
     # _enclosing_sub_at_line early exit
     is(Lyn::Permissions::_enclosing_sub_at_line([ { name => 'a', line => 1 }, { name => 'b', line => 20 } ], 5), 'a', '_enclosing_sub_at_line stops early');
 

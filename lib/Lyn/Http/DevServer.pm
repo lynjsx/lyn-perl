@@ -5,12 +5,14 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 
+use IO::Handle ();
 use IO::Socket::INET;
 use Errno ();
 use Socket ();
 use Time::HiRes qw(time);
 
 use Lyn::Errors;
+use Lyn::Http::Response ();
 
 my %STATUS_TEXT = (
     200 => 'OK',
@@ -39,8 +41,10 @@ sub new ($class, %opts) {
     return bless {
         app   => $opts{app}  // die("DevServer requires app => \$psgi_or_lyn_app"),
         host  => $opts{host} // '127.0.0.1',
-        port  => defined($opts{port}) ? int($opts{port}) : 8083,
+        port  => defined($opts{port}) ? int($opts{port}) : 8080,
         quiet => $opts{quiet} ? 1 : 0,
+        # The developer's pages this app has, to name at the start
+        tools => $opts{tools} // [qw(studio admin)],
         sock  => undef,
         # Request limits: one slow or huge client must not pin the single-threaded dev server. `timeout` is for a
         # whole request to arrive, and for the client to take each next part of the answer.
@@ -53,16 +57,30 @@ sub new ($class, %opts) {
 }
 
 sub listen ($self) {
+    die $self->_in_use if $self->{port} && _answers($self->{host}, $self->{port});
     my $sock = IO::Socket::INET->new(
         LocalHost => $self->{host},
         LocalPort => $self->{port},
         Proto     => 'tcp',
         Listen    => 64,
         ReuseAddr => 1,
-    ) or die "Cannot bind $self->{host}:$self->{port}: $!";
+    ) or die $!{EADDRINUSE} ? $self->_in_use : "Cannot bind $self->{host}:$self->{port}: $!\n";
     $self->{sock} = $sock;
     $self->{port} = $sock->sockport;
     return $self;
+}
+
+sub _in_use ($self) {
+    my $next = $self->{port} < 65_535 ? $self->{port} + 1 : 8081;
+    return "Port $self->{port} is already in use on $self->{host}, perhaps by another `lynp serve`. Stop that program, or choose another port: --port $next\n";
+}
+
+# Whether a program listens there already. (Two can share a port when one of them has it for every address: a browser
+# would get to the wrong one.)
+sub _answers ($host, $port) {
+    my $at = $host eq '0.0.0.0' ? '127.0.0.1' : $host;
+    my $sock = IO::Socket::INET->new(PeerHost => $at, PeerPort => $port, Proto => 'tcp', Timeout => 1);
+    return $sock && $sock->connected ? 1 : 0;    # (with a Timeout, macOS gives a socket for a refused connection too)
 }
 
 sub port ($self) { $self->{port} }
@@ -75,8 +93,12 @@ sub run ($self, %opts) {
 
     if (!$self->{quiet}) {
         print "Lyn Perl dev server listening on http://$self->{host}:$self->{port}\n";
-        print "Lyn Studio available at        http://$self->{host}:$self->{port}/_lyn/studio\n";
-        print "Lyn Admin UI:                  http://$self->{host}:$self->{port}/_lyn/admin\n";
+        # Both are for this computer: with --host 0.0.0.0 (a phone on the network), open them at localhost
+        my $here = $self->{host} eq '0.0.0.0' ? 'localhost' : $self->{host};
+        my %tool = map { $_ => 1 } @{ $self->{tools} };
+        print "Lyn Studio available at        http://$here:$self->{port}/_lyn/studio\n" if $tool{studio};
+        print "Lyn Admin UI:                  http://$here:$self->{port}/_lyn/admin\n"  if $tool{admin};
+        STDOUT->flush;    # (into a file or a pipe it would wait there until the server stops)
     }
 
     my $max_reqs = $opts{max_requests} // 0;
@@ -213,7 +235,7 @@ sub _parse_head ($self, $c) {
         SERVER_NAME       => $self->{host},
         SERVER_PORT       => $self->{port},
         SERVER_PROTOCOL   => "HTTP/$http_ver",
-        REMOTE_ADDR       => $c->{peer} // '127.0.0.1',
+        REMOTE_ADDR       => $c->{peer} // '',    # (a connection that is gone already has none)
         'psgi.version'    => [ 1, 1 ],
         'psgi.url_scheme' => 'http',
         'psgi.errors'     => \*STDERR,
@@ -223,7 +245,11 @@ sub _parse_head ($self, $c) {
         my ($k, $v) = (lc($1), $2);
         # Chunked bodies are not supported by this dev server: refuse rather than mis-frame
         return 501 if $k eq 'transfer-encoding';
-        next if $k =~ /_/;    # would look the same as the name with a "-" in the environment
+        # (a name with _ would look the same as the one with - in the environment: kept apart, for LocalVisitor)
+        if ($k =~ /_/) {
+            push @{ $env{'lyn.other_headers'} }, [ $k, $v ];
+            next;
+        }
         my $ek = $k eq 'content-type' || $k eq 'content-length' ? uc($k) : 'HTTP_' . uc($k);
         $ek =~ tr/-/_/;
         if ($k eq 'content-length') {
@@ -254,8 +280,7 @@ sub _run_app ($self, $env, $psgi) {
     for (my $i = 0; $i < @$hdrs; $i += 2) {
         my ($k, $v) = ($hdrs->[$i], $hdrs->[$i + 1] // '');
         next unless defined($k) && $k =~ /\A[!#\$%&'*+.^_`|~0-9A-Za-z-]+\z/;
-        $v =~ tr/\r\n\0//d;
-        utf8::encode($v) if $v =~ /[^\x00-\xff]/;
+        $v = Lyn::Http::Response->header_bytes($k, $v);
         $has_conn = 1 if lc($k) eq 'connection';
         $out .= "$k: $v\r\n";
     }

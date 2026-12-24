@@ -275,4 +275,75 @@ assert.deepStrictEqual(reports(), ['Port: rendering <script>', 'Port: rendering 
 JS
 };
 
+# In markup that the browser renders again, a field keeps the text it was served with
+my $FILLED = <<'LYN';
+sub Home() {
+    my $t = state('saved text');
+    my $lines = state("\nsecond");
+    my $n = state(0);
+    my $open = state(1);
+    return <form>
+        <p>{$open ? <b>{$n}<textarea class="value" value={$t}></textarea></b> : <i>closed</i>}</p>
+        <p>{$open ? <b>{$n}<textarea class="lines" value={$lines}></textarea><textarea class="child">{$t}</textarea></b> : ''}</p>
+        <textarea class="plain" value={$t}></textarea><textarea class="both" value={$t}>child {$n}</textarea>
+    </form>;
+}
+LYN
+my $STATIC = <<'LYN';
+sub Notes() {
+    my ($text, $none) = ("a <b> & \"c\"", undef);
+    return <form><textarea class="a" value={$text} rows="2"></textarea><textarea value={$none}>x</textarea><textarea value="1 &amp; 2"></textarea><textarea value={"\nsecond"}></textarea><textarea value={"\r\nthird"}></textarea><textarea value></textarea><textarea>{$text}</textarea><textarea html={"<i>"} value="x"></textarea></form>;
+}
+LYN
+
+subtest 'a textarea shows its value without the browser\'s part of Lyn' => sub {
+    my $body = pages_of({ index => $STATIC }, 0, '/')->{'/'}{body};
+    is_deeply([ $body =~ m{<textarea([^>]*)>(.*?)</textarea>}gs ], [
+        ' class="a" rows="2"', 'a &lt;b&gt; &amp; &quot;c&quot;', '', '', '', '1 &amp; 2', '', "\n\nsecond", '', "\n\r\nthird", '', '', '', 'a &lt;b&gt; &amp; &quot;c&quot;', ' data-pe-html', '<i>',
+    ], 'as its text; a line break it starts with is there twice, since browsers leave out the first');
+    $body = pages_of({ index => $FILLED }, 0, '/')->{'/'}{body};
+    is_deeply([ $body =~ m{<textarea[^>]*>(.*?)</textarea>}gs ], [ 'saved text', "\n\nsecond", 'saved text', 'saved text', 'saved text' ], 'in a component with state too');
+    unlike($body, qr/<textarea[^>]* value=/, 'and not as an attribute');
+};
+
+subtest 'a textarea keeps its text in markup that the browser renders again' => sub {
+    browser('filled textareas', pages_of({ index => $FILLED }, 0, '/'), '/', <<'JS');
+start();
+const area = (name) => $('textarea[class="' + name + '"]');
+const values = () => ['value', 'lines', 'child', 'plain', 'both'].map((name) => area(name).value);
+const state = $('[data-pe-comp="Home"]').__peState;
+const field = area('value');
+assert.deepStrictEqual(values(), ['saved text', '\nsecond', 'saved text', 'saved text', 'saved text'], 'when the page starts');
+state.n = 1;
+await settle();
+assert.deepStrictEqual(values(), ['saved text', '\nsecond', 'saved text', 'saved text', 'saved text'], 'rendered again');
+assert.strictEqual(area('value'), field, 'the same element');
+state.t = 'new';
+state.lines = '';
+await settle();
+assert.deepStrictEqual(values(), ['new', '', 'new', 'new', 'new'], 'changed');
+state.open = 0;
+await settle();
+state.open = 1;
+await settle();
+assert.deepStrictEqual(values(), ['new', '', 'new', 'new', 'new'], 'made in the browser');
+assert.strictEqual(errors.length, 0);
+JS
+
+    # The server's text stays, with what a visitor typed before the page started
+    my $page = pages_of({ index => $FILLED }, 0, '/');
+    browser('the text of the server', $page, '/', <<'JS');
+const field = $('textarea[class="value"]');
+start();
+assert.deepStrictEqual([field.value, field.dirty], ['saved text', false], 'untouched, so that a form can reset it');
+JS
+    browser('typed before the page started', $page, '/', <<'JS');
+const field = $('textarea[class="value"]');
+field.value = 'typed';
+start();
+await settle();
+assert.strictEqual(field.value, 'typed');
+JS
+};
+
 done_testing;

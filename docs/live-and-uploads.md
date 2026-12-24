@@ -92,7 +92,7 @@ every open tab automatically refreshes `$tasks` via:
 - Cross-tab **`BroadcastChannel`** deduplication
 - Optional **Server-Sent Events** (`GET /_lyn/live?stream=1&channels=tasks`)
 
-Channels a page renders are authorized automatically through signed grants. Mark channels as public, or add per-user checks, in `bootstrap.pl`:
+Channels a page renders are authorized automatically through signed grants. Mark channels as public, or add per-user checks, in `app/boot.pl`:
 
 ```perl
 Lyn::Runtime::LiveHub->global->allow('news');                                   # public

@@ -417,6 +417,12 @@ sub _parse_jsx_children ($self, $open_tag, $open_line, $open_col) {
             next;
         }
 
+        # {/* a comment, whatever is in it */}, or braces with Perl comments only
+        if ($self->_peek eq '{' && $self->_rest =~ m{\A\{\s*(?:/\*.*?\*/\s*|(?:\#[^\n]*\n\s*)+)\}}s) {
+            $self->_advance(length $&);
+            next;
+        }
+
         if ($self->_peek eq '{') {
             my ($eline, $ecol) = ($self->{line}, $self->{col});
             $self->_advance;

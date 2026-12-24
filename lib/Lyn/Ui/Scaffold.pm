@@ -5,9 +5,11 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 
+use Cwd ();
+use Lyn::SourceFile;
 use File::Spec;
-use File::Path qw(make_path);
 use Lyn::Compiler::FileCompiler;
+use Lyn::Ui::UiKit;
 
 # `lynp make:crud <Model>`: generates a database-backed CRUD page (.lynp) with server functions to list (search,
 # sort, page), save (validate, then insert or update) and delete rows, and a reactive table + form UI. The paginated
@@ -19,15 +21,15 @@ use Lyn::Compiler::FileCompiler;
 our @FIELD_TYPES = qw(string text int integer float number bool boolean email enum);
 my %FIELD_TYPE   = map { $_ => 1 } @FIELD_TYPES;
 my $IDENT        = qr/\A[A-Za-z_][A-Za-z0-9_]*\z/;
+my ($MAX_NAME, $MAX_FIELDS) = (128, 200);    # (a name is in the page dozens of times)
 my %SKIP_COLUMNS = map { $_ => 1 } qw(id created_at updated_at deleted_at);
 
-# Whether a page made from a table leaves this column out: it holds a secret by its name (a password's hash, a token, a
-# key), or decides who may do what (role, is_admin), which a form mustn't change. --fields can name it.
+# Whether a page made from a table leaves this column out: it holds a secret by its name (a password's hash, a token; the
+# names Studio masks), or decides who may do what, which a form mustn't change. --fields can name it.
 sub _kept_off ($name) {
-    my $plain = lc($name =~ s/[^A-Za-z0-9]+//gr);    # api_key, apiKey, API-KEY
-    return 1 if $plain =~ /password|passwd|pwd|passphrase|secret|token|apikey|privatekey|credential|authorization|creditcard|cardnumber|cvv/;
-    return 1 if $name =~ /(?:\A|_)(?:salt|otp|ssn)(?:_|\z)/i;
-    return $plain =~ /\A(?:roles?|is(?:admin|staff|superuser)|admin)\z|permissions?\z/ ? 1 : 0;
+    return 1 if $name =~ /(?:\A|_)(?:salt|otp)(?:_|\z)|\Aroles?\z|\Ais_(?:admin|staff|superuser)\z|\Aadmin\z|permissions?\z/i;
+    require Lyn::Dev::Profiler;
+    return Lyn::Dev::Profiler->is_sensitive($name) ? 1 : 0;
 }
 
 # Parses `title:string,price:float,notes:text:nullable,status:enum(open|closed)` into field specs
@@ -64,12 +66,19 @@ sub parse_fields ($class, $spec) {
     return \@out;
 }
 
-# Writes the page; returns { path, component, table, route, fields, singular, plural, guessed_fields }
+# Writes the page; returns { path, component, table, route, fields, singular, plural, guessed_fields }.
+#
+# $model is a Lyn::Db::Model class, a table's name, or a new thing's name. A table that is there is used as it is: its
+# own name and columns. With `project` (a loaded Lyn::Project), a page that would take over another one's name, address
+# or functions isn't written.
 sub generate_crud ($class, $model, %opts) {
     my $pages_dir = $opts{pages_dir} // die "generate_crud: pages_dir is required\n";
-    my ($singular, $table, $fields, $guessed, $kept) = $class->introspect($model, $opts{fields});
+    for my $name ($model // '', map { $_->{name} } @{ $opts{fields} // [] }) {
+        die "A name is " . length($name) . " characters long: $MAX_NAME is the most\n" if length($name) > $MAX_NAME;
+    }
+    die 'A page for ' . @{ $opts{fields} } . " fields: $MAX_FIELDS is the most\n" if @{ $opts{fields} // [] } > $MAX_FIELDS;
+    my ($singular, $table, $fields, $guessed, $plural, $kept) = $class->introspect($model, $opts{fields});
 
-    my $plural      = _pluralize($singular);
     my $slug        = _snake($singular);
     my $plural_slug = _snake($plural);
     (my $file_slug  = $plural_slug) =~ tr/_/-/;
@@ -83,8 +92,9 @@ sub generate_crud ($class, $model, %opts) {
         die "Invalid identifier '$n' for a generated CRUD page\n" unless $n =~ $IDENT;
     }
 
-    my $path = File::Spec->catfile($pages_dir, "$file_slug.lynp");
+    my $path = Lyn::SourceFile->target($pages_dir, $file_slug, $opts{extension} // ($opts{project} ? $opts{project}->config->extension : undef));
     die "CRUD page already exists: $path (pass --force to overwrite)\n" if -e $path && !$opts{overwrite};
+    _check_free($opts{project}, $path, "/$file_slug", \%names) if $opts{project};
 
     my $source = $class->render(
         %names,
@@ -99,9 +109,10 @@ sub generate_crud ($class, $model, %opts) {
         kept     => $kept,
         virtual  => $opts{virtual} ? 1 : 0,
         auth     => $opts{auth} ? 1 : 0,
+        connection => _connection_name(),
     );
 
-    # The page must compile (as .lynp and as Perl) before it is written
+    # The page must compile (as Lyn's source and as Perl) before it is written
     my $compiled = Lyn::Compiler::FileCompiler->compile_source($source, file => $path);
     {
         no strict 'refs';
@@ -112,11 +123,8 @@ sub generate_crud ($class, $model, %opts) {
         die "Generated CRUD page does not compile: $@" unless $ok;
     }
 
-    make_path($pages_dir) unless -d $pages_dir;
-    # The template is already UTF-8 bytes (▲ ✕): write them as they are
-    open my $fh, '>:raw', $path or die "Cannot write $path: $!\n";
-    print {$fh} $source;
-    close $fh or die "Cannot write $path: $!\n";
+    # (the template is already UTF-8 bytes (▲ ✕): written as they are)
+    Lyn::Ui::UiKit::write_new($path, $source, $opts{overwrite}, 'CRUD page');
 
     return {
         path      => $path,
@@ -130,67 +138,88 @@ sub generate_crud ($class, $model, %opts) {
     };
 }
 
-# ($singular, $table, $fields, $guessed, $kept) from a model name or class, an explicit field list, or the database schema.
-# $kept: [name, whether a new row needs it] of each column that is left out
+# Whether the app has room for the page: components, functions and addresses are found by name, across files
+sub _check_free ($project, $path, $route, $names) {
+    my $here  = sub ($file) { return (Cwd::realpath($file) // $file) eq (Cwd::realpath($path) // $path) };
+    my $where = sub ($file) { return File::Spec->abs2rel($file, $project->config->root) };
+    my %taken;
+    for my $c (values %{ $project->components }) {
+        $taken{"a component <$c->{name}>"} = $c->{file} if $c->{name} eq $names->{component};
+    }
+    my %functions = (%{ $project->admin_functions }, map { $_->{name} => $_ } @{ $project->endpoints }, @{ $project->server_registry->all });
+    for my $fn (@$names{qw(list_fn save_fn delete_fn)}) {
+        $taken{"a function $fn"} = $functions{$fn}{file} if $functions{$fn} && $functions{$fn}{file};
+    }
+    for my $page (@{ $project->page_routes }) {
+        $taken{"a page at $route"} = $page->{file} if $page->{pattern} eq $route;
+    }
+    for my $what (sort keys %taken) {
+        die 'The page would not work here, so it was not written: ' . $where->($taken{$what}) . " already has $what\n" unless $here->($taken{$what});
+    }
+    return;
+}
+
+# The app's connection the page reads: the default one (undef), or the name of the only one it has
+sub _connection_name () {
+    my $name = eval { require Lyn::Dev::Database; Lyn::Dev::Database->connection_name };
+    return defined $name && $name ne 'default' && $name =~ $IDENT ? $name : undef;
+}
+
+# ($singular, $table, $fields, $guessed, $plural, $kept) from a model class, a table or a new name, and an explicit field
+# list or the table's columns. $kept: [name, whether a new row needs it] of each column that is left out
 sub introspect ($class, $model, $explicit = undef) {
     my $raw = $model // '';
-    (my $short = $raw) =~ s/\A.*:://;
-    die "Invalid model name: '$raw' (use letters, digits and _, e.g. Task or BlogPost)\n"
-        unless $short =~ /\A[A-Za-z][A-Za-z0-9_]*\z/ && $raw =~ /\A[A-Za-z0-9_:]+\z/;
-    my $singular = ucfirst $short;
-    my $table    = _snake(_pluralize($singular));
-    my %hidden;
-
-    # A loaded Lyn::Db::Model subclass names its own table
-    if ($raw =~ /\A[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+\z/ && $raw->can('table_name')) {
-        my $t = eval { $raw->table_name };
-        $table = $t if defined($t) && $t =~ $IDENT;
-        %hidden = map { $_ => 1 } $raw->can('hidden') ? eval { $raw->hidden } : ();
+    my $db  = eval { require Lyn::Dev::Database; Lyn::Dev::Database->open };
+    my %is_table = map { $_ => 1 } @{ $db ? (eval { $db->tables }) // [] : [] };
+    my ($singular, $plural, $table, %hidden);
+    if ($is_table{$raw}) {
+        # A table's name: whatever it is called, singular or plural, that is the one to use
+        ($table, $plural) = ($raw, _studly($raw));
+        $singular = _singularize($plural);
+        die "The generator can't write a page for the table '$raw': its name may only have letters, digits and underscores\n" unless $raw =~ $IDENT;
+    } else {
+        (my $short = $raw) =~ s/\A.*:://;
+        die "Invalid model name: '$raw' (use letters, digits and _, e.g. Task or BlogPost)\n"
+            unless $short =~ /\A[A-Za-z][A-Za-z0-9_]*\z/ && $raw =~ /\A[A-Za-z0-9_:]+\z/;
+        $singular = _studly($short);
+        $plural   = _pluralize($singular);
+        $table    = _snake($plural);
+        $table    = _snake($singular) if !$is_table{$table} && $is_table{ _snake($singular) };    # ("Person" with a table person)
+        # A loaded Lyn::Db::Model subclass names its own table
+        if ($raw =~ /\A[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*\z/ && $raw->can('table_name')) {
+            my $t = eval { $raw->table_name };
+            $table  = $t if defined($t) && $t =~ $IDENT;
+            %hidden = map { $_ => 1 } $raw->can('hidden') ? eval { $raw->hidden } : ();
+        }
     }
 
-    my @kept;
-    my $fields = $explicit;
-    unless (ref($explicit) eq 'ARRAY' && @$explicit) {
-        my $columns = _schema_fields($table);
-        @kept   = map { [ $_->{name}, $_->{required} && !$_->{has_default} ] } grep { _kept_off($_->{name}) } @$columns;
-        $fields = [ grep { !_kept_off($_->{name}) && !$hidden{ $_->{name} } } @$columns ];
-        delete $_->{has_default} for @$fields;
-        die "The columns of '$table' hold secrets or rights by their names (" . join(', ', map { $_->[0] } @kept) . "): name the ones the page shows with --fields\n"
-            if @kept && !@$fields;
-    }
+    my $columns = $is_table{$table} ? eval { $db->columns($table) } : $db ? _sample_columns($db->connection, $table) : undef;
+    die "The table '$table' has no id column, which a CRUD page finds its rows by\n" if $columns && @$columns && !grep { $_->{name} eq 'id' } @$columns;
+    my $named = ref($explicit) eq 'ARRAY' && @$explicit;
+    my @kept  = $named ? () : map { [ $_->{name}, !$_->{nullable} && !defined $_->{default} ] } grep { !$_->{pk} && _kept_off($_->{name}) } @{ $columns // [] };
+    my %kept  = map { $_->[0] => 1 } @kept;
+    my $fields = $named ? $explicit : [ map { {
+        name     => $_->{name},
+        type     => _sql_type($_->{type}, $_->{name}),
+        label    => _label($_->{name}),
+        required => $_->{nullable} ? 0 : 1,
+    } } grep { !$_->{pk} && !$SKIP_COLUMNS{ lc $_->{name} } && $_->{name} =~ $IDENT && !$hidden{ $_->{name} } && !$kept{ $_->{name} } } @{ $columns // [] } ];
+    die "The columns of '$table' hold secrets or rights by their names (" . join(', ', map { $_->[0] } @kept) . "): name the ones the page shows with --fields\n"
+        if @kept && !@$fields;
     my $guessed = @$fields ? 0 : 1;
     $fields = [
         { name => 'name',   type => 'string', label => 'Name',   required => 1 },
         { name => 'status', type => 'string', label => 'Status', required => 0 },
     ] if $guessed;
-    return ($singular, $table, $fields, $guessed, \@kept);
+    return ($singular, $table, $fields, $guessed, $plural, \@kept);
 }
 
-# Columns of an existing table on the default Lyn::Db connection (none when there is no connection or table)
-sub _schema_fields ($table) {
-    return [] unless $INC{'Lyn/Db.pm'} || eval { require Lyn::Db; 1 };
-    my $db = eval { Lyn::Db->connection } or return [];
-    my $cols = eval { $db->query('PRAGMA table_info(' . $db->quote_ident($table) . ')') } // [];
-    my @out;
-    if (ref($cols) eq 'ARRAY' && @$cols) {
-        for my $c (@$cols) {
-            my $name = $c->{name} // next;
-            next if $c->{pk} || $SKIP_COLUMNS{ lc $name } || $name !~ $IDENT;
-            push @out, {
-                name     => $name,
-                type     => _sql_type($c->{type} // '', $name),
-                label    => _label($name),
-                required => $c->{notnull} ? 1 : 0,
-                has_default => defined($c->{dflt_value}) ? 1 : 0,
-            };
-        }
-        return \@out;
-    }
-    # Not SQLite: the keys of one row are all we can learn
-    my $row = eval { $db->query_one('SELECT * FROM ' . $db->quote_ident($table) . ' LIMIT 1') };
-    return [] unless ref($row) eq 'HASH';
-    return [ map { { name => $_, type => 'string', label => _label($_), required => 0 } }
-             grep { !$SKIP_COLUMNS{ lc $_ } && $_ =~ $IDENT } sort keys %$row ];
+# A database Lyn can't list the tables of: the keys of one row are all there is to learn
+sub _sample_columns ($conn, $table) {
+    return undef unless $conn->dialect eq 'other';
+    my $row = eval { $conn->query_one('SELECT * FROM ' . $conn->quote_ident($table) . ' LIMIT 1') };
+    return undef unless ref($row) eq 'HASH';
+    return [ map { { name => $_, type => '', nullable => 1, pk => $_ eq 'id' } } sort keys %$row ];
 }
 
 # Plain TEXT is SQLite's everyday string type: only long-text names (notes, description, body...) or
@@ -221,6 +250,17 @@ sub _pluralize ($w) {
     return $w                        if $w =~ /s\z/i;
     return $w . 's';
 }
+
+# Categories -> Category, Boxes -> Box, Tasks -> Task, News -> News
+sub _singularize ($w) {
+    return substr($w, 0, -3) . 'y' if $w =~ /[^aeiou]ies\z/i;
+    return substr($w, 0, -2)       if $w =~ /(?:ss|sh|ch|x|z)es\z/i;
+    return $w                      if $w =~ /(?:ss|us|is|news|series)\z/i;
+    return $w =~ s/s\z//ir;
+}
+
+# order_items -> OrderItems
+sub _studly ($w) { return join '', map { ucfirst } grep { length } split /_+/, $w }
 
 sub _snake ($w) {
     (my $s = $w) =~ s/(?<=[a-z0-9])([A-Z])/_$1/g;
@@ -302,7 +342,7 @@ __AUTH__sub __LIST_FN__($search = '', $sort_by = 'id', $sort_dir = 'desc', $page
     $per_page = 1   if $per_page < 1;
     $per_page = 500 if $per_page > 500;
 
-    my $db    = Db->connection;
+    my $db    = Db->connection__CONN__;
     my $table = $db->quote_ident('__TABLE__');
 
     # Filters: each entry of @where is one SQL condition with `?` placeholders; its values go in @params
@@ -366,18 +406,18 @@ __OPTIONAL_LOOP__
     my $id = $input->{id};
     die Lyn::RpcError->new('The id must be a number or text', 422) if ref($id);
     if (defined($id) && length($id)) {
-        my $row = Db->table('__TABLE__')->select(__COLS_Q__)->where('id', $id)->first;
+        my $row = Db->table('__TABLE__'__TABLE_CONN__)->select(__COLS_Q__)->where('id', $id)->first;
         die Lyn::RpcError->new("Not saved: there is no #$id any more", 409) unless $row;
         # What nobody changed stays as it is in the table
         my %changed = map { $_ => $clean->{$_} }
             grep { defined($clean->{$_}) != defined($row->{$_}) || ($clean->{$_} // '') ne ($row->{$_} // '') } keys %{$clean};
         if (%changed) {
-            my $rows = Db->table('__TABLE__')->where('id', $id)->update_count(\%changed);
+            my $rows = Db->table('__TABLE__'__TABLE_CONN__)->where('id', $id)->update_count(\%changed);
             die Lyn::RpcError->new("Not saved: the database left #$id as it was", 409) if defined($rows) && $rows == 0;
         }
         return { %{$clean}, id => $id };
     }
-    my $new_id = Db->table('__TABLE__')->insert($clean);
+    my $new_id = Db->table('__TABLE__'__TABLE_CONN__)->insert($clean);
     die Lyn::RpcError->new("Not saved: the database didn't take the new row", 409) unless defined $new_id;
     return { %{$clean}, id => $new_id };
 }
@@ -385,7 +425,7 @@ __OPTIONAL_LOOP__
 __AUTH__rate_limit(max => 30, per => 60);
 sub __DELETE_FN__($id = undef) {
     die Lyn::RpcError->new('Not deleted: which row?', 422) if !defined($id) || ref($id);
-    my $rows = Db->table('__TABLE__')->where('id', $id)->delete_count;
+    my $rows = Db->table('__TABLE__'__TABLE_CONN__)->where('id', $id)->delete_count;
     die Lyn::RpcError->new("Not deleted: there is no #$id any more, or the database keeps it", 409) if defined($rows) && $rows == 0;
     return 1;
 }
@@ -607,6 +647,8 @@ JSX
         __BODY__      => $body,
         __TITLE__     => $a{title},
         __TABLE__     => $a{table},
+        __CONN__      => defined $a{connection} ? "('$a{connection}')" : '',
+        __TABLE_CONN__ => defined $a{connection} ? ", '$a{connection}'" : '',
         __MODEL__     => $a{model},
         __MODE_NOTE__ => $mode_note,
         __LIST_FN__   => $a{list_fn},

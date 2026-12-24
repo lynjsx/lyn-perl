@@ -7,7 +7,7 @@ no warnings 'experimental::signatures';
 
 use Lyn::Runtime::ContextStore;
 
-# Server context for context('key', $default), from bootstrap.pl:
+# Server context for context('key', $default), from app/boot.pl:
 #
 #   Lyn::Context->define('cart', resolve => sub ($req, $user) { Cart->for($user) });     # a value per request
 #   Lyn::Context->define('plan', default => 'free', allow => ['billing.view']);           # who sees it in the browser

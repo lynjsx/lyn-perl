@@ -4,8 +4,8 @@
 
 | Command | Description |
 | --- | --- |
-| `lynp new <dir>` | Scaffold a ready-to-run zero-dep Lyn Perl app (`lyn.json`, `app.psgi`, `ui/pages/`) |
-| `lynp serve [dir] [--port 8083]` | Start the pure-Perl `IO::Socket::INET` DevServer + Lyn Studio |
+| `lynp new <dir>` | Create a ready-to-run app in the [standard layout](project-structure.md) |
+| `lynp serve [dir] [--port 8080]` | Start the pure-Perl `IO::Socket::INET` DevServer + Lyn Studio |
 | `lynp check [dir] [--format text\|json\|github]` | Compile and verify every `.lynp` file (great for CI / GitHub Actions) |
 | `lynp list [dir] [--json]` | Print all discovered pages, JSON endpoints, and Server RPCs |
 | `lynp compile <file.lynp> [--js]` | Inspect generated Perl SSR code or browser JS island code |
@@ -24,14 +24,9 @@ Configure any LSP client (Neovim, Helix, Emacs, VS Code) to launch `lynp lsp` fo
 
 ## Lyn Studio (`/_lyn/studio`)
 
-Enabled automatically during development, **Lyn Studio** shares the exact unified layout across Lyn PHP, Lyn Ruby, and Lyn Perl:
-
-- **Overview & Environment**: Perl version, `.lynp` file count, Static vs Interactive split, and the values loaded from `.env` files with `Lyn::Env->load` plus the `LYN_*`/`PLACK_*`/`MOJO_*`/`DANCER_*` process variables. The value of a sensitive key (`SECRET`, `TOKEN`, `PASSWORD`, `PASSWD`, `KEY`, `CREDENTIAL`, `AUTH`, `PRIVATE`, `DSN`, `DATABASE_URL`) arrives with its middle hidden (`sk_l••••••••3f9a`; values under 8 characters are hidden whole). For a value from a `.env` file, **Unmask** shows the full value and **Copy** copies it; both fetch it then from `POST /_lyn/studio/api/env/reveal`, which only Studio's own page can call (`POST`, `X-Lyn-Studio: 1`, same-site) and which only gives values loaded from `.env` files, never the process environment. A secret set only in the process environment stays masked.
-- **Routes & RPC Playground**: Inspect pages, JSON endpoints, and invoke any Perl Server RPC directly from the browser with timing + formatted JSON output
-- **Components**: the component graph: props, what renders what, pages and layouts, and who reads or writes each context ([details](studio-lsp-testing.md#components-the-component-graph))
-- **Live Hub**: Inspect live cursor/channels and publish test notifications to connected browsers
-- **Request Profiler**: Live request log with status badges, durations, and error filtering
-- **Diagnostics**: Run compiler checks and inspect per-file emitted JS byte sizes, modules, and tree-shaken `__pe.pl` helpers
+On by itself while you develop, only for you at this computer: the project's components, routes, database, migrations,
+queue, requests and compile problems, an RPC playground, account impersonation, and the UI kit. See
+[Lyn Studio](studio-lsp-testing.md#lyn-studio-_lynstudio).
 
 ## Testing with `Lyn::Testing::AppTester`
 

@@ -26,7 +26,7 @@ sub get ($self, $key, $default = undef) {
     return $self->{values}{$key} if exists $self->{values}{$key};
     return $REQUEST{$key} if exists $REQUEST{$key};
     my $pol = $POLICIES{$key};
-    die "context('$key') is not defined: Lyn::Context->define('$key', ...) in bootstrap.pl (Lyn::Context->strict is on)\n"
+    die "context('$key') is not defined: Lyn::Context->define('$key', ...) in app/boot.pl (Lyn::Context->strict is on)\n"
         if $STRICT && !$pol;
     return $default unless $pol;
     if ($pol->{resolve}) {    # (once per page: the store is the page's)

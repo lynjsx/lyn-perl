@@ -58,6 +58,6 @@ Lyn::Cache->use_store(Lyn::Cache::RedisStore->new(
 ));
 ```
 
-A Redis that doesn't answer is an error (`die`), never "no such key".
+`flush` deletes the keys that start with `prefix`, and dies when the store has none, because it would empty the whole Redis database. A Redis that doesn't answer is an error (`die`), never "no such key".
 
 Run raw Redis commands directly with `$store->command('PING')` or `$store->command('PUBLISH', 'events', $json)`.

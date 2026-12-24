@@ -10,6 +10,7 @@ use Socket ();
 use Lyn::Errors;
 use Lyn::Json;
 use Lyn::Http::UploadedFile;
+use Lyn::Http::LocalVisitor;
 
 # Request JSON: nesting is bounded so a deeply nested body can't exhaust the stack or CPU
 our $MAX_JSON_DEPTH = 64;
@@ -18,20 +19,28 @@ our $MAX_FIELDS = 1000;
 
 sub new ($class, %opts) {
     my $headers = {};
-    for my $k (keys %{ $opts{headers} // {} }) {
-        $headers->{ lc($k) } = $opts{headers}{$k};
+    for my $k (sort keys %{ $opts{headers} // {} }) {
+        # (one sent twice, as a list or under two spellings, keeps every value)
+        my @values = grep { defined } ref($opts{headers}{$k}) eq 'ARRAY' ? @{ $opts{headers}{$k} } : $opts{headers}{$k};
+        $headers->{ lc($k) } = join(lc($k) eq 'cookie' ? '; ' : ', ', grep { defined } $headers->{ lc($k) }, @values) if @values;
     }
     return bless {
         method       => uc($opts{method} // 'GET'),
         path         => $opts{path} // '/',
         query_string => $opts{query_string} // '',
         headers      => $headers,
+        # [name, value] of headers a server keeps out of `headers`: names with _, the same as with - in an environment
+        other_headers => $opts{other_headers} // [],
         raw_body     => $opts{body} // '',
-        remote_addr  => $opts{remote_addr} // '127.0.0.1',
+        # (who made no address known is nobody Lyn knows, least of all the developer)
+        remote_addr  => $opts{remote_addr} // '',
+        peer_addr    => $opts{peer_addr},
         user         => $opts{user},
         route_params => $opts{route_params} // {},
         body_too_large => $opts{body_too_large} ? 1 : 0,
+        body_cut_short => $opts{body_cut_short} ? 1 : 0,
         secure       => $opts{secure} ? 1 : 0,
+        concurrent   => $opts{concurrent} ? 1 : 0,
         _parsed_q    => undef,
         _q_lists     => undef,
         _parsed_json => undef,
@@ -60,6 +69,7 @@ sub from_psgi ($class, $env, %opts) {
 
     my $body = '';
     my $too_large = 0;
+    my $cut_short = 0;
     if (my $fh = $env->{'psgi.input'}) {
         my $cl = $env->{CONTENT_LENGTH};
         if (defined $cl && $cl =~ /\A\d+\z/ && $cl > 0) {
@@ -74,6 +84,7 @@ sub from_psgi ($class, $env, %opts) {
                     $body .= $buf;
                     $rem -= $n;
                 }
+                $cut_short = $rem > 0 ? 1 : 0; # (the visitor went away in the middle)
             }
         } elsif (!defined($cl) || $cl eq '') {
             while (1) {
@@ -95,11 +106,14 @@ sub from_psgi ($class, $env, %opts) {
         path         => $env->{PATH_INFO}      // '/',
         query_string => $env->{QUERY_STRING}   // '',
         headers      => \%headers,
+        other_headers => $env->{'lyn.other_headers'},
         body         => $body,
         remote_addr  => $env->{REMOTE_ADDR}    // '',
         user         => $env->{'lyn.user'},
         body_too_large => $too_large,
+        body_cut_short => $cut_short,
         secure       => (lc($env->{'psgi.url_scheme'} // '') eq 'https') ? 1 : 0,
+        concurrent   => $env->{'psgi.multiprocess'} || $env->{'psgi.multithread'} ? 1 : 0,
     );
 }
 
@@ -108,24 +122,25 @@ sub path ($self)         { $self->{path} }
 sub query_string ($self) { $self->{query_string} }
 sub raw_body ($self)     { $self->{raw_body} }
 sub remote_addr ($self)  { $self->{remote_addr} }
-# The address that opened the connection: remote_addr() unless a trusted proxy named the client
+# The address that opened the connection: remote_addr() unless a trusted proxy named the client (here, or in the
+# framework around Lyn, which then says who connected with `peer_addr`)
 sub peer_addr ($self)    { $self->{peer_addr} // $self->{remote_addr} }
 sub headers ($self)      { $self->{headers} }
+sub other_headers ($self) { $self->{other_headers} }
 sub body_too_large ($self) { $self->{body_too_large} }
+# Less of the body came than its Content-Length says: the app never sees such a request
+sub body_cut_short ($self) { $self->{body_cut_short} }
 
-# True when a forwarding header shows that a reverse proxy or tunnel relays the request for somebody else. Anyone
-# can send these headers, so they may only ever take access away.
-my @PROXY_HEADERS = qw(forwarded via x-forwarded-for x-forwarded-host x-forwarded-proto x-forwarded-port
-    x-forwarded-server x-real-ip x-client-ip x-cluster-client-ip true-client-ip cf-connecting-ip fastly-client-ip
-    x-original-forwarded-for x-original-host);
-sub is_proxied ($self) { (grep { defined $self->{headers}{$_} } @PROXY_HEADERS) ? 1 : 0 }
+# True when a header says that a reverse proxy or tunnel relays the request for somebody elsewhere (see
+# Lyn::Http::LocalVisitor). Anyone can send such headers, so they may only ever take access away.
+sub is_proxied ($self) { defined(Lyn::Http::LocalVisitor->remote_header($self)) ? 1 : 0 }
 
 # `trusted_proxies` (addresses or CIDR ranges): when the peer is one of them, the client is the last
 # X-Forwarded-For address that is not a trusted proxy itself, and X-Forwarded-Proto gives the scheme. The entries
 # left of it were sent by the client and prove nothing.
 sub trust_proxies ($self, $ranges) {
     return $self unless ref($ranges) eq 'ARRAY' && @$ranges && _in_ranges($self->{remote_addr}, $ranges);
-    $self->{peer_addr} = $self->{remote_addr};
+    $self->{peer_addr} //= $self->{remote_addr};
     for my $hop (reverse split /,/, $self->{headers}{'x-forwarded-for'} // '') {
         $hop =~ s/\A\s+//;
         $hop =~ s/\s+\z//;
@@ -143,8 +158,7 @@ sub trust_proxies ($self, $ranges) {
 sub _ip_bits ($ip) {
     return undef unless defined $ip;
     $ip = $1 if $ip =~ /\A::ffff:(\d+\.\d+\.\d+\.\d+)\z/i;
-    my $raw = $ip =~ /:/ ? Socket::inet_pton(Socket::AF_INET6(), $ip)
-            : $ip =~ /\A\d{1,3}(?:\.\d{1,3}){3}\z/ ? Socket::inet_pton(Socket::AF_INET(), $ip) : undef;
+    my $raw = Lyn::Http::LocalVisitor->address($ip =~ s/:.*\K%[^%]*\z//sr);    # (fe80::1%en0: which network card doesn't matter here)
     return defined($raw) ? unpack('B*', $raw) : undef;
 }
 
@@ -166,6 +180,9 @@ sub _in_ranges ($ip, $ranges) {
     }
     return 0;
 }
+
+# Whether the server answers other requests while this one is handled (it has several processes or threads)
+sub is_concurrent ($self) { return $self->{concurrent} ? 1 : 0 }
 
 # HTTPS as the PSGI server saw it (`psgi.url_scheme`). X-Forwarded-Proto counts only from `trusted_proxies`.
 sub is_secure ($self)      { $self->{secure} || $self->{_lyn_psgi_secure} ? 1 : 0 }

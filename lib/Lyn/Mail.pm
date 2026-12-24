@@ -6,9 +6,17 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 
 use IO::Socket::INET;
+use MIME::Base64 ();
+use Time::HiRes qw(time);
+use Lyn::Text;
 
 our $DRIVER;
 our $DEFAULT_FROM = 'noreply@localhost';
+our $BUILT;    # the headers that the driver added ([name, value] pairs), for Studio
+
+# A message's own headers have such names; these are Lyn's to write
+our $HEADER_NAME = qr/\A[A-Za-z][A-Za-z0-9-]*\z/;
+our $OWN_HEADERS = qr/\A(?:From|To|Cc|Bcc|Subject|Date|Message-ID|MIME-Version|Content-.*)\z/i;
 
 sub driver ($class) {
     $DRIVER //= Lyn::Mail::ArrayDriver->new;
@@ -19,60 +27,144 @@ sub use_driver ($class, $drv)   { $DRIVER = $drv; return $drv; }
 sub default_from ($class, $v = undef) { $DEFAULT_FROM = $v if defined $v; $DEFAULT_FROM }
 sub reset ($class)              { $DRIVER = Lyn::Mail::ArrayDriver->new; $DEFAULT_FROM = 'noreply@localhost'; return 1; }
 
-# %opts: to, from, subject, html and/or text (both: multipart/alternative), headers (Reply-To, Cc...), attachments
-# ([ { filename => 'a.pdf', content => $bytes | path => $file, type => 'application/pdf' } ]), and queue => 1 to
-# send it from a `lynp queue:work` worker (the `lyn.mail` job) instead of now
+# %opts: to, cc, bcc, from, subject, html and/or text (both: multipart/alternative), headers (Reply-To, List-Unsubscribe...; who is
+# in Cc and Bcc here gets it too, and only Bcc isn't in the mail), attachments ([ { filename => 'a.pdf', content => $bytes | path => $file,
+# type => 'application/pdf' } ]), and queue => 1 to send it from a `lynp queue:work` worker (the `lyn.mail` job) instead
+# of now
 sub deliver ($class, %opts) {
+    my $headers = $opts{headers} // {};
+    for my $name (grep { defined $opts{ lc $_ } } 'Cc', 'Bcc') {
+        $headers = { %$headers, $name => [ map { ref($_) eq 'ARRAY' ? @$_ : $_ // () } $headers->{$name}, $opts{ lc $name } ] };
+    }
     my $msg = {
         to      => $opts{to},
         from    => $opts{from}    // $DEFAULT_FROM,
         subject => $opts{subject} // '',
         html    => $opts{html},
         text    => $opts{text},
-        headers => $opts{headers} // {},
+        headers => $headers,
         (defined $opts{attachments} ? (attachments => $opts{attachments}) : ()),
     };
     if ($opts{queue}) {
         require Lyn::Queue;
-        # (a file to attach is read now: the worker may run on another host)
-        for my $att (@{ $msg->{attachments} // [] }) {
-            next unless ref($att) eq 'HASH' && defined($att->{path}) && !defined($att->{content});
-            $att = { %$att, content => Lyn::Mail::SmtpDriver::_read_file($att->{path}) };
-            delete $att->{path};
-            require MIME::Base64;
-            $att->{content_b64} = MIME::Base64::encode_base64(delete $att->{content}, '');
-        }
+        $msg = _queued($msg);
         $msg->{job_id} = Lyn::Queue->dispatch('lyn.mail', $msg, ref($opts{queue}) eq 'HASH' ? %{ $opts{queue} } : ());
         return $msg;
     }
-    $class->driver->deliver($msg);
+    $class->_send($msg);
     return $msg;
 }
 
-# The `lyn.mail` job: what deliver(queue => 1) dispatched
+# A message as a job may hold it: a queue in files writes it as JSON, where every string is characters. So the texts are
+# made characters, and a file's bytes base64. A file to attach is read now: the worker may run on another host.
+sub _queued ($msg) {
+    my %m = map { $_ => _characters($msg->{$_}) } grep { $_ ne 'attachments' } keys %$msg;
+    $m{attachments} = [ map {
+        my %att = ref($_) eq 'HASH' ? %$_ : ();
+        my ($content, $path) = delete @att{qw(content path)};
+        if (defined($path) && !defined($content)) {
+            $content = Lyn::Mail::SmtpDriver::_read_file($path);
+            $att{filename} //= $path =~ s{.*[/\\]}{}sr;
+        }
+        $att{$_} = _characters($att{$_}) for keys %att;
+        +{ %att, content_b64 => MIME::Base64::encode_base64(_content($content), '') };
+    } grep { ref($_) eq 'HASH' } @{ $msg->{attachments} } ] if $msg->{attachments};
+    return \%m;
+}
+
+sub _characters ($value) {
+    return [ map { _characters($_) } @$value ] if ref($value) eq 'ARRAY';
+    return { map { Lyn::Text->chars($_) => _characters($value->{$_}) } keys %$value } if ref($value) eq 'HASH';
+    return Lyn::Text->chars($value);
+}
+
+# What is attached: bytes as they are, or a text marked as characters, as UTF-8
+sub _content ($content) {
+    my $bytes = $content // '';
+    utf8::encode($bytes) if utf8::is_utf8($bytes);
+    return $bytes;
+}
+
+# The `lyn.mail` job: what deliver(queue => 1) dispatched. (The job keeps its own copy: it may have to try again.)
 sub deliver_queued ($class, $msg) {
     my %m = %$msg;
     delete $m{job_id};
-    for my $att (@{ $m{attachments} // [] }) {
-        next unless ref($att) eq 'HASH' && defined $att->{content_b64};
-        require MIME::Base64;
-        $att = { %$att, content => MIME::Base64::decode_base64($att->{content_b64}) };
-        delete $att->{content_b64};
-    }
-    $class->driver->deliver(\%m);
+    $m{attachments} = [ map {
+        my %att = %$_;
+        $att{content} = MIME::Base64::decode_base64(delete $att{content_b64}) if defined $att{content_b64};
+        \%att;
+    } grep { ref($_) eq 'HASH' } @{ $m{attachments} } ] if $m{attachments};
+    $class->_send(\%m);
     return 1;
+}
+
+# Hands a message to the driver. In development, a copy stays for Studio's Sent Mail page (Lyn::Dev::ActivityStore, which
+# `lynp` and a server with Studio load).
+sub _send ($class, $msg) {
+    my $store = $INC{'Lyn/Dev/ActivityStore.pm'} && Lyn::Dev::ActivityStore->keeping;
+    my $at    = time();
+    my $drv   = $class->driver;
+    local $BUILT = undef;
+    return $drv->deliver($msg) unless $store;
+    my $sent = eval { $drv->deliver($msg); 1 };
+    my $err  = $@;
+    eval { $store->add_mail(_kept($msg, $drv, $sent, $err, $at)); 1 } or 1;    # (what it keeps never stops a mail)
+    die $err unless $sent;
+    return 1;
+}
+
+my %TRANSPORTS = ('Lyn::Mail::SmtpDriver' => 'smtp', 'Lyn::Mail::LogDriver' => 'log', 'Lyn::Mail::ArrayDriver' => 'memory');
+
+sub _kept ($msg, $drv, $sent, $err, $at) {
+    my $own     = $TRANSPORTS{ ref $drv };
+    my %headers = %{ ref($msg->{headers}) eq 'HASH' ? $msg->{headers} : {} };
+    my @headers = map { [ $_, $headers{$_} ] } sort keys %headers;
+    # (a driver of the app's own gets every header)
+    @headers = grep { $_->[0] =~ $OWN_HEADERS || $_->[0] !~ $HEADER_NAME ? 0 : 1 } @headers if $own;
+    return {
+        from        => $msg->{from},
+        to          => [ ref($msg->{to}) eq 'ARRAY' ? @{ $msg->{to} } : $msg->{to} // () ],
+        cc          => [ _copies($msg, 'cc') ],
+        bcc         => [ _copies($msg, 'bcc') ],
+        headers     => [ @headers, @{ $BUILT // [] } ],
+        attachments => [ map {
+            my $path = $_->{path};
+            +{
+                name  => _filename($_),
+                type  => $_->{type} // 'application/octet-stream',
+                bytes => defined($_->{content}) ? length(_content($_->{content})) : defined($path) ? -s $path || 0 : 0,
+            }
+        } grep { ref($_) eq 'HASH' } @{ $msg->{attachments} // [] } ],
+        (map { $_ => $msg->{$_} } qw(subject text html)),
+        transport   => $own // Lyn::Text->name_of($drv),
+        status      => !$sent ? 'failed' : ($own // '') =~ /\A(?:log|memory)\z/ ? 'logged' : 'sent',
+        error       => $sent ? undef : $err,
+        at          => $at,
+    };
+}
+
+# Who gets a copy, by a message's `Cc` or `Bcc` header ($name: 'cc' or 'bcc')
+sub _copies ($msg, $name) {
+    my $headers = ref($msg->{headers}) eq 'HASH' ? $msg->{headers} : {};
+    return map { _addresses($headers->{$_}) } grep { lc($_) eq $name && defined $headers->{$_} } sort keys %$headers;
+}
+
+# The addresses of a header with several: "Ann, B." <ann@example.com>, bob@example.com
+sub _addresses ($value) {
+    my ($text) = Lyn::Text->start(ref($value) eq 'ARRAY' ? join(', ', @$value) : $value, 65_536);
+    return grep { length } map { s/\A\s+|\s+\z//gr } $text =~ /((?:"(?:\\.|[^"\\])*+"|[^,"])++)/gs;
+}
+
+sub _filename ($att) {
+    return $att->{filename} // (defined($att->{path}) ? $att->{path} =~ s{.*[/\\]}{}sr : 'attachment');
 }
 
 sub deliver_component ($class, %opts) {
     my $proj = $opts{project}   // die('deliver_component requires project => $proj');
     my $comp = $opts{component} // die('deliver_component requires component => $name');
     my ($html) = $proj->render_component_fragment($comp, $opts{props} // {});
-    return $class->deliver(
-        to      => $opts{to},
-        from    => $opts{from},
-        subject => $opts{subject},
-        html    => $html,
-    );
+    delete @opts{qw(project component props)};
+    return $class->deliver(%opts, html => $html);
 }
 
 package Lyn::Mail::ArrayDriver;
@@ -211,13 +303,11 @@ sub _auth ($self, $sock, $caps) {
 
 sub _boundary () { require Lyn::Auth; '=_lyn_' . unpack('H*', Lyn::Auth->random_bytes(12)) }
 
-sub _bytes ($v) { my $b = defined($v) ? "$v" : ''; utf8::encode($b) if utf8::is_utf8($b); return $b }
-
 # The message's MIME entity: (its Content-* header lines, its body), with CRLF line ends
 sub _entity ($m) {
     my @alts;
-    push @alts, [ 'text/plain; charset=utf-8', _bytes($m->{text}) ] if defined $m->{text};
-    push @alts, [ 'text/html; charset=utf-8',  _bytes($m->{html}) ] if defined $m->{html};
+    push @alts, [ 'text/plain; charset=utf-8', Lyn::Text->bytes($m->{text}) ] if defined $m->{text};
+    push @alts, [ 'text/html; charset=utf-8',  Lyn::Text->bytes($m->{html}) ] if defined $m->{html};
     @alts = ([ 'text/plain; charset=utf-8', '' ]) unless @alts;
     my $crlf = sub ($b) { (my $x = $b) =~ s/\r\n|\r|\n/\r\n/g; $x };
     my ($head, $body);
@@ -233,25 +323,24 @@ sub _entity ($m) {
     my $b = _boundary();
     my $out = "--$b\r\n$head\r\n$body\r\n";
     for my $att (@atts) {
-        my $content = defined($att->{content}) ? _bytes($att->{content}) : defined($att->{path}) ? _read_file($att->{path}) : '';
-        my $name = $att->{filename} // (defined($att->{path}) ? ($att->{path} =~ s{.*[/\\]}{}r) : 'attachment');
+        my $content = defined($att->{content}) ? Lyn::Mail::_content($att->{content}) : defined($att->{path}) ? _read_file($att->{path}) : '';
+        my $name = Lyn::Mail::_filename($att);
         $name =~ s/[^A-Za-z0-9._\- ]+/_/g;    # (no quote, CR or LF: it goes into a header)
         my $type = $att->{type} // 'application/octet-stream';
-        $type = 'application/octet-stream' unless $type =~ m{\A[\w.+\-]+/[\w.+\-]+\z};
+        $type = 'application/octet-stream' unless $type =~ m{\A[\w.+\-]+/[\w.+\-]+\z}a;
         $out .= "--$b\r\nContent-Type: $type; name=\"$name\"\r\nContent-Transfer-Encoding: base64\r\n"
               . "Content-Disposition: attachment; filename=\"$name\"\r\n\r\n" . (encode_base64($content, "\r\n") =~ s/(?<!\r\n)\z/\r\n/r);
     }
     return ("Content-Type: multipart/mixed; boundary=\"$b\"\r\n", "$out--$b--\r\n");
 }
 
-# The message's own headers (Reply-To, Cc, List-Unsubscribe...): valid names, values without CR/LF
+# The message's own headers (Reply-To, List-Unsubscribe...): valid names, values without CR/LF
 sub _extra_headers ($m) {
     my $h = $m->{headers};
     return '' unless ref($h) eq 'HASH';
     my $out = '';
     for my $k (sort keys %$h) {
-        next unless $k =~ /\A[A-Za-z][A-Za-z0-9-]*\z/;
-        next if $k =~ /\A(?:From|To|Cc|Bcc|Subject|Date|Message-ID|MIME-Version|Content-.*)\z/i;
+        next if $k !~ $Lyn::Mail::HEADER_NAME || $k =~ $Lyn::Mail::OWN_HEADERS;
         $out .= "$k: " . _header_text($h->{$k}) . "\r\n";
     }
     return $out;
@@ -265,7 +354,7 @@ sub _clean_addr ($addr) {
     $a =~ s/\s+\z//;
     die "Invalid email address\n"
         if !length($a) || length($a) > 320 || $a =~ /[\r\n\0<>\s,;"]/ || $a !~ /\A[^@]+\@[^@]+\z/;
-    return $a;
+    return Lyn::Text->bytes($a);
 }
 
 # Header text: strip CR/LF/NUL; RFC 2047-encode anything outside printable ASCII.
@@ -273,8 +362,7 @@ sub _header_text ($val) {
     my $t = defined($val) ? "$val" : '';
     $t =~ s/[\r\n\0]+/ /g;
     return $t if $t !~ /[^\x20-\x7e]/;
-    utf8::encode($t) if utf8::is_utf8($t);
-    my $b64 = encode_base64($t, '');
+    my $b64 = encode_base64(Lyn::Text->bytes($t), '');
     return "=?UTF-8?B?$b64?=";
 }
 
@@ -292,14 +380,20 @@ sub deliver ($self, $m) {
     my $from  = _clean_addr($m->{from});
     my @rcpts = map { _clean_addr($_) } (ref($m->{to}) eq 'ARRAY' ? @{ $m->{to} } : ($m->{to}));
     die "Mail needs at least one recipient\n" unless @rcpts;
+    # (of `"B, C" <b@example.com>` the address)
+    my ($cc, $bcc) = map { [ map { _clean_addr(/\A(?:"(?:\\.|[^"\\])*+"|[^"<>])*+<([^<>]*)>\z/s ? $1 : $_) } Lyn::Mail::_copies($m, $_) ] } 'cc', 'bcc';
     my $domain = "$self->{domain}";
     $domain =~ s/[^A-Za-z0-9.\-\[\]:]//g;
 
     $self->_need_ssl if $self->{encryption} ne 'none';
+    local $SIG{PIPE} = 'IGNORE';    # (a server that goes away is an error here, or nothing once it has the message)
     my %conn = (PeerHost => $self->{host}, PeerPort => $self->{port}, Proto => 'tcp', Timeout => 10);
     my $sock = $self->{encryption} eq 'tls'
         ? IO::Socket::SSL->new(%conn, $self->_ssl_opts) || die('SMTP TLS connect failed: ' . IO::Socket::SSL::errstr() . "\n")
-        : IO::Socket::INET->new(%conn) || die("SMTP connect failed: $!");
+        : IO::Socket::INET->new(%conn);
+    require Lyn::Errors;
+    my $why = Lyn::Errors::connect_problem($sock);
+    die "SMTP connect failed: $why\n" if defined $why;
     binmode($sock, ':raw');
     my $tv = pack('l!l!', int($self->{timeout}) || 30, 0);
     setsockopt($sock, Socket::SOL_SOCKET(), Socket::SO_RCVTIMEO(), $tv);
@@ -315,15 +409,17 @@ sub deliver ($self, $m) {
     }
     $self->_auth($sock, $caps);
     _cmd($sock, "MAIL FROM:<$from>", '250');
-    _cmd($sock, "RCPT TO:<$_>", '250') for @rcpts;
+    _cmd($sock, "RCPT TO:<$_>", '250') for @rcpts, @$cc, @$bcc;
     _cmd($sock, 'DATA', '354');
     my ($ct_head, $body) = _entity($m);
     my $date = strftime('%a, %d %b %Y %H:%M:%S +0000', gmtime);
     require Lyn::Auth;
     my $mid  = sprintf('<%x.%s@%s>', time(), unpack('H*', Lyn::Auth->random_bytes(12)), $domain || 'localhost');
-    my $mime = "From: $from\r\nTo: " . join(', ', @rcpts) . "\r\nSubject: " . _header_text($m->{subject})
+    my $mime = "From: $from\r\nTo: " . join(', ', @rcpts) . (@$cc ? "\r\nCc: " . join(', ', @$cc) : '') . "\r\nSubject: " . _header_text($m->{subject})
              . "\r\nDate: $date\r\nMessage-ID: $mid\r\n" . _extra_headers($m) . "MIME-Version: 1.0\r\n$ct_head"
              . "\r\n" . _dot_stuff($body) . ".\r\n";
+    utf8::downgrade($mime);    # (all of it is bytes, though one of its parts may have been marked as characters)
+    $Lyn::Mail::BUILT = [ [ Date => $date ], [ 'Message-ID' => $mid ] ];
     print $sock $mime;
     _expect($sock, '250');
     eval { _cmd($sock, 'QUIT', '221') };    # the message is accepted: a server that just hangs up is fine

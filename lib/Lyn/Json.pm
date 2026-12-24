@@ -41,6 +41,27 @@ sub value_to_json {
     return defined($text) ? $text : $self->SUPER::value_to_json($value);
 }
 
+# The text as characters, marked as such: what sends it writes UTF-8 for text that is marked, and takes other text for
+# bytes. (A newer JSON::PP doesn't mark text whose characters all fit in a byte, such as "Zo\xeb".)
+sub encode {
+    my ($self, $data) = @_;
+    my $text = $self->SUPER::encode($data);
+    utf8::upgrade($text) unless $self->get_utf8;
+    return $text;
+}
+
+# A Lyn::Json::Pairs keeps the order it was made with; a hash has none
+sub object_to_json {
+    my ($self, $obj) = @_;
+    return $self->SUPER::object_to_json($obj) unless ref($obj) eq 'Lyn::Json::Pairs';
+    my @pairs = @$obj;
+    my @out;
+    while (my ($key, $value) = splice(@pairs, 0, 2)) {
+        push @out, $self->SUPER::value_to_json("$key") . ':' . $self->object_to_json($value);
+    }
+    return '{' . join(',', @out) . '}';
+}
+
 # The encoder used for output: characters (not UTF-8 bytes), any scalar, blessed objects through TO_JSON
 sub encoder {
     my ($class) = @_;
@@ -78,5 +99,12 @@ sub unbig {
     }
     return $_[0];
 }
+
+# An object whose keys are sent in the order given: Lyn::Json::Pairs->new(id => 1, title => 'x')
+package Lyn::Json::Pairs;
+use strict;
+use warnings;
+
+sub new { my ($class, @pairs) = @_; return bless [@pairs], $class }
 
 1;

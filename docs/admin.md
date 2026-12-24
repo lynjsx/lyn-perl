@@ -136,7 +136,7 @@ sub prune_sessions($older_than_days = 30) {
 | **HTTP Endpoints** | `endpoint:METHOD:/path` | Direct HTTP `GET`/`POST`/`PUT`/`PATCH`/`DELETE` or `multipart/form-data` | Add `admin(...)` alongside `route('/api/...')` in a `.lynp` file | At its `route(...)` URL |
 | **Public RPC Functions** | `rpc:fn_name` | `POST /_lyn/rpc` | Add `admin(...)` to a server function called from a browser event handler | Via `/_lyn/rpc` |
 | **Admin-Only `.lynp` Functions** | `admin_rpc:fn_name` | `POST /_lyn/admin/api/invoke` | Add `admin(...)` to a plain `.lynp` `sub` with no `route(...)` and no UI callers | **Admin only** (never on `/_lyn/rpc`) |
-| **Programmatic Callables** | `registered:id` | `POST /_lyn/admin/api/invoke` | Call `Lyn::Admin->register('id', sub (...) { ... }, ...)` in `bootstrap.pl` | **Admin only** |
+| **Programmatic Callables** | `registered:id` | `POST /_lyn/admin/api/invoke` | Call `Lyn::Admin->register('id', sub (...) { ... }, ...)` in `app/boot.pl` | **Admin only** |
 
 ### Automatic Convention Discovery (`auto_discover => 1`)
 
@@ -187,13 +187,13 @@ When properties are omitted on convention-discovered items:
 | `columns` | `arrayref` | `[]` | Preferred table column order for `table`, or CSV template header columns for `import` |
 | `confirm` | `string?` | `undef` | Inline amber confirmation prompt required before executing |
 | `danger` | `bool` | `0` | Renders the action/submit button in destructive red styling |
-| `auto_load` | `bool?` | `undef` | Override automatic loading on tab open (`undef` uses type default) |
+| `auto_load` | `bool?` | `undef` | Override automatic loading on tab open (`undef` uses type default). Only for the types that read (`table`, `stats`, `chart`, `log`, `detail`): the others run when somebody presses their button |
 | `submit_label` | `string?` | `undef` | Custom submit button text |
 | `hidden` | `bool` | `0` | Exclude from `/_lyn/admin` even if auto-discovery matches |
 
 ### `Lyn::Admin->group(...)` & `Lyn::Admin->register(...)`
 
-Configure group tab metadata and register plain Perl subroutines outside `.lynp` files in `bootstrap.pl`:
+Configure group tab metadata and register plain Perl subroutines outside `.lynp` files in `app/boot.pl`:
 
 ```perl
 use Lyn::Admin;
@@ -221,12 +221,12 @@ Lyn::Admin->register(
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `guard` | `coderef($req)` | `undef` | Explicit access predicate (must return truthy) |
+| `guard` | `coderef($req)` | `undef` | Explicit access predicate: only `1` (or a JSON `true`) lets the request in |
 | `ability` | `string?` | `undef` | `Lyn::Auth->can($ability)` gate required to access `/_lyn/admin` |
 | `authenticate` | `coderef($email, $pw, $req)` | `undef` | Custom login verifier returning user hashref, `1`, or `undef`/`0` |
-| `title` | `string` | `'Lyn Admin'` | Console brand title |
+| `title` | `string` | `'<name> Admin'` | Console title; `<name>` is the `name` in lyn.json. Without one, `Lyn Admin` |
 | `built_in_login` | `bool` | `1` | Serve built-in login page (`0` redirects guests via `Lyn::Auth->login_redirect`) |
-| `require_login` | `bool?` | `undef` | Force login in dev (`1`) or allow loopback without login (`0`); `undef` auto-enables login when auth is configured |
+| `require_login` | `bool?` | `undef` | Force login in dev (`1`), or let the developer at this computer in without one (`0`); `undef`: a login as soon as there is something to sign in with |
 | `auto_discover` | `bool` | `1` | Enable convention discovery |
 | `include_all` | `bool` | `0` | Discover all endpoints and public RPCs |
 | `allowed_hosts` | `arrayref` | `[]` | Host allow-list (merged with comma-separated `LYN_ADMIN_HOSTS`) |
@@ -286,7 +286,7 @@ When a `table` panel and an `import` panel share the same `group`, the table too
 
 ## 7. Built-in Login, Localhost Picker & Production Security
 
-`/_lyn/admin` includes a zero-dependency, Studio-styled login page (`/_lyn/admin/login`, `POST /_lyn/admin/api/login`, `POST /_lyn/admin/api/logout`) with per-IP brute-force rate limiting (`10` attempts / `60s`), signed `HttpOnly` `SameSite=Lax` session cookies (`lyn_admin_session`), and a Sign Out button in the topbar.
+`/_lyn/admin` includes a zero-dependency, Studio-styled login page (`/_lyn/admin/login`, `POST /_lyn/admin/api/login`, `POST /_lyn/admin/api/logout`) with brute-force rate limiting (`10` attempts / `60s` per address, `20` / `5` minutes per account), signed `HttpOnly` `SameSite=Lax` session cookies (`lyn_admin_session`), and a Sign Out button in the topbar.
 
 Credentials are verified automatically in this priority order:
 1. **Custom verifier**: `$app->admin(authenticate => sub ($email, $password, $req) { ... })`
@@ -295,7 +295,22 @@ Credentials are verified automatically in this priority order:
 
 ### Localhost Quick Admin Sign-In (Development Only)
 
-When running on localhost (`127.0.0.1` / `::1`) in development (`LYN_ENV` / `APP_ENV` not `'production'`), the login screen automatically displays a **Localhost Dev — Quick Admin Sign-In** selector listing accounts whose `role` is in `['admin', 'super', 'superadmin', 'super_admin', 'owner']` for one-click sign-in via `POST /_lyn/admin/api/dev-login`. Non-admin accounts are excluded and refused, the page must be opened under a local name (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`), and the endpoint is **strictly disabled in production**.
+While you develop on your own machine, the login screen shows a **Localhost Dev — Quick Admin Sign-In** selector listing accounts whose `role` is in `['admin', 'super', 'superadmin', 'super_admin', 'owner']` for one-click sign-in via `POST /_lyn/admin/api/dev-login`. Other accounts are left out and refused. It signs in without a password, so it is there only while **all** of this holds (otherwise the list is empty and the endpoint answers `403`):
+
+- the app runs in development, not production (`LYN_ENV`, `APP_ENV`, `PLACK_ENV`, `MOJO_MODE`);
+- nothing says who may come in: no `guard`, `ability` or `authenticate`, and no `LYN_ADMIN_PASSWORD` / `LYN_ADMIN_PASSWORD_HASH`;
+- the address in the browser is `localhost`, `*.localhost`, `127.0.0.1` or `[::1]`; a name in `LYN_ADMIN_HOSTS` or `allowed_hosts` doesn't count, since it may be a tunnel's;
+- the request comes from this computer. A tunnel or proxy that says who it connects for (ngrok and cloudflared do) connects from `127.0.0.1` too, but the address it passes on (`X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `Forwarded`, ...) isn't this computer's, or `X-Forwarded-Host` or `Forwarded` names another host than the one asked for.
+
+The session it makes works only at this computer, and ends when the account changes or a password is configured. In an app without a users table, `LYN_ADMIN_PASSWORD` or another access rule, the whole console is only for you in the same way.
+
+### Which Names the Console Answers To
+
+In development the console answers only to `localhost`, `*.localhost`, IP addresses and the names in `LYN_ADMIN_HOSTS` (comma-separated) or `allowed_hosts`, so another website can't reach it through a name that points at your machine. A configured password doesn't change that: with `lynp serve --host my-mac.local`, put `LYN_ADMIN_HOSTS=my-mac.local` in `.env`. In production, or with a `guard`, `ability` or `authenticate`, any name works unless you list some; then only those do.
+
+To show the console to someone through a tunnel, set `LYN_ADMIN_PASSWORD`, and the tunnel's name in `LYN_ADMIN_HOSTS`.
+
+**What passes on no address opens the console to everyone it lets in**, because nothing tells its visitors from you. Never put a raw TCP forward (`ssh -R`, `ngrok tcp`, a port forwarded in a router), or a proxy that isn't set to pass the visitor's address on (nginx with only `proxy_pass`), in front of a development server that others can reach.
 
 ### Production Configuration (Fail-Closed)
 
@@ -318,7 +333,7 @@ $app->admin(
 
 # Option 3: Explicit request guard callback
 $app->admin(
-    guard         => sub ($req) { Lyn::Auth->can('admin', $req->user) },
+    guard         => sub ($req) { Lyn::Auth->can('admin', $req->user) },    # 1 lets the request in
     allowed_hosts => ['admin.acme.test'],
 );
 ```
@@ -328,7 +343,9 @@ $app->admin(
 - With `ability`, whoever holds it. With `guard`, whoever it accepts. With `authenticate` and no `ability`, whoever it verifies.
 - With none of them, the `LYN_ADMIN_PASSWORD` account and **administrators** of the `users` table: accounts whose `role` is `admin`, `super`, `superadmin`, `super_admin` or `owner`, or that hold the `admin` ability. Other accounts get `403`, also with the right password.
 - A console session ends when its account is removed or its password changes (for the environment login: when `LYN_ADMIN_*` changes), and roles are read again on every request. Accounts from `authenticate` are yours to end, with `Lyn::Auth->revoke_user_sessions($id)`.
-- Sign-in attempts are limited to 10 a minute per client address (an IPv6 /64 counts as one) and 30 per 15 minutes per account, across processes when they share a `Lyn::Cache` store.
+- While the database can't be reached, Lyn can't tell who may come in, so nobody does: pages answer `403`, the API `503`, and the reason is in the server's log. `authenticate`, `LYN_ADMIN_PASSWORD` and a `guard` that asks for no permission work without it; items whose `ability` can't be looked up aren't listed meanwhile. A `guard` that asks for one (`Lyn::Auth->can(...)`) can't be answered, so it lets nobody in either. A guard that dies for another reason answers `403`, and the log says why.
+- Signing in to the console isn't signing in to your app, and the other way round. An item of the console runs with the console's user as `$req->user` and `Lyn::Auth->user`; a request outside the console doesn't. With `include_all => 1`, functions and endpoints that say nothing of the console themselves (no `admin(...)`, and not by name or path) keep the app's own user: one with `auth()` answers 401 there unless you are signed in to the app too.
+- Sign-in attempts are limited to 10 a minute per client address (an IPv6 /64 counts as one) and 20 in 5 minutes per account (not counted at an address where that account signed in before), across processes when they share a `Lyn::Cache` store.
 
 Security guarantees enforced on every request:
 - Every `/_lyn/admin/api/*` call requires `X-Lyn-Admin: 1`, same-origin `Origin`/`Host`, and non-`cross-site` `Sec-Fetch-Site`.
@@ -344,6 +361,8 @@ Lyn Admin includes a built-in **Access Control** tab (`/_lyn/admin#rbac/roles`) 
 ### Who May Change Access Control
 
 Administrators (see [Who Gets In](#who-gets-in)), the environment login, accounts verified by `authenticate` without an `ability`, and a `guard` that lets requests in without a user can change everything. Other console users need the **`admin.rbac`** permission, and can then only create, change, assign or delete roles and groups whose permissions they hold themselves. Without it the tab is hidden and the API answers `403`. A group can only be given roles that exist.
+
+Each change is made whole or not at all. Opening the tab makes no tables: the first change does, on SQLite, PostgreSQL and MySQL. `Lyn::Permissions->ensure_tables` in a migration or `app/boot.pl` makes them earlier, for an app whose database user may not create tables. A database that can't be read is an error on the tab, not an empty list.
 
 ### 4 Ways Developers Define & Check Permission Objects
 

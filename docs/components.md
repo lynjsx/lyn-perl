@@ -52,6 +52,10 @@ sub Search() {
 A component without state, event handlers or a `Page->title`/`head`/`redirect` that reads state is static: it ships
 no JavaScript, even when a component inside it is an island.
 
+### Comments in markup
+
+`{/* … */}` is a comment: nothing of it reaches the page, whatever quotes or brackets it holds. Braces with only Perl comments (`# …`) in them work too.
+
 ### Text elements
 
 `<textarea>{$v}</textarea>` shows `$v` as its initial text; when `$v` is state, the browser sets the textarea's value
@@ -211,6 +215,10 @@ sub TodoList() {
 Give rows that move a `key` (`<li key={$item->{id}}>`): when the list is sorted or a row is added above, each row
 keeps its elements, and an input that has the focus keeps it, with its caret, while its row moves.
 
+What a visitor typed or chose in an `<input>` or `<textarea>` before the page's JavaScript ran stays when it starts; the
+next time the browser renders that markup again it shows the state, so give the field a handler that stores what it
+holds. A `<select value={$x}>` shows the state from the start: the server marks the matching `<option>`.
+
 Supported Perl-in-browser helpers (tree-shaken via `runtime/dist/perl.json`): `uc`, `lc`, `ucfirst`, `lcfirst`, `trim`, `chomp`, `length`, `substr`, `index`, `rindex`, `join`, `split`, `sprintf`, `int`, `abs`, `scalar`, `keys`, `values`, `exists`, `defined`, `ref`, `map`, `grep`, `reverse`, `sort`, `min`, `max`, `sum`, `z_index`, `z_index_next`, `z_index_release`, and regexes, loops and the statements in [Perl Functions in the Browser](browser-stdlib.md). Anything else is a compile error.
 
 ### Components inside reactive markup
@@ -241,7 +249,7 @@ component whose code fails is reported (`navigating`, `hot reload`) and the isla
 
 ## HTML5 Drag-and-Drop (Zero JavaScript)
 
-Every DOM event handler receives `$e` (even inside dynamically rendered `map`/`grep` blocks) and can mutate `dataTransfer` directly:
+A handler is a `sub { ... }`, or a variable that holds one; anything else, such as `onclick={save()}`, is a compile error. Every DOM event handler receives `$e` (even inside dynamically rendered `map`/`grep` blocks) and can mutate `dataTransfer` directly:
 
 ```perl
 <div class="col"
@@ -348,4 +356,4 @@ sub Index() {
 ```
 
 Components and server functions are still found by name in the whole project, with nothing to import, so two files can't
-both have a `Card`. Other Perl code can't call `Shop::Ui::Components::Card`: put shared Perl in a module under `lib/`.
+both have a `Card`. Other Perl code can't call `Shop::Ui::Components::Card`: put shared Perl in a module under `app/`.

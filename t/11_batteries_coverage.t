@@ -318,8 +318,7 @@ subtest 'Cache MemoryStore, FileStore, and RedisStore' => sub {
             }
             return \@args;
         };
-        for my $i (1 .. 18) {
-            my $c = $srv->accept or last;
+        while (my $c = $srv->accept) {
             binmode($c, ':raw');
             while (my $args = $read_cmd->($c)) {
                 my $cmd = uc($args->[0] // '');
@@ -348,11 +347,14 @@ subtest 'Cache MemoryStore, FileStore, and RedisStore' => sub {
                 } elsif ($cmd eq 'EXPIRE') {
                     print $c ":1\r\n";
                 } elsif ($cmd eq 'DEL') {
-                    delete $kv{ $args->[1] };
+                    delete @kv{ @$args[1 .. $#$args] };
                     print $c ":1\r\n";
-                } elsif ($cmd eq 'FLUSHDB') {
-                    %kv = ();
-                    print $c "+OK\r\n";
+                } elsif ($cmd eq 'ZRANGE') {
+                    print $c "*0\r\n";
+                } elsif ($cmd eq 'SCAN') {
+                    print $c "*2\r\n\$1\r\n0\r\n*" . keys(%kv) . "\r\n" . join('', map { '$' . length($_) . "\r\n$_\r\n" } sort keys %kv);
+                } elsif ($cmd eq 'SHUTDOWN') {
+                    exit 0;
                 } elsif ($cmd eq 'ARRAYTEST') {
                     print $c "*2\r\n\$1\r\na\r\n\$1\r\nb\r\n";
                 } elsif ($cmd eq 'NULLARRAY') {
@@ -386,6 +388,7 @@ subtest 'Cache MemoryStore, FileStore, and RedisStore' => sub {
     is($rs->increment('n', 3, ttl => 60), 3, 'RedisStore increment with EXPIRE');
     is($rs->forget('k1'), 1, 'RedisStore forget');
     is($rs->flush, 1, 'RedisStore flush');
+    is($rs->get('k2'), undef, 'RedisStore flush deletes the keys');
     is_deeply($rs->command('ARRAYTEST'), ['a', 'b'], 'RedisStore RESP array');
     is($rs->command('NULLARRAY'), undef, 'RedisStore RESP null array');
     eval { $rs->command('ERRTEST') };
@@ -394,11 +397,7 @@ subtest 'Cache MemoryStore, FileStore, and RedisStore' => sub {
     # (not undef: the session revocation check would read it as "not revoked")
     is(eval { $rs->command('EOFTEST'); 1 }, undef, 'RedisStore RESP EOF is an error');
     like($@, qr/no reply/, 'RedisStore RESP EOF says so');
-    # Close out remaining accept loop iterations cleanly
-    for (1 .. 4) {
-        my $c = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp', Timeout => 1);
-        close $c if $c;
-    }
+    is(eval { $rs->command('SHUTDOWN'); 1 }, undef, 'the mock server ends');
     waitpid($pid, 0);
     Lyn::Cache->reset;
 };

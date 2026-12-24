@@ -305,6 +305,88 @@ assert.strictEqual($('#inc').textContent, '1', 'with handlers that work');
 assert.deepStrictEqual(reported, []);
 JS
 
+same_as_server 'values: a value declared in the condition', <<'LYNP';
+    my $names = { 1 => 'one', 3 => 'three' };
+    my $label = 'none';
+    if (my $name = $names->{$n}) { $label = "is $name"; } elsif ($n == 2) { $label = 'two'; }
+    return <p>{$label}</p>;
+LYNP
+
+same_as_server 'values: a value declared in the condition, before a return', <<'LYNP';
+    my $names = { 1 => 'one', 3 => 'three' };
+    if (my $name = $names->{$n}) { return <b>{$name}</b>; }
+    return <p>none for {$n}</p>;
+LYNP
+
+same_as_server 'values: a block of its own', <<'LYNP';
+    my $label = 'zero';
+    {
+        my $word = 'some';
+        $label = "$word $n" if $n > 1;
+    }
+    return <p>{$label}</p>;
+LYNP
+
+same_as_server 'values: several declared or set at once', <<'LYNP';
+    my ($a1, $b1) = ($n * 2, "n$n");
+    my ($c1, $d1) = ('c', 'd');
+    if ($n > 1) { ($c1, $d1) = ($b1, $a1); }
+    return <p title={$c1}>{$a1} {$b1} {$c1} {$d1}</p>;
+LYNP
+
+same_as_server 'values: comments and quotes with braces in them', <<'LYNP';
+    my $label = '{zero';    # it's a "comment" with a { and an if (
+    if ($n > 1) {
+        # } not the end
+        $label = "big } \"$n\" ";
+    }
+    return <p>{$label}</p>;
+LYNP
+
+same_as_server 'Page->title(undef) leaves the title', <<'LYNP';
+    Page->title('Few');
+    Page->title($n > 1 ? "Many: $n" : undef);
+    return <p>{$n}</p>;
+LYNP
+
+same_as_server 'Page->title of a value that can be undef', <<'LYNP';
+    my $title;
+    $title = "Three" if $n == 3;
+    Page->title($title);
+    return <p>{$n}</p>;
+LYNP
+
+same_as_server 'a component the browser renders calls subs of the file', <<'LYNP', <<'MORE';
+    return <div><Price v={$n} />{map { <Price v={$_} /> } (1, $n)}</div>;
+LYNP
+sub twice($v) { return $v * 2; }
+sub money($v) { return '$' . twice($v) . '.00'; }
+sub Price($v = 0) {
+    my $text = money($v);
+    return $v > 2 ? <b>{$text}</b> : <i>{$text}</i>;
+}
+MORE
+
+same_as_server 'fragments in markup that follows state', <<'LYNP';
+    return <div><><i>{$n}</i> and <><b>{$n + 1}</b></></>{$n > 1 ? <><u>a</u>{$n}</> : <></>}</div>;
+LYNP
+
+same_as_server 'conditions: several tests of a list, a text and a number', <<'LYNP';
+    my $rows = [ map { { id => $_ } } 1 .. $n ];
+    my $text = 'x' x $n;
+    my @out;
+    @out = ('some') if @$rows && length($text) > 1;
+    my $k = scalar(@$rows) == 3 ? 'three' : defined($rows->[0]) ? 'has one' : 'empty';
+    my $z = $text eq 'xx' || !@{$rows} ? 'yes' : 'no';
+    if (!$text) { $k .= ''; $k = 'no text'; }
+    return <p>{join('+', @out)} {$k} {$z}</p>;
+LYNP
+
+same_as_server 'a permission in markup the browser renders', <<'LYNP';
+    my $what = 'nobody.has.this';
+    return <ul>{map { <li><b permission="nobody.has.this">{$_}</b><i permission={$what}>{$n}</i>{$_ * $n}</li> } 1 .. 2}</ul>;
+LYNP
+
 # ---------------------------------------------------------------------------------------------------------------
 # The page's title, head and redirect
 # ---------------------------------------------------------------------------------------------------------------

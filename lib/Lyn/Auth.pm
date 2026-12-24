@@ -304,15 +304,21 @@ sub impersonatable_accounts ($class, $limit = 50) {
         splice(@rows, int($limit)) if @rows > int($limit);
         return \@rows;
     }
-    require Lyn::Db;
-    my $table = $class->table_name;
-    return [] unless Lyn::Db->has_connection && Lyn::Db->has_table($table);
-    my $id_col = $class->id_column;
-    my $rows = eval {
-        Lyn::Db->table($table)->order_by($id_col, 'ASC')->limit(int($limit))->get;
-    };
+    my $rows = $class->_ask_accounts(sub ($table) { $table->order_by($class->id_column, 'ASC')->limit(int($limit))->get });
     return [] unless ref($rows) eq 'ARRAY';
     return [ map { $class->_without_password($_) } grep { ref($_) eq 'HASH' } @$rows ];
+}
+
+# What $ask->($query) finds in the users table, or undef: there is none, or it can't answer that (no such column, a text
+# where PostgreSQL wants a number). Dies when the database can't be read, which doesn't mean that nobody has an account.
+sub _ask_accounts ($class, $ask) {
+    require Lyn::Db;
+    return undef unless Lyn::Db->has_connection && Lyn::Db->connection->find_table($class->table_name);
+    my $found = eval { [ $ask->(Lyn::Db->table($class->table_name)) ] };
+    return $found->[0] if $found;
+    my $err = $@;
+    die $err unless eval { Lyn::Db->table($class->table_name)->limit(1)->get; 1 };
+    return undef;
 }
 
 sub _without_password ($class, $row) {
@@ -321,7 +327,8 @@ sub _without_password ($class, $row) {
     return \%copy;
 }
 
-# One account by id, or by email when no id is given (`id => 7`, `email => 'a@example.com'`), or undef.
+# One account by id, or by email when no id is given (`id => 7`, `email => 'a@example.com'`), or undef. Dies when the
+# database can't be read.
 sub find_account ($class, %by) {
     my ($col, $val) = defined($by{id}) ? ($class->id_column, $by{id}) : ('email', $by{email});
     return undef if !defined($val) || ref($val) || !length($val) || length($val) > 255;
@@ -333,12 +340,7 @@ sub find_account ($class, %by) {
         }
         return undef;
     }
-    require Lyn::Db;
-    my $row = eval {
-        Lyn::Db->has_connection && Lyn::Db->has_table($class->table_name)
-            ? Lyn::Db->table($class->table_name)->where($col, $val)->first
-            : undef;
-    };
+    my $row = $class->_ask_accounts(sub ($table) { $table->where($col, $val)->first });
     return ref($row) eq 'HASH' ? $class->_without_password($row) : undef;
 }
 

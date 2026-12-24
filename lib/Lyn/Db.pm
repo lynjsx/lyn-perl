@@ -463,7 +463,14 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 
-my %ALLOWED_OPS = map { $_ => 1 } ('=', '!=', '<>', '<', '<=', '>', '>=', 'LIKE', 'IN');
+my @COMPARISONS = ('=', '!=', '<>', '<', '<=', '>', '>=');
+
+# The operator as SQL has it. One that isn't there is an error: read as "=", a delete would remove other rows than meant
+sub _op ($self, $op, @allowed) {
+    my $sql = uc(($op // '') =~ s/\A\s+|\s+\z//gr) =~ s/\s+/ /gr;
+    return $sql if grep { $sql eq $_ } @allowed;
+    die 'Lyn::Db: unknown operator "' . substr($op // '', 0, 20) . '", use one of: ' . CORE::join(' ', @allowed) . "\n";
+}
 
 sub new ($class, $conn, $table) {
     return bless {
@@ -505,7 +512,7 @@ sub where_not_null ($self, $col) { push @{ $self->{wheres} }, $self->_qi($col) .
 
 # CORE::join('users', 'notes.user_id', '=', 'users.id'), left_join(...): columns on both sides, never values
 sub join ($self, $table, $left, $op, $right, $type = 'INNER') {
-    $op = '=' unless $op =~ /\A(?:=|!=|<>|<|<=|>|>=)\z/;
+    $op = $self->_op($op, @COMPARISONS);
     push @{ $self->{joins} }, "$type JOIN " . $self->{conn}->quote_ident($table) . ' ON ' . $self->_qi($left) . " $op " . $self->_qi($right);
     return $self;
 }
@@ -515,8 +522,7 @@ sub group_by ($self, @cols) { push @{ $self->{groups} }, map { $self->_qi($_) } 
 
 # having('COUNT(*)', '>', 2), having('SUM(total)', '>=', 100), or having('alias', '>', 1)
 sub having ($self, $expr, $op, $val) {
-    $op = uc($op);
-    $op = '=' unless $ALLOWED_OPS{$op} && $op ne 'IN';
+    $op = $self->_op($op, @COMPARISONS, 'LIKE', 'NOT LIKE');
     my $lhs = $expr =~ /\A\s*(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[\w.]+)\s*\)\s*\z/i ? uc($1) . '(' . ($2 eq '*' ? '*' : $self->_qi($2)) . ')'
             : $self->_qi($expr);
     push @{ $self->{havings} }, "$lhs $op ?";
@@ -544,15 +550,15 @@ sub where ($self, $col, $op_or_val, @rest) {
         push @{ $self->{wheres} }, $self->_qi($col) . ' = ?';
         push @{ $self->{params} }, $op_or_val;
     } else {
-        my $op  = uc($op_or_val);
-        $op     = '=' unless $ALLOWED_OPS{$op};
+        my $op  = $self->_op($op_or_val, @COMPARISONS, 'LIKE', 'NOT LIKE', 'IN', 'NOT IN');
         my $val = $rest[0];
-        if ($op eq 'IN' && ref($val) eq 'ARRAY') {
+        if ($op =~ /IN\z/) {
+            $val = [$val] if ref($val) ne 'ARRAY';
             if (!@$val) {
-                push @{ $self->{wheres} }, '1 = 0';
+                push @{ $self->{wheres} }, $op eq 'IN' ? '1 = 0' : '1 = 1';
             } else {
                 my $qs = CORE::join(', ', map { '?' } @$val);
-                push @{ $self->{wheres} }, $self->_qi($col) . " IN ($qs)";
+                push @{ $self->{wheres} }, $self->_qi($col) . " $op ($qs)";
                 push @{ $self->{params} }, @$val;
             }
         } else {
@@ -606,7 +612,10 @@ sub with ($self, @names) {
     push @{ $self->{eager} }, @names;
     return $self;
 }
-sub first ($self) { $self->limit(1)->get->[0] }
+sub first ($self) {
+    my $q = bless { %$self, limit => 1 }, ref($self);    # on a copy: the query itself can still update or delete
+    return $q->get->[0];
+}
 
 sub count ($self) {
     my $sql = @{ $self->{groups} } ? 'SELECT COUNT(*) AS cnt FROM (SELECT 1 AS x' . $self->_from_sql . ') lyn_groups'
@@ -680,11 +689,21 @@ sub insert ($self, $attrs) {
     return defined($id) && length($id) ? ($id =~ /\A\d+\z/ ? int($id) : $id) : undef;
 }
 
-sub update ($self, $attrs) {
-    return $self->{conn}->execute($self->_update_sql($attrs));
+# An UPDATE or DELETE has only the where conditions: a limit, offset, join or group left out without a word would
+# change every matching row.
+sub _only_wheres ($self, $method) {
+    my $part = @{ $self->{joins} } ? 'join' : @{ $self->{groups} } ? 'group_by' : @{ $self->{havings} } ? 'having'
+        : defined $self->{limit} ? 'limit' : defined $self->{offset} ? 'offset' : return;
+    die "Lyn::Db: $method() can't follow $part(), which it would leave out: pick the rows first, for example "
+        . "my \$ids = \$query->pluck('id'), then where_in('id', \$ids)->$method\n";
 }
 
-sub _update_sql ($self, $attrs) {
+sub update ($self, $attrs) {
+    return $self->{conn}->execute($self->_update_sql($attrs, 'update'));
+}
+
+sub _update_sql ($self, $attrs, $method) {
+    $self->_only_wheres($method);
     my @keys = sort keys %$attrs;
     my $sets = CORE::join(', ', map { $self->{conn}->quote_ident($_) . ' = ?' } @keys);
     my @vals = map { $attrs->{$_} } @keys;
@@ -694,16 +713,18 @@ sub _update_sql ($self, $attrs) {
 
 # update(), and how many rows it changed (undef: the driver doesn't say)
 sub update_count ($self, $attrs) {
-    return $self->{conn}->affect($self->_update_sql($attrs));
+    return $self->{conn}->affect($self->_update_sql($attrs, 'update_count'));
 }
 
 sub delete_rows ($self) {
+    $self->_only_wheres('delete_rows');
     my $sql = 'DELETE FROM ' . $self->{conn}->quote_ident($self->{table}) . $self->_where_sql;
     return $self->{conn}->execute($sql, $self->{params});
 }
 
 # delete_rows(), and how many rows it deleted (undef: the driver doesn't say)
 sub delete_count ($self) {
+    $self->_only_wheres('delete_count');
     my $sql = 'DELETE FROM ' . $self->{conn}->quote_ident($self->{table}) . $self->_where_sql;
     return $self->{conn}->affect($sql, $self->{params});
 }

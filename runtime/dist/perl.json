@@ -37,6 +37,8 @@
   "neg": "neg(r){if(\"string\"==typeof r&&\"\"!==r){if(/^[A-Za-z_]/.test(r))return\"-\"+r;if(\"-\"===r[0]&&!numPrefix(r))return\"+\"+r.slice(1)}return-toNum(r)}",
   "at": "at(l,n){if(!Array.isArray(l))return null!=l?l[pl.pk(n)]??null:null;let r=Math.trunc(toNum(n));return r<0&&(r+=l.length),r>=0&&r<l.length?l[r]??null:null}",
   "ix": "ix(r,t){let a=Math.trunc(toNum(t));if(a<0&&Array.isArray(r)&&(a+=r.length),a<0)throw new Error(\"Modification of non-creatable array value attempted, subscript \"+a);return a}",
+  "hv": "hv(r){if(null!==r&&\"object\"==typeof r&&!Array.isArray(r))return r;if(Array.isArray(r))throw new Error(\"Not a HASH reference: {key} = ... needs a hash, and this is an array: write ->[0] = ..., or push\");throw new Error(null==r?\"Can't use an undefined value as a HASH reference: make it {} first\":\"Can't use string (\\\"\"+toStr(r)+'\") as a HASH ref')}",
+  "av": "av(r){if(Array.isArray(r)||null!==r&&\"object\"==typeof r&&!isHash(r))return r;if(isHash(r))throw new Error(\"Not an ARRAY reference: [index] = ... needs an array, and this is a hash: write ->{key} = ...\");throw new Error(null==r?\"Can't use an undefined value as an ARRAY reference: make it [] first\":\"Can't use string (\\\"\"+toStr(r)+'\") as an ARRAY ref')}",
   "defined": "defined:d=>null!=d?1:\"\"",
   "pk": "pk(o){const t=toStr(o);return\"__proto__\"===t||\"constructor\"===t||\"prototype\"===t?\"\\0\"+t:t}",
   "ref": "ref:r=>Array.isArray(r)?\"ARRAY\":null!==r&&\"object\"==typeof r?\"HASH\":\"function\"==typeof r?\"CODE\":\"\"",
@@ -58,7 +60,7 @@
   "scalar": "scalar:a=>Array.isArray(a)?a.length:isHash(a)?Object.keys(a).length:a",
   "keys": "keys:a=>Array.isArray(a)?a.map((a,r)=>r):isHash(a)?php.ownKeys(a):[]",
   "values": "values:a=>Array.isArray(a)?a.slice():isHash(a)?php.ownKeys(a).map(s=>a[s]):[]",
-  "delete": "delete(l,n){if(Array.isArray(l)){const r=pl.ix(l,n);if(r>=l.length)return null;const t=l[r]??null;return r===l.length-1?l.length=r:l[r]=null,t}if(!isHash(l))return null;const r=pl.pk(n);if(!Object.prototype.hasOwnProperty.call(l,r))return null;const t=l[r];return php.delKey(l,r),t}",
+  "delete": "delete(r,l,n){if(\"hash\"===n&&Array.isArray(r)&&pl.hv(r),\"array\"===n&&isHash(r)&&pl.av(r),Array.isArray(r)){const n=pl.ix(r,l);if(n>=r.length)return null;const t=r[n]??null;return n===r.length-1?r.length=n:r[n]=null,t}if(!isHash(r))return null;const t=pl.pk(l);if(!Object.prototype.hasOwnProperty.call(r,t))return null;const e=r[t];return php.delKey(r,t),e}",
   "exists": "exists:(p,s)=>isHash(p)&&Object.prototype.hasOwnProperty.call(p,pl.pk(s))?1:\"\"",
   "map": "map:(a,r)=>Array.isArray(a)?a.map((a,m)=>r(a,m)):[]",
   "grep": "grep:(r,a)=>Array.isArray(r)?r.filter((r,t)=>pl.truthy(a(r,t))):[]",
@@ -172,6 +174,13 @@
   "ix": [
    "toNum"
   ],
+  "hv": [
+   "toStr"
+  ],
+  "av": [
+   "isHash",
+   "toStr"
+  ],
   "defined": [],
   "pk": [
    "toStr"
@@ -247,6 +256,8 @@
    "isHash"
   ],
   "delete": [
+   "hv",
+   "av",
    "ix",
    "pk",
    "isHash"

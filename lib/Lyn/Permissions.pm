@@ -1483,9 +1483,11 @@ sub _slugify ($text) {
 }
 
 sub _map_sub_line_ranges ($code) {
+    require Lyn::Compiler::Analyzer;
     my @out;
-    while ($code =~ /\bsub\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*\{/g) {
-        my ($name, $at) = ($1, $-[1]);
+    while ($code =~ /(?:^|[;{}])[ \t]*(?=sub\s+[A-Za-z_])/mg) {
+        my $at = pos($code);
+        my ($name) = Lyn::Compiler::Analyzer::_sub_head(substr($code, $at)) or next;
         push @out, { name => $name, line => 1 + (() = substr($code, 0, $at) =~ /\n/g) };
     }
     return \@out;

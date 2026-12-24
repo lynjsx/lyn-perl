@@ -270,6 +270,18 @@
       if (n < 0) throw new Error('Modification of non-creatable array value attempted, subscript ' + n);
       return n;
     },
+    // The hash or the array that `$h->{k} = ...` and `$a->[i] = ...` write into. The browser's own objects
+    // (`$e->{target}{value} = ''`) take keys as well.
+    hv(h) {
+      if (h !== null && typeof h === 'object' && !Array.isArray(h)) return h;
+      if (Array.isArray(h)) throw new Error('Not a HASH reference: {key} = ... needs a hash, and this is an array: write ->[0] = ..., or push');
+      throw new Error((h === null || h === undefined ? "Can't use an undefined value as a HASH reference: make it {} first" : 'Can\'t use string ("' + toStr(h) + '") as a HASH ref'));
+    },
+    av(a) {
+      if (Array.isArray(a) || (a !== null && typeof a === 'object' && !isHash(a))) return a;
+      if (isHash(a)) throw new Error('Not an ARRAY reference: [index] = ... needs an array, and this is a hash: write ->{key} = ...');
+      throw new Error((a === null || a === undefined ? "Can't use an undefined value as an ARRAY reference: make it [] first" : 'Can\'t use string ("' + toStr(a) + '") as an ARRAY ref'));
+    },
     defined(v) {
       return v !== null && v !== undefined ? 1 : '';
     },
@@ -510,7 +522,9 @@
       return isHash(h) ? php.ownKeys(h).map((k) => h[k]) : [];
     },
     // `delete $h->{k}`: the key out (keeping the others' order), its value returned; `delete $a->[i]` undefs it
-    delete(h, k) {
+    delete(h, k, kind) {
+      if (kind === 'hash' && Array.isArray(h)) pl.hv(h);
+      if (kind === 'array' && isHash(h)) pl.av(h);
       if (Array.isArray(h)) {
         const i = pl.ix(h, k);
         if (i >= h.length) return null;

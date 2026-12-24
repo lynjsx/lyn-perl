@@ -387,8 +387,12 @@ sub _cmd_cache ($class, @argv) {
 sub _cmd_clear ($class, @argv) {
     my $dir  = shift @argv // '.';
     my $proj = Lyn::Project->new(Lyn::Config->load($dir));
-    $proj->clear_cache;
-    print "Cleared cache at " . $proj->config->cache_dir . "\n";
+    if (!eval { $proj->clear_cache; 1 }) {
+        print STDERR $@;
+        return 1;
+    }
+    my $path = $proj->config->cache_dir;
+    print "Cleared cache at $path" . (-d $path && !-l $path ? q{ (files that aren't Lyn's stay)} : '') . "\n";
     return 0;
 }
 

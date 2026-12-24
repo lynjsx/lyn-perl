@@ -82,6 +82,7 @@ sub new ($class, %opts) {
         components_dir => $at->($opts{components_dir} // $opts{components} // File::Spec->catdir($sources[0], 'components')),
         public_dir     => $at->($opts{public_dir} // $opts{public} // 'public'),
         cache_dir      => $at->($opts{cache_dir}  // $opts{cache}  // '.lyn-cache'),
+        cache_written  => $opts{cache_dir}  // $opts{cache}  // '.lyn-cache',
         migrations_dir => $at->($opts{migrations_dir} // $opts{migrations} // File::Spec->catdir('database', 'migrations')),
         database   => defined($opts{database}) && length($opts{database}) ? $at->($opts{database}) : undef,
         bootstrap  => undef,
@@ -347,6 +348,8 @@ sub migrations_dir ($self) { $self->{migrations_dir} }
 sub database ($self)   { $self->{database} }
 sub public_dir ($self) { $self->{public_dir} }
 sub cache_dir ($self)  { $self->{cache_dir} }
+# As lyn.json has it, for messages
+sub cache_as_written ($self) { $self->{cache_written} }
 sub bootstrap ($self)  { $self->{bootstrap} }
 sub navigation ($self) { $self->{navigation} }
 sub dev ($self)        { $self->{dev} }

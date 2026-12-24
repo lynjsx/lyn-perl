@@ -35,7 +35,18 @@ sub sh ($command) {
     my $code = system("($command) >'$ROOT/.out' 2>'$ROOT/.err'");
     return ($code >> 8, slurp("$ROOT/.out"), slurp("$ROOT/.err"));
 }
-sub lynp (@argv) { return sh(join ' ', map { "'" . s/'/'\\''/gr . "'" } $^X, $BIN, @argv) }
+# (what bin/lynp does, in a child of this process: it is quicker, and its lines are measured)
+sub lynp (@argv) {
+    my $pid = fork // die $!;
+    if (!$pid) {
+        open STDOUT, '>', "$ROOT/.out" or die $!;
+        open STDERR, '>', "$ROOT/.err" or die $!;
+        $0 = $BIN;
+        exit Lyn::Cli->main(@argv);
+    }
+    waitpid $pid, 0;
+    return ($? >> 8, slurp("$ROOT/.out"), slurp("$ROOT/.err"));
+}
 sub fails ($like, @argv) {
     my ($code, $out, $err) = lynp(@argv);
     is($code, 1, join(' ', 'lynp', @argv) . ' ends with 1');

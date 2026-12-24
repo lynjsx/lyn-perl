@@ -185,7 +185,7 @@ subtest 'Cli commands, flags, errors, and wrappers' => sub {
 
     ($rc, $out, $warn) = _capture_out(sub { Lyn::Cli->run('no-such-cmd') });
     is($rc, 1, 'unknown command rc=1');
-    like($warn, qr/Unknown lynp command/, 'unknown command warns');
+    like($warn, qr/lynp has no command no-such-cmd/, 'unknown command warns');
 
     ($rc, $out, $warn) = _capture_out(sub { Lyn::Cli->run('new') });
     is($rc, 1, 'new without dir rc=1');
@@ -266,13 +266,8 @@ LYNP
             return { id => '1' } if $calls == 1;
             die "__STOP_QUEUE__\n";
         };
-        my $err;
-        ($rc, $out, $warn) = _capture_out(sub {
-            eval { Lyn::Cli->run('queue:work', $dir) };
-            $err = $@;
-            return 0;
-        });
-        like($err, qr/__STOP_QUEUE__/, 'queue:work loop ran and stopped cleanly');
+        ($rc, $out, $warn) = _capture_out(sub { Lyn::Cli->run('queue:work', $dir) });
+        like($warn, qr/__STOP_QUEUE__/, 'queue:work loop ran and stopped cleanly');
         like($out, qr/queue worker started/, 'queue:work printed banner');
     }
 
@@ -304,7 +299,7 @@ LYNP
     ($rc, $out, $warn) = _capture_out(sub { Lyn::Cli->run('make:crud', 'Widget', $dir, '--force') });
     is($rc, 0, 'make:crud with broken bootstrap still succeeds');
     like($warn, qr/could not run.*bootstrap\.pl/s, 'make:crud warns on broken bootstrap.pl');
-    like($warn, qr/no columns found for table/, 'make:crud warns when guessing placeholder fields');
+    like($warn, qr/the fields are examples/, 'make:crud warns when guessing placeholder fields');
 
     # check with diagnostics in both text and github formats
     open my $badfh, '>', "$dir/ui/pages/broken.lynp" or die $!;

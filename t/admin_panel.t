@@ -7,6 +7,7 @@ no warnings 'experimental::signatures';
 
 use Encode qw(decode);
 use Test::More;
+BEGIN { plan skip_all => 'needs the sqlite3 command-line tool' unless grep { -x "$_/sqlite3" } split /:/, $ENV{PATH} // '' }
 use FindBin qw($RealBin);
 use File::Path qw(make_path);
 use File::Temp qw(tempdir);

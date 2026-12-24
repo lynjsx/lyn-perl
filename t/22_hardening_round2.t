@@ -4,6 +4,7 @@ use warnings;
 use feature 'signatures';
 no warnings 'experimental::signatures';
 use Test::More;
+BEGIN { plan skip_all => 'needs the sqlite3 command-line tool' unless grep { -x "$_/sqlite3" } split /:/, $ENV{PATH} // '' }
 use File::Temp qw(tempdir);
 use FindBin;
 use JSON::PP qw(decode_json encode_json);
@@ -611,7 +612,7 @@ check 'H-43 nothing is written through a dangling symlink, or over an existing a
     Lyn::Cli->run('new', "$d/app");
     select $old;
     open $fh, '<', "$d/app/lyn.json"; is(scalar(<$fh>), 'mine', 'lynp new keeps the lyn.json that is there');
-    ok(-f "$d/app/app.psgi", 'and adds what is missing');
+    ok(!-e "$d/app/app.psgi", 'and adds nothing to it');
 };
 
 # ------------------------------------------------------------------------------------------------ compiler

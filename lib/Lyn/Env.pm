@@ -115,6 +115,11 @@ sub bool ($class, $key, $default = 0) {
 # `prodution`), and the log says so once.
 my $DEVELOPMENT = qr/\A(?:dev(?:elopment)?|local|test(?:ing)?)\z/i;
 
+# An app that `lynp build` compiled was built for a server: without any word about where it runs, that is production.
+# (plackup's PLACK_ENV=development is its default, nobody's word.) `lynp serve` is where one develops, also after a build.
+my $BUILT = 0;
+sub built ($class, $yes) { $BUILT = $yes ? 1 : 0; return }
+
 sub is_production ($class = __PACKAGE__) {
     for my $key (qw(LYN_ENV APP_ENV)) {
         my $val = _stage($key);
@@ -128,6 +133,7 @@ sub is_production ($class = __PACKAGE__) {
     my $plack = lc($ENV{PLACK_ENV} // '');
     return 1 if $plack eq 'deployment' || $plack eq 'production';
     return 1 if lc($ENV{MOJO_MODE} // '') eq 'production';
+    return 1 if $BUILT && !grep { length _stage($_) } qw(LYN_ENV APP_ENV);
     return 0;
 }
 

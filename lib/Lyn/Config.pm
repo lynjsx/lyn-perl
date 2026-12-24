@@ -6,6 +6,9 @@ use feature 'signatures';
 no warnings 'experimental::signatures';
 
 use B ();
+use Cwd ();
+use File::Basename ();
+use File::Find ();
 use File::Spec;
 use JSON::PP ();
 use Scalar::Util qw(blessed);
@@ -94,7 +97,7 @@ sub new ($class, %opts) {
         admin         => defined($opts{admin})  ? ($opts{admin}  ? 1 : 0) : $dev,
         rpc_path   => $opts{rpc_path}   // '/_lyn/rpc',
         live_path  => $opts{live_path}  // '/_lyn/live',
-        title      => $opts{title}      // $opts{name} // 'Lyn Perl App',
+        title      => $opts{title}      // $opts{name},
         port       => $opts{port}       // 8080,
         host       => $opts{host}       // '127.0.0.1',
         # Request hardening limits
@@ -162,10 +165,43 @@ sub load ($class, $dir = '.', %overrides) {
     %opts = (%opts, _read_file($json_path)) if -f $json_path;
     # Explicit overrides win over lyn.json and feed the derived defaults (e.g. `studio` follows `dev`)
     $opts{$_} = $overrides{$_} for keys %overrides;
+    Lyn::Env->built(_was_built($root, $opts{cache_dir} // $opts{cache} // '.lyn-cache'));
     my $self = $class->new(%opts);
     $self->{_loaded_from} = [ $dir, {%overrides} ];
     $self->_say_once;
     return $self;
+}
+
+# Whether `lynp build` compiled this app, and neither `lynp serve` runs it nor its .env says where it is (app/boot.pl reads
+# that file only later)
+our $DEV_SERVER = 0;
+sub _was_built ($root, $cache) {
+    return 0 if $DEV_SERVER;
+    my $dir = File::Spec->file_name_is_absolute($cache) ? $cache : File::Spec->catfile($root, $cache);
+    opendir my $dh, $dir or return 0;
+    return 0 unless grep { /\ALyn_Compiled_M_[0-9]+_[0-9a-f]+\.pm\z/ } readdir $dh;
+    open my $env, '<:raw', File::Spec->catfile($root, '.env') or return 1;
+    return (grep { /\A\s*(?:export\s+)?(?:LYN_ENV|APP_ENV)\s*=\s*\S/ } <$env>) ? 0 : 1;
+}
+
+# The app's folder: $dir, or the nearest one above it with a lyn.json. An app from before lyn.json, or one whose app.psgi
+# says it all, is where its files are. undef when there is no app.
+sub find_root ($class, $dir) {
+    my $at = Cwd::realpath($dir) // return undef;
+    return $dir if -f File::Spec->catfile($at, 'lyn.json');
+    return $dir if grep { -f File::Spec->catfile($at, split m{/}) } qw(app.psgi app/boot.pl bootstrap.pl);
+    return $dir if grep { -d "$at/$_" && _holds_source("$at/$_") } qw(ui);
+    while ((my $up = File::Basename::dirname($at)) ne $at) {
+        $at = $up;
+        return $at if -f File::Spec->catfile($at, 'lyn.json');
+    }
+    return undef;
+}
+
+sub _holds_source ($dir) {
+    my $found = 0;
+    File::Find::find({ no_chdir => 1, wanted => sub { $found = 1 if !$found && Lyn::SourceFile->is($_) && -f } }, $dir);
+    return $found;
 }
 
 # What lyn.json sets, as options of new(). A wrong key is left out and named in `problems` (docs/project-structure.md).
@@ -355,7 +391,14 @@ sub studio ($self)     { $self->{studio} }
 sub admin ($self)      { $self->{admin} }
 sub rpc_path ($self)   { $self->{rpc_path} }
 sub live_path ($self)  { $self->{live_path} }
-sub title ($self)      { $self->{title} }
+# The <title> of a page that sets none: lyn.json's name, or .env's APP_NAME, or the folder's name
+sub title ($self) {
+    my $title = $self->{title} // Lyn::Env->get('APP_NAME');
+    return $title if defined $title && $title =~ /\S/;
+    my $folder = File::Basename::basename($self->{root});
+    utf8::decode($folder);
+    return $folder;
+}
 sub port ($self)       { $self->{port} }
 sub host ($self)       { $self->{host} }
 sub studio_remote ($self)     { $self->{studio_remote} }

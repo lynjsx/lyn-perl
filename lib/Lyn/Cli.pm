@@ -7,6 +7,9 @@ no warnings 'experimental::signatures';
 
 use Lyn::SourceFile;
 use File::Spec;
+use Cwd ();
+use Encode ();
+use File::Basename ();
 use File::Path qw(make_path);
 use Scalar::Util ();
 use JSON::PP qw(encode_json);
@@ -14,6 +17,8 @@ use JSON::PP qw(encode_json);
 use Lyn;
 use Lyn::Config;
 use Lyn::Project;
+use Lyn::Db;
+use Lyn::Db::NewMigration;
 use Lyn::Http::App;
 use Lyn::Http::DevServer;
 use Lyn::Compiler::FileCompiler;
@@ -23,132 +28,192 @@ use Lyn::Ui::Scaffold;
 use POSIX ();
 
 # What bin/lynp runs: a command's exit code. A problem is one line on STDERR, and 1.
-sub main ($class, @argv) { return $class->_or_say(sub { $class->run(@argv) }) }
+sub main ($class, @argv) { return $class->run(@argv) }
+sub run ($class, @argv)  { return $class->_or_say(sub { $class->_run(@argv) }) }
 
 sub _or_say ($class, $call) {
     my $rc = eval { $call->() };
     return $rc if defined $rc;
-    warn 'Error: ' . ("$@" =~ s/\s+\z//r) . "\n";
+    my $why = "$@" =~ s/\s+\z//r;
+    warn +($why =~ /\AUsage: / ? '' : 'Error: ') . "$why\n";
     return 1;
 }
 
-sub run ($class, @argv) {
-    my $cmd = shift @argv // 'help';
+# Every command: [name, what follows it, its options (a name that ends in = takes a value), what it does]. An option that
+# isn't here is refused, and so is an argument too many.
+my @COMMANDS = (
+    [ 'new',              '<folder>',           [qw(default minimal api saas preset= ext=)],       "Make an app: with sign-in and a dashboard, or --minimal, --api, --saas (projects and\nsettings). --ext=lpl names its source files .lpl" ],
+    [ 'serve',            '[folder]',           [qw(port= host= split= only=)],            "Run the app where you develop, with Lyn Studio and the Admin Console" ],
+    [ 'check',            '[folder]',           [qw(format= json)],                       'Compile and check all .lynp and .lpl files (--format=text|json|github)' ],
+    [ 'build',            '[folder]',           [],                                       'Check the app and compile it into .lyn-cache/ for a server (also: cache)' ],
+    [ 'clear',            '[folder]',           [],                                       'Delete what build and serve wrote into .lyn-cache/' ],
+    [ 'list',             '[folder]',           [qw(json)],                               'List pages, JSON endpoints and server functions' ],
+    [ 'compile',          '<file.lynp>',        [qw(js)],                                 'Print the Perl (or with --js the JavaScript) of a file' ],
+    [ 'migrate',          '[folder]',           [],                                       'Run the migrations that have not run yet' ],
+    [ 'migrate:rollback', '[folder]',           [qw(steps=)],                             'Undo the last batch (or the last N: --steps=N)' ],
+    [ 'migrate:status',   '[folder]',           [],                                       'List the migrations and whether they ran' ],
+    [ 'make:page',        '<path> [folder]',    [],                                       'Create a page: about, or blog/[slug] for /blog/:slug' ],
+    [ 'make:component',   '<Name> [folder]',    [],                                       'Create ui/components/<Name>.lynp' ],
+    [ 'make:migration',   '<name> [folder]',    [],                                       'Create database/migrations/<time>_<name>.pl (create_notes, add_color_to_notes)' ],
+    [ 'make:model',       '<Model> [folder]',   [qw(migration force)],                    'Create app/<Model>.pm (--migration: and the migration of its table)' ],
+    [ 'make:crud',        '<Model> [folder]',   [qw(fields= virtual auth public force)],  "Create a page that lists, adds, changes and deletes a table's rows, and the migration\nof a new table: --fields=title:string,price:float,notes:text:nullable. Who is signed in\nmay open it (--public: everybody)" ],
+    [ 'ui:list',          '',                   [],                                       'List the components of the UI kit' ],
+    [ 'ui:add',           '<Component> [folder]', [qw(all force)],                        'Copy a component of the UI kit into ui/components/ (--all: every one)' ],
+    [ 'ui:export',        '<file.lynp>',        [qw(out= name= version= author= description= license= tags=)], 'Pack a component as a .lyn-ui.json file to share' ],
+    [ 'ui:install',       '<file.lyn-ui.json> [folder]', [qw(force)],                    'Install a shared component into ui/components/' ],
+    [ 'schedule:list',    '[folder]',           [],                                       'List the scheduled tasks and when they run next' ],
+    [ 'schedule:run',     '[folder]',           [qw(studio=)],                            'Run the tasks that are due' ],
+    [ 'schedule:work',    '[folder]',           [],                                       'Run due tasks every minute, without cron' ],
+    [ 'queue:work',       '[folder]',           [qw(once)],                               'Process queued jobs (--once: those there are)' ],
+    [ 'queue:status',     '[folder]',           [],                                       'Count the jobs by status' ],
+    [ 'queue:failed',     '[folder]',           [],                                       'List the failed jobs with their errors' ],
+    [ 'queue:retry',      '<id|all> [folder]',  [],                                       'Queue failed jobs again' ],
+    [ 'lsp',              '',                   [qw(stdio)],                              'Run the language server for editors' ],
+    [ 'version',          '',                   [],                                       'Print the version' ],
+    [ 'help',             '[command]',          [],                                       'Print this, or how a command is used' ],
+);
+my %COMMAND = map { $_->[0] => $_ } @COMMANDS;
+my %ALIAS   = (cache => 'build', dev => 'serve', '--version' => 'version', '-v' => 'version', '--help' => 'help', '-h' => 'help');
+my %SHORT   = (serve => { p => 'port', h => 'host' }, check => { f => 'format' });
 
-    return $class->_cmd_version()       if $cmd eq 'version' || $cmd eq '--version' || $cmd eq '-v';
-    return $class->_cmd_help()          if $cmd eq 'help'    || $cmd eq '--help'    || $cmd eq '-h';
-    return $class->_or_say(sub { $class->_cmd_new(@argv) })      if $cmd eq 'new';
-    return $class->_cmd_serve(@argv)    if $cmd eq 'serve';
-    return $class->_cmd_check(@argv)    if $cmd eq 'check';
-    return $class->_cmd_list(@argv)     if $cmd eq 'list';
-    return $class->_cmd_compile(@argv)  if $cmd eq 'compile';
-    return $class->_cmd_cache(@argv)        if $cmd eq 'cache';
-    return $class->_cmd_clear(@argv)        if $cmd eq 'clear';
-    return $class->_cmd_queue_work(@argv)   if $cmd eq 'queue:work';
-    return $class->_cmd_schedule_run(@argv) if $cmd eq 'schedule:run';
-    return $class->_cmd_schedule_work(@argv) if $cmd eq 'schedule:work';
-    return $class->_cmd_schedule_list(@argv) if $cmd eq 'schedule:list';
-    return $class->_cmd_queue_status(@argv)  if $cmd eq 'queue:status';
-    return $class->_cmd_queue_failed(@argv)  if $cmd eq 'queue:failed';
-    return $class->_cmd_queue_retry(@argv)   if $cmd eq 'queue:retry';
-    return $class->_cmd_lsp(@argv)          if $cmd eq 'lsp';
-    return $class->_or_say(sub { $class->_cmd_ui_list(@argv) })    if $cmd eq 'ui:list';
-    return $class->_or_say(sub { $class->_cmd_ui_add(@argv) })     if $cmd eq 'ui:add';
-    return $class->_or_say(sub { $class->_cmd_ui_export(@argv) })  if $cmd eq 'ui:export';
-    return $class->_or_say(sub { $class->_cmd_ui_install(@argv) }) if $cmd eq 'ui:install';
-    return $class->_or_say(sub { $class->_cmd_make_crud(@argv) })  if $cmd eq 'make:crud';
-    return $class->_or_say(sub { $class->_cmd_make_model(@argv) })       if $cmd eq 'make:model';
-    return $class->_or_say(sub { $class->_cmd_make_migration(@argv) })   if $cmd eq 'make:migration';
-    return $class->_or_say(sub { $class->_cmd_migrate(@argv) })          if $cmd eq 'migrate';
-    return $class->_or_say(sub { $class->_cmd_migrate_status(@argv) })   if $cmd eq 'migrate:status';
-    return $class->_or_say(sub { $class->_cmd_migrate_rollback(@argv) }) if $cmd eq 'migrate:rollback';
-
-    warn "Unknown lynp command: $cmd\n";
-    $class->_cmd_help();
-    return 1;
+sub _run ($class, @argv) {
+    my $said = shift @argv // 'help';
+    my $name = $ALIAS{$said} // $said;
+    my $command = $COMMAND{$name}
+        or die 'lynp has no command ' . _shown($said) . '. It has ' . join(', ', map { $_->[0] } @COMMANDS) . ": see lynp help\n";
+    return $class->_usage($command) if $name ne 'help' && grep { $_ eq '--help' } @argv;
+    my ($pos, $flags) = _arguments($command, @argv);
+    my $method = '_cmd_' . $name =~ tr/:/_/r;
+    return $class->$method($pos, $flags);
 }
 
-sub _cmd_version ($class) {
+# (arguments, { option => value }) of a command line, or it dies with what is wrong with it
+sub _arguments ($command, @argv) {
+    my ($name, $takes, $options) = @$command;
+    my %known = map { s/=\z//r => /=\z/ ? 1 : 0 } @$options;
+    my (@pos, %flags);
+    while (@argv) {
+        my $arg = shift @argv;
+        if ($arg eq '--') { push @pos, @argv; last }
+        if ($arg !~ /\A-./) { push @pos, $arg; next }
+        my ($option, $value) = $arg =~ /\A--?([^=]+)(?:=(.*))?\z/s;
+        $option = $SHORT{$name}{$option} // '' if defined $option && $arg !~ /\A--/;
+        die "lynp $name has no option " . _shown($arg =~ s/=.*//sr)
+            . (%known ? '. It has ' . join(', ', map { '--' . s/=\z//r } grep { $_ ne 'studio=' } @$options) : '') . ": see lynp help $name\n"
+            unless defined $option && exists $known{$option};
+        if ($known{$option}) {
+            $value //= shift @argv;
+            die "--$option needs a value: --$option=...\n" unless defined $value;
+        } elsif (defined $value) {
+            die "--$option takes no value\n";
+        }
+        $flags{$option} = $value // 1;
+    }
+    my $most = () = $takes =~ /[<\[]/g;
+    if ($name eq 'make:crud') {    # (name:string after the model is a field)
+        my @fields = grep { /\A\w+:/ && !/::/ } @pos[1 .. $#pos];
+        @pos = ($pos[0] // (), grep { !/\A\w+:/ || /::/ } @pos[1 .. $#pos]);
+        $flags{fields} = join ',', $flags{fields} // (), @fields if @fields;
+    }
+    die "lynp $name: " . _shown($pos[$most]) . " is one argument too many. Usage: lynp $name $takes\n" =~ s/ +$//r if @pos > $most;
+    return (\@pos, \%flags);
+}
+
+sub _shown ($text) { return $text =~ /\A[\w.:\/=\[\]+~-]{1,300}\z/ ? $text : "'" . (substr($text, 0, 300) =~ s/[^\x20-\x7e\x80-\xff]/?/gr) . "'" }
+
+sub _usage ($class, $command) {
+    my ($name, $takes, $options, $what) = @$command;
+    print "Usage: lynp $name" . join('', map { length ? " $_" : () } $takes, map { /\A(.*)=\z/ ? "[--$1=...]" : "[--$_]" } grep { $_ ne 'studio=' } @$options) . "\n\n$what\n";
+    return 0;
+}
+
+# A command that can't do anything without its first argument
+sub _needs ($command, $example) {
+    my ($name, $takes) = @{ $COMMAND{$command} };
+    die "Usage: lynp $name $takes   ($example)\n";
+}
+
+sub _cmd_version ($class, @) {
     print "lyn-perl v" . Lyn->version . " (Perl $^V)\n";
     return 0;
 }
 
-sub _cmd_help ($class) {
-    print <<'HELP';
-lynp — Lyn Perl (.lynp, .lpl) CLI
-
-Usage:
-  lynp new <dir> [--ext=lpl]             Scaffold a new zero-dep Lyn Perl app
-  lynp serve [dir] [--port N] [--host H] [--split=api|ui]  Start DevServer + Lyn Studio + Lyn Admin
-  lynp check [dir] [--format text|json|github]             Compile & check all .lynp and .lpl files
-  lynp list  [dir] [--json]                                List pages, JSON endpoints, and RPCs
-  lynp compile <file.lynp> [--js]                          Inspect compiled Perl or JS output
-  lynp cache [dir] / clear [dir]                           Pre-compile or clear .lyn-cache/
-  lynp queue:work [dir] [--once]                           Process durable background jobs
-  lynp queue:status [dir]                                  Count jobs by status
-  lynp queue:failed [dir]                                  List failed jobs with their errors
-  lynp queue:retry <id|all> [dir]                          Queue failed job(s) again
-  lynp schedule:run [dir]                                  Execute due cron scheduled tasks
-  lynp schedule:work [dir]                                 Run due tasks every minute, without system cron
-  lynp schedule:list [dir]                                 List scheduled tasks and their next run
-  lynp lsp                                                 Start built-in stdio LSP 3.17 server
-  lynp ui:list                                             List the built-in shareable UI components
-  lynp ui:add <Component> [dir] [--force]                  Copy a built-in component into ui/components/
-  lynp ui:export <file.lynp> [--out=F] [--name=N] [--version=V] [--author=A] [--description=D] [--tags=a,b]
-                                                           Package a component as a shareable .lyn-ui.json bundle
-  lynp ui:install <bundle.lyn-ui.json> [dir] [--force]     Install a shared bundle into ui/components/
-  lynp make:crud <Model> [dir] [--fields=title:string,price:float,notes:text:nullable] [--virtual] [--auth] [--force]
-                                                           Generate a database-backed CRUD page in ui/pages/
-  lynp make:model <Model> [dir] [--migration]              Create app/<Model>.pm (and the migration of its table)
-  lynp make:migration <name> [dir]                         Create database/migrations/<time>_<name>.pl
-  lynp migrate [dir]                                       Run the migrations not run yet
-  lynp migrate:status [dir]                                List the migrations and whether they ran
-  lynp migrate:rollback [dir] [--steps=N]                  Undo the last batch (or the last N)
-  lynp version                           Print version
-HELP
+sub _cmd_help ($class, $pos = [], @) {
+    if (defined $pos->[0]) {
+        my $command = $COMMAND{ $ALIAS{ $pos->[0] } // $pos->[0] } or die 'lynp has no command ' . _shown($pos->[0]) . ": see lynp help\n";
+        return $class->_usage($command);
+    }
+    print "lynp: the command line of Lyn Perl (.lynp and .lpl files)\n\nUsage:\n";
+    for my $command (@COMMANDS) {
+        my ($name, $takes, undef, $what) = @$command;
+        my ($first, @more) = split /\n/, $what;
+        printf "  lynp %-32s %s\n", "$name $takes", $first;
+        printf "  %-37s %s\n", '', $_ for @more;
+    }
+    print "\nThe options of a command: lynp help <command>. [folder] is the app's, and the one you are in without it.\n";
     return 0;
 }
 
-sub _cmd_new ($class, @argv) {
-    my ($ext) = map { /\A--ext=(.*)\z/s ? $1 : () } @argv;
-    my ($target, @more) = grep { !/\A--ext=/ } @argv;
-    unless (defined $target && length($target) && $target !~ /\A-/ && !@more) {
-        warn "Usage: lynp new <directory> [--ext=lynp|lpl]\n";
-        return 1;
-    }
+# The app that a command is for: its folder (the one given, or the one above it with a lyn.json). Without one nothing is
+# made: there is only something to say.
+sub _app_folder ($dir) {
+    $dir //= '.';
+    die 'There is no folder ' . _shown($dir) . "\n" unless -d $dir;
+    return Lyn::Config->find_root($dir)
+        // die 'There is no lyn.json in ' . Cwd::realpath($dir) . ' or above: ' . _command() . " new my-app makes an app\n";
+}
+
+sub _config ($dir) { return Lyn::Config->load(_app_folder($dir)) }
+
+# How a printed command names this program: lynp when that is what the shell finds by it, otherwise its path
+sub _command () {
+    my $me = Cwd::realpath($0) // '';
+    return 'lynp' unless File::Basename::basename($me) =~ /\Alynp/ && -x $me;
+    my ($found) = grep { -x $_ && !-d _ } map { "$_/lynp" } grep { length } split /:/, $ENV{PATH} // '';
+    return 'lynp' if defined $found && (Cwd::realpath($found) // '') eq $me;
+    return _quoted(File::Spec->rel2abs($0));
+}
+
+# A text as the shell takes it
+sub _quoted ($text) { return $text =~ m{\A[\w./~+][\w./~+-]*\z} ? $text : "'" . $text =~ s/'/'\\''/gr . "'" }
+
+sub _cmd_new ($class, $pos, $flags) {
+    my $target = $pos->[0] // _needs('new', 'lynp new my-app');
     require Lyn::Cli::NewApp;
-    my $app = Lyn::Cli::NewApp->create($target, $ext // Lyn::SourceFile->default_extension);
-    print "Created Lyn Perl app in $app->{root}\n";
+    my @asked = ((grep { $flags->{$_} } qw(default minimal api saas)), $flags->{preset} // ());
+    die 'One starter at a time: ' . join(' or ', map { "--$_" } @asked) . "\n" if @asked > 1;
+    my $app  = Lyn::Cli::NewApp->create($target, preset => $asked[0] // 'default', extension => $flags->{ext});
+    my $lynp = _command();
+    print 'Created the app ' . Encode::encode('UTF-8', $app->{name}) . " in $app->{root}\n";
     print "  + $_\n" for @{ $app->{created} };
-    print "Kept existing $_\n" for @{ $app->{kept} };
-    print 'Run: lynp serve ' . ($target =~ m{\A[\w./~+-]+\z} ? $target : "'" . $target =~ s/'/'\\''/gr . "'") . "\n";
+    print "\nNext steps:\n  cd " . _quoted($target =~ /\A-/ ? "./$target" : $target) . "\n";
+    print "  $lynp migrate\n" if $app->{migrates};
+    print "  $lynp serve\n";
+    print "  Open http://127.0.0.1:8080" . ($app->{preset} eq 'api' ? '/api/health' : '') . "\n";
+    print "  Lyn Studio, for developing: http://127.0.0.1:8080/_lyn/studio\n";
+    print "\nBefore that: the app's database needs the sqlite3 tool. " . Lyn::Db->sqlite_hint . ".\n" if $app->{migrates} && !Lyn::Db->has_sqlite_tool;
     return 0;
 }
 
-sub _cmd_serve ($class, @argv) {
-    my ($dir, $port, $host, $split) = ('.', undef, undef, undef);
-    while (@argv) {
-        my $a = shift @argv;
-        if ($a =~ /\A(?:--port|-p)(?:=(.*))?\z/s)       { $port  = $1 // shift @argv; }
-        elsif ($a =~ /\A(?:--host|-h)(?:=(.*))?\z/s)    { $host  = $1 // shift @argv; }
-        elsif ($a =~ /\A--(?:split|only)(?:=(.*))?\z/s) { $split = $1 // shift @argv; }
-        else                                            { $dir   = $a; }
-    }
+sub _cmd_serve ($class, $pos, $flags) {
+    my ($port, $host, $split) = ($flags->{port}, $flags->{host}, $flags->{split} // $flags->{only});
     die "--port must be a number from 1 to 65535 (or 0 for any free port)\n"
         if defined $port && ($port !~ /\A[0-9]{1,5}\z/ || $port > 65_535);
-    die "There is no folder $dir\n" unless -d $dir;
+    my $dir = _app_folder($pos->[0]);
+    local $Lyn::Config::DEV_SERVER = 1;    # (an app that was built is still one that is developed here)
     # Before the app is built: an `api` node reads its role to require signed calls (and a secret in production)
     if (defined $split) {
         $ENV{LYN_SPLIT_ROLE} = $split;
         print "Lyn Perl split service role: $split\n";
     }
     # The app's own app.psgi when it has one (its middleware, sessions...), otherwise the app as from_dir builds it
-    my ($app, $config) = _serve_app($dir);
+    my ($app, $config, $psgi) = _serve_app($dir);
     _keep_for_studio($config)->start if $config->dev && $config->studio && !$config->is_production;
     my $srv = Lyn::Http::DevServer->new(
         app   => $app,
         host  => $host // $config->host,
         port  => defined($port) ? int($port) : $config->port,
+        note  => defined $psgi ? "Lyn Perl: running $psgi\n" : undef,
         tools => [ $config->dev ? ($config->studio ? 'studio' : (), $config->admin ? 'admin' : ()) : () ],
     );
     $srv->run;
@@ -162,7 +227,7 @@ sub _keep_for_studio ($config) {
     return Lyn::Dev::ActivityStore->keep_in($config->cache_dir);
 }
 
-# (app, config) for `lynp serve`: app.psgi's answer (a PSGI app or a Lyn::Http::App) when the directory has one
+# (app, config, the app.psgi it is from) for `lynp serve`: app.psgi's answer (a PSGI app or a Lyn::Http::App) when the directory has one
 sub _serve_app ($dir) {
     my $psgi = File::Spec->rel2abs(File::Spec->catfile($dir, 'app.psgi'));
     unless (-f $psgi) {
@@ -171,7 +236,6 @@ sub _serve_app ($dir) {
     }
     open(my $file, '<', $psgi) or die "lynp serve: can't read $psgi: $!\n";
     close $file;
-    print "Lyn Perl: running $psgi\n";
     my $app = do {
         package main;
         local $0 = $psgi;
@@ -180,23 +244,17 @@ sub _serve_app ($dir) {
         $res;
     };
     if (ref($app) eq 'CODE') {
-        return ($app, Lyn::Config->load($dir));
+        return ($app, Lyn::Config->load($dir), $psgi);
     }
     if (Scalar::Util::blessed($app) && $app->isa('Lyn::Http::App')) {
-        return ($app, $app->config);
+        return ($app, $app->config, $psgi);
     }
     die "lynp serve: $psgi must return a PSGI app (Lyn::Http::App->from_dir(...)->to_psgi) or a Lyn::Http::App\n";
 }
 
-sub _cmd_queue_work ($class, @argv) {
-    my ($dir, $once) = ('.', 0);
-    while (@argv) {
-        my $a = shift @argv;
-        if ($a eq '--once') { $once = 1; }
-        else                { $dir = $a; }
-    }
-    _keep_for_studio(Lyn::Project->new(Lyn::Config->load($dir))->load->config);
-    if ($once) {
+sub _cmd_queue_work ($class, $pos, $flags) {
+    _keep_for_studio(Lyn::Project->new(_config($pos->[0]))->load->config);
+    if ($flags->{once}) {
         my $ran = Lyn::Queue->work_all;
         print 'Processed ' . scalar(@$ran) . " job(s).\n";
         return 0;
@@ -208,9 +266,8 @@ sub _cmd_queue_work ($class, @argv) {
     }
 }
 
-sub _cmd_schedule_work ($class, @argv) {
-    my $dir = shift @argv // '.';
-    _keep_for_studio(Lyn::Project->new(Lyn::Config->load($dir))->load->config);
+sub _cmd_schedule_work ($class, $pos, @) {
+    _keep_for_studio(Lyn::Project->new(_config($pos->[0]))->load->config);
     print "Lyn Perl scheduler started (Ctrl+C to stop)...\n";
     my $last = 0;
     while (1) {
@@ -224,10 +281,10 @@ sub _cmd_schedule_work ($class, @argv) {
     }
 }
 
-sub _cmd_schedule_list ($class, @argv) {
-    my $dir = shift @argv // '.';
-    Lyn::Project->new(Lyn::Config->load($dir))->load;
+sub _cmd_schedule_list ($class, $pos, @) {
+    Lyn::Project->new(_config($pos->[0]))->load;
     my $tasks = Lyn::Schedule->tasks;
+    if (!@$tasks) { print "No scheduled tasks.\n"; return 0 }
     print "Scheduled tasks (" . scalar(@$tasks) . "):\n";
     for my $t (@$tasks) {
         my $why  = Lyn::Schedule->problem_of($t);
@@ -239,41 +296,34 @@ sub _cmd_schedule_list ($class, @argv) {
     return 0;
 }
 
-sub _cmd_queue_status ($class, @argv) {
-    my $dir = shift @argv // '.';
-    Lyn::Project->new(Lyn::Config->load($dir))->load;
+sub _cmd_queue_status ($class, $pos, @) {
+    Lyn::Project->new(_config($pos->[0]))->load;
     Lyn::Queue->manager->_load_persisted if defined Lyn::Queue->manager->{storage_dir};
     my $s = Lyn::Queue->stats;
     printf "queued %d  running %d  completed %d  failed %d\n", @$s{qw(queued running completed failed)};
     return 0;
 }
 
-sub _cmd_queue_failed ($class, @argv) {
-    my $dir = shift @argv // '.';
-    Lyn::Project->new(Lyn::Config->load($dir))->load;
+sub _cmd_queue_failed ($class, $pos, @) {
+    Lyn::Project->new(_config($pos->[0]))->load;
     Lyn::Queue->manager->_load_persisted if defined Lyn::Queue->manager->{storage_dir};
     my $failed = [ sort { ($a->{created_at} // 0) <=> ($b->{created_at} // 0) } @{ Lyn::Queue->failed_jobs } ];
+    if (!@$failed) { print "No failed jobs.\n"; return 0 }
     print "Failed jobs (" . scalar(@$failed) . "):\n";
     printf "  %s  %-16s %d attempt(s)  %s\n", $_->{id}, $_->{name}, $_->{attempts}, $_->{error} // '' for @$failed;
     return 0;
 }
 
-sub _cmd_queue_retry ($class, @argv) {
-    my $id = shift @argv;
-    unless (defined $id) {
-        warn "Usage: lynp queue:retry <id|all> [dir]\n";
-        return 1;
-    }
-    my $dir = shift @argv // '.';
-    Lyn::Project->new(Lyn::Config->load($dir))->load;
+sub _cmd_queue_retry ($class, $pos, @) {
+    my $id = $pos->[0] // _needs('queue:retry', 'lynp queue:retry all');
+    Lyn::Project->new(_config($pos->[1]))->load;
     my $done = Lyn::Queue->retry($id);
     print @$done ? 'Queued again: ' . join(', ', @$done) . "\n" : "No failed job $id.\n";
     return @$done ? 0 : 1;
 }
 
-sub _cmd_schedule_run ($class, @argv) {
-    my ($pos, $flags) = _parse_flags(@argv);
-    my $dir = $pos->[0] // '.';
+sub _cmd_schedule_run ($class, $pos, $flags) {
+    my $dir = _app_folder($pos->[0]);
     # (Studio's Run now: one task, and where to write how it ended)
     if (defined $flags->{studio}) {
         require Lyn::Dev::TaskRuns;
@@ -291,15 +341,10 @@ sub _scheduled_project ($dir) {
     return $project;
 }
 
-sub _cmd_check ($class, @argv) {
-    my ($dir, $format) = ('.', 'text');
-    while (@argv) {
-        my $a = shift @argv;
-        if ($a eq '--format' || $a eq '-f') { $format = shift @argv; }
-        elsif ($a eq '--json')              { $format = 'json'; }
-        else                                { $dir = $a; }
-    }
-    my $proj = Lyn::Project->new(Lyn::Config->load($dir));
+sub _cmd_check ($class, $pos, $flags) {
+    my $format = $flags->{json} ? 'json' : $flags->{format} // 'text';
+    die "--format is text, json or github\n" unless $format =~ /\A(?:text|json|github)\z/;
+    my $proj = Lyn::Project->new(_config($pos->[0]));
     my $res  = $proj->check_all;
 
     if ($format eq 'json') {
@@ -323,21 +368,15 @@ sub _cmd_check ($class, @argv) {
     return $res->{ok} ? 0 : 1;
 }
 
-sub _cmd_list ($class, @argv) {
-    my ($dir, $as_json) = ('.', 0);
-    while (@argv) {
-        my $a = shift @argv;
-        if ($a eq '--json') { $as_json = 1; }
-        else                { $dir = $a; }
-    }
-    my $proj = Lyn::Project->new(Lyn::Config->load($dir))->load;
+sub _cmd_list ($class, $pos, $flags) {
+    my $proj = Lyn::Project->new(_config($pos->[0]))->load;
     my $data = {
         pages     => [ map { { pattern => $_->{pattern}, component => $_->{comp}, file => $_->{file} } } @{ $proj->page_routes } ],
         endpoints => [ map { { methods => $_->{methods}, pattern => $_->{pattern}, fn => $_->{name} } } @{ $proj->endpoints } ],
         rpcs      => [ map { { name => $_->{name}, file => $_->{file}, line => $_->{line}, callers => $_->{callers} } }
             @{ $proj->server_registry->callable } ],
     };
-    if ($as_json) {
+    if ($flags->{json}) {
         print encode_json($data) . "\n";
         return 0;
     }
@@ -353,20 +392,12 @@ sub _cmd_list ($class, @argv) {
     return 0;
 }
 
-sub _cmd_compile ($class, @argv) {
-    my ($file, $show_js) = (undef, 0);
-    while (@argv) {
-        my $a = shift @argv;
-        if ($a eq '--js') { $show_js = 1; }
-        else              { $file = $a; }
-    }
-    unless (defined $file && -f $file) {
-        warn "Usage: lynp compile <file.lynp> [--js]\n";
-        return 1;
-    }
+sub _cmd_compile ($class, $pos, $flags) {
+    my $file = $pos->[0] // _needs('compile', 'lynp compile ui/pages/index.lynp --js');
+    die 'There is no file ' . _shown($file) . "\n" unless -f $file;
     my $c = Lyn::Compiler::FileCompiler->compile_file($file);
     binmode(STDOUT, ':encoding(UTF-8)');
-    if ($show_js) {
+    if ($flags->{js}) {
         print $c->{js_browser_fn};
         print $c->{js_components}{$_} for sort keys %{ $c->{js_components} };
     } else {
@@ -375,65 +406,50 @@ sub _cmd_compile ($class, @argv) {
     return 0;
 }
 
-sub _cmd_cache ($class, @argv) {
-    my $dir  = shift @argv // '.';
-    my $proj = Lyn::Project->new(Lyn::Config->load($dir))->load;
+sub _cmd_build ($class, $pos, @) {
+    my $proj = Lyn::Project->new(_config($pos->[0]))->load;
     die "nothing was cached: put lyn.json right first\n" if @{ $proj->config->problems };    # (named already)
     my $n    = $proj->write_cache;
     print "Cached $n compiled file(s) into " . $proj->config->cache_dir . "\n";
+    print "It is built for a server: without LYN_ENV or APP_ENV it runs in production there (Starman, plackup and the like).\n";
     return 0;
 }
 
-sub _cmd_clear ($class, @argv) {
-    my $dir  = shift @argv // '.';
-    my $proj = Lyn::Project->new(Lyn::Config->load($dir));
+sub _cmd_clear ($class, $pos, @) {
+    my $proj = Lyn::Project->new(_config($pos->[0]));
     $proj->clear_cache;
     print "Cleared cache at " . $proj->config->cache_dir . "\n";
     return 0;
 }
 
-sub _cmd_lsp ($class, @argv) {
+sub _cmd_lsp ($class, @) {
     Lyn::Lsp::Server->new->run;
     return 0;
 }
 
-sub _parse_flags (@argv) {
-    my (@pos, %flags);
-    for my $a (@argv) {
-        if ($a =~ /\A--([A-Za-z][\w-]*)=(.*)\z/s) { $flags{$1} = $2; }
-        elsif ($a =~ /\A--([A-Za-z][\w-]*)\z/)   { $flags{$1} = 1; }
-        else                                      { push @pos, $a; }
-    }
-    return (\@pos, \%flags);
-}
-
-sub _cmd_ui_list ($class, @argv) {
+sub _cmd_ui_list ($class, @) {
     binmode(STDOUT, ':encoding(UTF-8)');
     print "Shareable Lyn Perl UI Components:\n\n";
     for my $item (@{ Lyn::Ui::UiKit->catalog }) {
         printf "  %-14s v%-6s %s\n", $item->{name}, $item->{version}, $item->{description};
         print '  ' . (' ' x 22) . 'Tags: ' . join(', ', @{ $item->{tags} }) . "\n\n";
     }
-    print "Install into your project: lynp ui:add <Component> [dir]\n";
+    print "Install into your project: lynp ui:add <Component> [dir], or lynp ui:add --all\n";
     print "Export your own to share:  lynp ui:export <file.lynp> [--out=dist/ui/Name.lyn-ui.json]\n";
     print "Install a shared bundle:   lynp ui:install <bundle.lyn-ui.json> [dir]\n";
     return 0;
 }
 
-sub _cmd_make_crud ($class, @argv) {
-    my ($pos, $flags) = _parse_flags(@argv);
-    my $model = $pos->[0];
-    unless (defined $model && length $model) {
-        warn "Usage: lynp make:crud <Model> [dir] [--fields=title:string,price:float,notes:text:nullable] [--virtual] [--auth] [--force]\n";
-        return 1;
-    }
-    my $config = Lyn::Config->load($pos->[1] // '.');
+sub _cmd_make_crud ($class, $pos, $flags) {
+    my $model  = $pos->[0] // _needs('make:crud', 'lynp make:crud Product --fields=name:string,price:float');
+    die "--auth and --public: only one of them\n" if $flags->{auth} && $flags->{public};
+    my $config = _config($pos->[1]);
     my $pages  = $config->pages_dir // die "this project has no pages folder (\"pages\": false in lyn.json)\n";
     my $fields = defined($flags->{fields}) ? Lyn::Ui::Scaffold->parse_fields($flags->{fields}) : undef;
 
     # The app as it runs: its database (without --fields the columns come from there), and the names it has already
     my $project = Lyn::Project->new($config);
-    if (!eval { $project->load; 1 }) {
+    if (!eval { local $Lyn::Db::Migrator::HELD = 'all'; $project->load; 1 }) {
         my $why = "$@" =~ s/\s+\z//r;
         warn "Warning: could not run the app" . ($fields && @$fields ? '' : " to read the table's columns") . ":\n  $why\n";
         undef $project;
@@ -444,59 +460,90 @@ sub _cmd_make_crud ($class, @argv) {
         pages_dir => $pages,
         fields    => $fields,
         virtual   => $flags->{virtual},
-        auth      => $flags->{auth},
+        auth      => !$flags->{public},
+        public    => $flags->{public},
         overwrite => $flags->{force},
         extension => $config->extension,
         project   => $project,
+        migrations_dir => $config->migrations_dir,
     );
     print "Generated CRUD page: $res->{path}\n";
+    print "Migration: $res->{migration}\n" if defined $res->{migration};
     print "  Route:     $res->{route}\n";
     print "  Component: $res->{component}\n";
     print "  Table:     $res->{table}\n";
     print "  Fields:    " . join(', ', map { "$_->{name}:$_->{type}" . ($_->{options} ? "(" . join("|", @{ $_->{options} }) . ")" : "") . ($_->{required} ? '' : ' (optional)') } @{ $res->{fields} }) . "\n";
     print "  Mode:      " . ($flags->{virtual} ? 'VirtualList (up to 500 rows, rendered as you scroll)' : 'Paginated table (search, sort and paging in SQL)') . "\n";
-    print "  Access:    " . ($flags->{auth} ? 'signed-in users only (auth())' : 'anyone who can open the page (add --auth to require sign-in)') . "\n";
-    if ($res->{guessed_fields}) {
-        warn "\nWarning: no columns found for table '$res->{table}', so the page uses placeholder fields (name, status).\n"
-           . "  Create the table first (lynp make:migration, lynp migrate), then run again with --force,\n"
-           . "  or list the fields yourself: lynp make:crud $model --fields=title:string,done:bool --force\n";
-    }
+    warn "Warning: the fields are examples (name, status), as the table '$res->{table}' isn't there and --fields wasn't given.\n"
+       . "  With your own: lynp make:crud $model --fields=title:string,done:bool --force\n" if $res->{guessed_fields};
+    my ($lynp, $here) = (_command(), 'http://127.0.0.1:' . $config->port);
+    print "\nNext steps:\n";
+    print "  $lynp migrate\n" if $res->{migrates};
+    print "  $lynp serve\n  Open $here$res->{route}\n\n";
+    print _who_may_open($res, $config, $here);
     return 0;
 }
 
-# (migrator, migrations folder) of the app in $dir, connected the way it connects: by app/boot.pl or lyn.json's database
-sub _migrator ($dir) {
-    my $config = Lyn::Config->load($dir // '.');
-    my $proj = Lyn::Project->new($config);
-    $proj->_use_app_lib;
-    $proj->_run_bootstrap;
+# Who may open the page that was made, and how one gets in
+sub _who_may_open ($res, $config, $here) {
+    return "Everybody may open the page and change its rows (--public).\n" if !$res->{auth};
+    my $admins = $res->{auth} eq 'admin';
+    my $who    = $admins ? 'Only an account with the role admin may open the page' : 'Whoever is signed in may open the page and change its rows';
+    my %page   = map { $_ => 1 } grep { my $name = $_; grep { -f File::Spec->catfile($config->pages_dir, "$name.$_") } Lyn::SourceFile->extensions } qw(login register);
+    my $login  = $config->login_path // ($page{login} ? '/login' : undef);
+    return "$who, and this app has no sign-in: add one (docs/auth-and-middleware.md, or see the starter of `lynp new`), or run this again with --public --force.\n"
+        unless defined $login;
+    my $in = $page{register} ? "sign up at $here/register" : "sign in at $here$login";
+    return "$who: $in.\n" unless $admins;
+    my $sql = "UPDATE users SET role = 'admin' WHERE email = 'you\@example.com'";
+    my $how = defined $config->database && !Lyn::Env->get('DB_DSN')
+        ? 'sqlite3 ' . _quoted(File::Spec->abs2rel($config->database)) . qq( "$sql") : "$sql;   (in the app's database)";
+    return "$who: $in, then give your account the role:\n  $how\n";
+}
+
+# The app's config, and the app itself without its pages: what app/boot.pl sets up. It may migrate when the app is
+# served; here that waits ($held: see Lyn::Db::Migrator).
+sub _boot ($dir, $held) {
+    my $config = _config($dir);
+    my $proj   = Lyn::Project->new($config);
     require Lyn::Db;
+    $proj->_use_app_lib;
+    local $Lyn::Db::Migrator::HELD = $held;
+    if (!eval { $proj->_run_bootstrap; 1 }) {
+        my $why = $@;
+        # (it may read a table that these migrations make: with a database the command can go on)
+        die $why unless eval { Lyn::Db->has_connection };
+    }
+    return $config;
+}
+
+# (migrator, migrations folder) of the app in $dir, connected the way it connects: by app/boot.pl or lyn.json's database
+sub _migrator ($dir, $held = 'all') {
+    my $config = _boot($dir, $held);
     die "no database: set \"database\" in lyn.json (\"database/app.sqlite\"), or connect one in app/boot.pl\n"
         unless Lyn::Db->has_connection;
     return (Lyn::Db::Migrator->new, $config->migrations_dir);
 }
 
-sub _cmd_migrate ($class, @argv) {
-    my ($pos) = _parse_flags(@argv);
-    my ($m, $path) = _migrator($pos->[0]);
+sub _cmd_migrate ($class, $pos, @) {
+    my ($m, $path) = _migrator($pos->[0], 'folder');
     my $ran = $m->migrate($path);
     print "Migrated: $_\n" for @$ran;
     print "Nothing to migrate.\n" unless @$ran;
     return 0;
 }
 
-sub _cmd_migrate_status ($class, @argv) {
-    my ($pos) = _parse_flags(@argv);
+sub _cmd_migrate_status ($class, $pos, @) {
     my ($m, $path) = _migrator($pos->[0]);
     my $list = $m->status($path);
+    if (!@$list) { print "No migrations.\n"; return 0 }
     print "Migrations (" . scalar(@$list) . "):\n";
     printf "  %-8s %s%s\n", $_->{ran} ? "batch $_->{batch}" : 'pending', $_->{name}, $_->{missing} ? '  (its file is gone)' : ''
         for @$list;
     return 0;
 }
 
-sub _cmd_migrate_rollback ($class, @argv) {
-    my ($pos, $flags) = _parse_flags(@argv);
+sub _cmd_migrate_rollback ($class, $pos, $flags) {
     my $steps = $flags->{steps} // 1;
     die "--steps must be a number from 1\n" unless $steps =~ /\A[1-9]\d{0,5}\z/;
     my ($m, $path) = _migrator($pos->[0]);
@@ -506,63 +553,65 @@ sub _cmd_migrate_rollback ($class, @argv) {
     return 0;
 }
 
-sub _cmd_make_migration ($class, @argv) {
-    my ($pos) = _parse_flags(@argv);
-    my $name = $pos->[0];
-    unless (defined $name && $name =~ /\A[A-Za-z]\w*\z/) {
-        warn "Usage: lynp make:migration <name> [dir]   (create_notes, add_due_date_to_notes)\n";
-        return 1;
-    }
-    print 'Created ' . _make_migration(Lyn::Config->load($pos->[1] // '.'), $name) . "\n";
+sub _cmd_make_migration ($class, $pos, @) {
+    my $name = $pos->[0] // '';
+    _needs('make:migration', 'create_notes, add_due_date_to_notes') unless $name =~ /\A[A-Za-z]\w*\z/;
+    print 'Created ' . Lyn::Db::NewMigration->write(_config($pos->[1])->migrations_dir, $name) . "\n";
     return 0;
 }
 
-sub _make_migration ($config, $name) {
-    my $dir = $config->migrations_dir;
-    make_path($dir);
-    my ($up, $down);
-    if ($name =~ /\Acreate_(\w+?)(?:_table)?\z/i) {
-        ($up, $down) = (<<"UP", "\$schema->drop_if_exists('$1');");
-\$schema->create('$1', sub (\$t) {
-            \$t->id;
-            \$t->string('title');
-            \$t->timestamps;
-        });
-UP
-    } elsif ($name =~ /\Aadd_(\w+)_to_(\w+?)(?:_table)?\z/i) {
-        ($up, $down) = ("\$schema->table('$2', sub (\$t) { \$t->string('$1')->nullable; });", "\$schema->table('$2', sub (\$t) { \$t->drop_column('$1'); });");
-    } else {
-        ($up, $down) = ("\$schema->raw('...');", "\$schema->raw('...');");
-    }
-    chomp $up;
-    my $path = File::Spec->catfile($dir, POSIX::strftime('%Y_%m_%d_%H%M%S', localtime) . "_$name.pl");
-    die "$path exists already\n" if -e $path;
-    _write($path, <<"MIGRATION");
-use strict;
-use warnings;
-use feature 'signatures';
-no warnings 'experimental::signatures';
+# blog/[slug] is ui/pages/blog/[slug].lynp, the page of /blog/:slug
+sub _cmd_make_page ($class, $pos, @) {
+    my $path = ($pos->[0] // _needs('make:page', 'lynp make:page about')) =~ s{\A/+|/+\z}{}gr;
+    $path =~ s/\.\w+\z// if Lyn::SourceFile->is($path);
+    my @parts = split m{/}, $path, -1;
+    die "A page's path has letters, digits, - and _ between its slashes, or [name] for a value: about, blog/[slug]\n"
+        if !@parts || grep { !/\A(?:[A-Za-z0-9][\w-]*|\[[A-Za-z_]\w*\])\z/ } @parts;
+    my $config = _config($pos->[1]);
+    my $pages  = $config->pages_dir // die "this project has no pages folder (\"pages\": false in lyn.json)\n";
+    my @values = map { /\A\[(\w+)\]\z/ ? $1 : () } @parts;
+    my $name   = join('', map { ucfirst } grep { length } split /[^A-Za-z0-9]+/, $path) . 'Page';
+    $name = "Page$name" if $name =~ /\A\d/;
+    my $title  = join ' ', map { ucfirst } split /[^A-Za-z0-9]+/, $parts[-1] =~ s/\A\[|\]\z//gr;
+    my $file   = Lyn::SourceFile->target($pages, $path, $config->extension);
+    my $params = join ', ', map { "\$$_ = ''" } @values;
+    my $shown  = @values ? "\n            <p>" . join(' ', map { "{\$$_}" } @values) . '</p>' : '';
+    Lyn::Ui::UiKit::write_new($file, <<"LYNP", 0, 'Page');
+sub $name($params) {
+    Page->title('$title');
 
-return {
-    up => sub (\$schema, \$db) {
-        $up
-    },
-    down => sub (\$schema, \$db) {
-        $down
-    },
-};
-MIGRATION
-    return $path;
+    return (
+        <section>
+            <h1>$title</h1>$shown
+        </section>
+    );
+}
+LYNP
+    print "Created $file\n";
+    print 'Its address: ' . ('/' . $path =~ s/\[(\w+)\]/:$1/gr) . "\n";
+    return 0;
 }
 
-sub _cmd_make_model ($class, @argv) {
-    my ($pos, $flags) = _parse_flags(@argv);
-    my $model = $pos->[0];
-    unless (defined $model && $model =~ /\A[A-Z]\w*(?:::[A-Z]\w*)*\z/) {
-        warn "Usage: lynp make:model <Model> [dir] [--migration]   (Note, App::Note)\n";
-        return 1;
-    }
-    my $config = Lyn::Config->load($pos->[1] // '.');
+sub _cmd_make_component ($class, $pos, @) {
+    my $name = $pos->[0] // _needs('make:component', 'lynp make:component PriceTag');
+    die "A component's name begins with a capital letter and has letters and digits: PriceTag\n" unless $name =~ /\A[A-Z][A-Za-z0-9]*\z/;
+    my $config = _config($pos->[1]);
+    my $there  = _components($config)->{$name};
+    die "There is a component $name already, in $there\n" if defined $there;
+    my $file = Lyn::SourceFile->target($config->components_dir, $name, $config->extension);
+    Lyn::Ui::UiKit::write_new($file, <<"LYNP", 0, 'Component');
+sub $name(\$children = '') {
+    return <div>{\$children}</div>;
+}
+LYNP
+    print "Created $file\nUse it: <$name>...</$name>\n";
+    return 0;
+}
+
+sub _cmd_make_model ($class, $pos, $flags) {
+    my $model = $pos->[0] // '';
+    _needs('make:model', 'Note, App::Note') unless $model =~ /\A[A-Z]\w*(?:::[A-Z]\w*)*\z/;
+    my $config = _config($pos->[1]);
     my @parts  = split /::/, $model;
     my $table  = Lyn::Ui::Scaffold::_snake(Lyn::Ui::Scaffold::_pluralize($parts[-1]));
     # In app/, or in lib/ where an older app has its modules
@@ -587,31 +636,27 @@ sub live_channel { '$table' }       # live('$table', ...) refreshes after every 
 1;
 MODEL
     print "Created $file\n";
-    print 'Created ' . _make_migration($config, "create_$table") . "\n" if $flags->{migration};
+    print 'Created ' . Lyn::Db::NewMigration->write($config->migrations_dir, "create_$table") . "\n" if $flags->{migration};
     print "Use it: use $model; $model->all\n";
     return 0;
 }
 
-sub _cmd_ui_add ($class, @argv) {
-    my ($pos, $flags) = _parse_flags(@argv);
-    my $name = $pos->[0];
-    unless (defined $name) {
-        warn "Usage: lynp ui:add <Component> [dir] [--force]\n";
-        return 1;
+sub _cmd_ui_add ($class, $pos, $flags) {
+    my @names = $flags->{all} ? map { $_->{name} } @{ Lyn::Ui::UiKit->catalog } : ($pos->[0] // _needs('ui:add', 'lynp ui:add DataTable, or lynp ui:add --all'));
+    die "--all takes no component\n" if @$pos > ($flags->{all} ? 1 : 2);
+    my $config = _config($pos->[ $flags->{all} ? 0 : 1 ]);
+    my $dir    = Lyn::Ui::UiKit->components_dir($config);
+    for my $name (@names) {
+        my $path = eval { Lyn::Ui::UiKit->add($name, $dir, overwrite => $flags->{force}, extension => $config->extension) };
+        if (defined $path) { print "Added UI component: $path\n"; next }
+        die $@ unless $flags->{all} && $@ =~ /already exists/;    # (--all brings those that are missing)
+        print "Kept $name, which is there already\n";
     }
-    my $config = Lyn::Config->load($pos->[1] // '.');
-    my $path = Lyn::Ui::UiKit->add($name, Lyn::Ui::UiKit->components_dir($config), overwrite => $flags->{force}, extension => $config->extension);
-    print "Added UI component: $path\n";
     return 0;
 }
 
-sub _cmd_ui_export ($class, @argv) {
-    my ($pos, $flags) = _parse_flags(@argv);
-    my $file = $pos->[0];
-    unless (defined $file) {
-        warn "Usage: lynp ui:export <file.lynp> [--out=path.lyn-ui.json] [--name=N] [--version=1.0.0] [--author=A] [--description=D] [--tags=a,b]\n";
-        return 1;
-    }
+sub _cmd_ui_export ($class, $pos, $flags) {
+    my $file = $pos->[0] // _needs('ui:export', 'lynp ui:export ui/components/Tag.lynp --author=Ada');
     my $name = $flags->{name} // Lyn::SourceFile->name($file);
     my $out  = $flags->{out} // File::Spec->catfile('dist', 'ui', "$name.lyn-ui.json");
     my %meta = (name => $name, out => $out);
@@ -623,14 +668,9 @@ sub _cmd_ui_export ($class, @argv) {
     return 0;
 }
 
-sub _cmd_ui_install ($class, @argv) {
-    my ($pos, $flags) = _parse_flags(@argv);
-    my $bundle = $pos->[0];
-    unless (defined $bundle) {
-        warn "Usage: lynp ui:install <bundle.lyn-ui.json> [dir] [--force]\n";
-        return 1;
-    }
-    my $config = Lyn::Config->load($pos->[1] // '.');
+sub _cmd_ui_install ($class, $pos, $flags) {
+    my $bundle = $pos->[0] // _needs('ui:install', 'lynp ui:install Tag.lyn-ui.json');
+    my $config = _config($pos->[1]);
     my $path   = Lyn::Ui::UiKit->install($bundle, Lyn::Ui::UiKit->components_dir($config),
         overwrite => $flags->{force}, extension => $config->extension, components => [ keys %{ _components($config) } ]);
     print "Installed UI component: $path\n";

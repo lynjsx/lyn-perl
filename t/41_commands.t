@@ -44,11 +44,13 @@ subtest 'help, version, a typo' => sub {
     my ($help) = ran(0, qr/Usage:/, 'help');
     ran(0, qr/Usage:/, $_) for '--help', '-h';
     is((lynp())[1], $help, 'nothing at all is help');
-    ran(1, qr/\AUnknown lynp command: sevre\n/, 'sevre');
+    ran(1, qr/\AError: lynp has no command sevre\. It has new, serve, .*: see lynp help\n\z/, 'sevre');
     # Every command the help names is one, and the other way round
-    my %named = map { $_ => 1 } $help =~ /(?:^  lynp |\/ )([a-z]+(?::[a-z]+)?)/mg;
-    my %known = map { $_ => 1 } slurp("$RealBin/../lib/Lyn/Cli.pm") =~ /if \$cmd eq '([a-z][a-z:]*)'/g;
-    is_deeply([ sort keys %named ], [ sort grep { $_ ne 'help' } keys %known ], 'help names them all');
+    my %named = map { $_ => 1 } $help =~ /^  lynp ([a-z]+(?::[a-z]+)?)/mg;
+    my %known = map { tr/_/:/r => 1 } slurp("$RealBin/../lib/Lyn/Cli.pm") =~ /^sub _cmd_([a-z_]+) /mg;
+    is_deeply([ sort keys %named ], [ sort keys %known ], 'help names them all');
+    ran(0, qr/\AUsage: lynp \Q$_\E/, $_, '--help'), ran(0, qr/\AUsage: lynp \Q$_\E/, 'help', $_) for grep { $_ ne 'help' } keys %named;
+    ran(1, qr/\AError: lynp has no command nope: see lynp help/, 'help', 'nope');
 };
 
 subtest 'check, list, compile, cache, clear' => sub {
@@ -68,7 +70,8 @@ LYNP
     is_deeply([ map { $_->{name} } @{ JSON::PP->new->utf8->decode($json)->{rpcs} } ], ['save'], 'JSON');
     ran(0, qr/sub Home/, 'compile', "$dir/ui/pages/index.lynp");
     ran(0, qr/Home/, 'compile', '--js', "$dir/ui/pages/index.lynp");
-    ran(1, qr/\AUsage: lynp compile/, 'compile', @$_) for [], ["$dir/none.lynp"];
+    ran(1, qr/\AUsage: lynp compile/, 'compile');
+    ran(1, qr/\AError: There is no file \S+none\.lynp$/, 'compile', "$dir/none.lynp");
     ran(0, qr/\ACached 2 compiled/, 'cache', $dir);
     ok(scalar(() = glob "$dir/.lyn-cache/*"), 'files');
     ran(0, qr/\ACleared cache/, 'clear', $dir);
@@ -184,11 +187,11 @@ subtest 'make and migrate' => sub {
     ran(0, qr/batch 1 +\S+_create_categories  \(its file is gone\)/, 'migrate:status', $dir);
     ran(1, qr/--steps must be a number from 1/, 'migrate:rollback', $dir, "--steps=$_") for '0', '-1', 'x', '9999999';
 
-    ($out) = ran(0, qr{Generated CRUD page: \S+/ui/pages/tasks\S*\n  Route:     /tasks\n}, 'make:crud', 'Task', $dir, '--fields=title:string,done:bool,kind:select:nullable');
+    ($out) = ran(0, qr{Generated CRUD page: \S+/ui/pages/tasks\S*\nMigration: \S+_create_tasks\.pl\n  Route:     /tasks\n}, 'make:crud', 'Task', $dir, '--fields=title:string,done:bool,kind:enum(a|b):nullable');
     ran(1, qr/\AError: .*(?:exists|--force)/, 'make:crud', 'Task', $dir, '--fields=title');
-    ran(0, qr/VirtualList.*signed-in users only/s, 'make:crud', 'Task', $dir, '--fields=title', '--virtual', '--auth', '--force');
+    ran(0, qr/VirtualList.*Whoever is signed in may open the page/s, 'make:crud', 'Task', $dir, '--fields=title', '--virtual', '--auth', '--force');
     my (undef, $err) = ran(0, qr/Generated/, 'make:crud', 'Ghost', $dir);
-    like($err, qr/Warning: no columns found for table 'ghosts'/, 'placeholders are said to be');
+    like($err, qr/Warning: the fields are examples \(name, status\), as the table 'ghosts' isn't there/, 'placeholders are said to be');
     spew("$dir/app/boot.pl", "die \"boot fails\\n\";\n");
     (undef, $err) = ran(0, qr/Generated/, 'make:crud', 'Later', $dir, '--fields=title');
     like($err, qr/Warning: could not run the app:\n  .*boot fails/, 'an app that does not start');
@@ -200,7 +203,7 @@ subtest 'serve' => sub {
     # (the server itself: t/37, t/38) What `lynp serve` starts, by app.psgi or by the folder
     no warnings 'redefine';
     my @started;
-    local *Lyn::Http::DevServer::run = sub ($self, %) { push @started, $self; return };
+    local *Lyn::Http::DevServer::run = sub ($self, %) { push @started, $self; print $self->{note} // ''; return };
     my $dir = app_dir('lyn.json' => '{"port": 8123, "host": "127.0.0.1"}', 'ui/pages/index.lynp' => $PAGE);
     ran(0, qr/\A\z/, 'serve', $dir);
     is_deeply([ @{ $started[-1] }{qw(host port)}, $started[-1]{tools} ], [ '127.0.0.1', 8123, [ 'studio', 'admin' ] ], 'as lyn.json says');

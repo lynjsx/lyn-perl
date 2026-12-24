@@ -42,14 +42,17 @@ sub spew ($path, $content) {
 
 # ---------------------------------------------------------------- --fields parsing
 subtest 'parse_fields' => sub {
-    my $f = Lyn::Ui::Scaffold->parse_fields(' title:string , price:float, notes:text:nullable,id:int,done:bool,title:int,bad-name!:email,weird:blob, :int ');
+    my $f = Lyn::Ui::Scaffold->parse_fields(' title:string , price:float, notes:text:nullable,id:int,done:bool,title:int,bad-name!:email,weird, :int ');
     is_deeply([ map { $_->{name} } @$f ], [qw(title price notes done badname weird)], 'names kept in order; id, duplicates and blanks skipped');
     is($f->[0]{type}, 'string', 'string');
     is($f->[1]{type}, 'float',  'float');
     is($f->[2]{required}, 0,     ':nullable makes a field optional');
     is($f->[0]{required}, 1,     'fields are required by default');
     is($f->[4]{type}, 'email',   'punctuation is stripped from a name');
-    is($f->[5]{type}, 'string',  'an unknown type falls back to string');
+    is($f->[5]{type}, 'string',  'no type is string');
+    ok(!eval { Lyn::Ui::Scaffold->parse_fields($_->[0]); 1 }, "refused: $_->[0]") && like($@, $_->[1], 'by name')
+        for [ 'weird:blob', qr/\AUnknown field type 'blob' for weird\. There are string, .* and enum/ ],
+            [ 'a:string:optional', qr/\AUnknown option 'optional' for a: only :nullable/ ], [ 'a:string:nullable:x', qr/Unknown option/ ];
     is(Lyn::Ui::Scaffold->parse_fields('created_at:string,first_name')->[0]{label}, 'First Name', 'timestamps skipped; labels are title case; type defaults to string');
     is_deeply(Lyn::Ui::Scaffold->parse_fields(''), [], 'empty spec');
 };
@@ -208,17 +211,18 @@ SKIP: {
         ($rc, $out, $err) = run_cli('make:crud', 'Task', $dir);
         is($rc, 1, 'second run refuses to overwrite');
         like($err, qr/--force/, 'mentions --force');
-        ($rc) = run_cli('make:crud', 'Task', $dir, '--force');
+        ($rc) = run_cli('make:crud', 'Task', $dir, '--force', '--public');
         is($rc, 0, '--force overwrites');
+        like($out = (run_cli('make:crud', 'Task', $dir, '--force', '--public'))[1], qr/^Everybody may open the page/m, '--public says so');
 
         ($rc, $out, $err) = run_cli('make:crud', 'Secret', $dir, '--auth', '--virtual');
         is($rc, 0, 'make:crud Secret --auth --virtual') or diag $err;
-        like($out, qr/signed-in users only/, 'access line');
+        like($out, qr/Whoever is signed in may open the page/, 'access line');
 
         ($rc, $out, $err) = run_cli('make:crud', 'User', $dir);
         is($rc, 0, 'make:crud User') or diag $err;
         like(slurp("$dir/ui/pages/users.lynp"), qr/# Left out, as they hold secrets or rights: password_hash \(can't be empty\), remember_token, otp_code, role, is_admin, permissions\.\n    # A new row needs .* save_user\(\)/, 'says what it leaves out');
-        unlike($out, qr/password_hash|role/, 'and takes none of them as a field');
+        unlike($out =~ s/^Only an account with the role admin.*//msr, qr/password_hash|role/, 'and takes none of them as a field');
         ($rc, $out, $err) = run_cli('make:crud', 'Vault', $dir);
         is($rc, 1, 'a table of nothing else is refused');
         like($err, qr/hold secrets or rights by their names \(secret, salt\): name the ones/, 'with the way out');
@@ -269,6 +273,9 @@ SKIP: {
 
         # Secrets, and columns that decide who may do what, are neither shown nor sent nor written
         my $hidden = qr/HASH-1|TOKEN-1|OTP-1|owner|all\.of\.it/;
+        $t->get('/users')->assert_status(401);    # (the page of the accounts: admins only, unless --public)
+        run_cli('make:crud', 'User', $dir, '--force', '--public');
+        $t = Lyn::Testing::AppTester->from_dir($dir, dev => 0);
         unlike($t->get('/users')->assert_ok->assert_see('Ann')->body, $hidden, 'not in the page');
         unlike($t->rpc('list_users', $_)->assert_ok->assert_see('Ann')->body, $hidden, 'nor in the answers') for [], [ '', 'password_hash', 'asc', 1, 500 ];
         is($t->rpc('list_users', ['HASH'])->assert_ok->json_body->{result}{total}, 0, 'nor found by a search');
